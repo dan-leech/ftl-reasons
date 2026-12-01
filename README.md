@@ -204,9 +204,10 @@ reasons similar "how is the cache invalidated" --top 5
 reasons similar "cache invalidation" --query-prefix "query: "
 ```
 
-Some local servers (llama.cpp with more than one slot, for one) return altered
-vectors for the items of a multi-input request and for concurrent requests,
-which makes every similarity wrong without an error. So `embed` sends one text per request, in sequence, by
+Some local servers have returned altered vectors for the items of a
+multi-input request and for concurrent requests (seen with one llama.cpp build
+run with more than one slot, not with a later one), which makes every
+similarity wrong without an error. So `embed` sends one text per request, in sequence, by
 default; a larger `--batch-size` first checks that each text embedded alone and
 in a batch gives the same vector, and stops if not. `reasons embed --check` runs
 that check alone. Vectors are L2-normalised before they are stored.
