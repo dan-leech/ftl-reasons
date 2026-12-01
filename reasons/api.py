@@ -3502,19 +3502,36 @@ def _substring_search(query: str, net) -> list[str]:
 
 
 def _or_search(query: str, db_path: str, net) -> list[str]:
-    """Search with OR logic: split on pipes and union results."""
+    """Search with OR logic: split on pipes and union the ranked results."""
     terms = [t.strip() for t in query.split("|") if t.strip()]
     if not terms:
         return []
 
-    all_results = set()
+    ranked_lists = []
     for term in terms:
         matched = _fts_search(term, db_path)
         if not matched:
             matched = _substring_search(term, net)
-        all_results.update(matched)
+        ranked_lists.append(matched)
 
-    return sorted(all_results)
+    return _merge_ranked(ranked_lists)
+
+
+def _merge_ranked(ranked_lists: list[list[str]]) -> list[str]:
+    """Merge per-alternative ranked ID lists into one ranked list.
+
+    A node is ordered by its best position in any list; at equal position,
+    a node found by more alternatives comes first, then the one found by
+    the earlier alternative, then by ID.
+    """
+    best: dict[str, tuple[int, int]] = {}
+    hits: dict[str, int] = {}
+    for alt, ids in enumerate(ranked_lists):
+        for pos, nid in enumerate(ids):
+            hits[nid] = hits.get(nid, 0) + 1
+            if nid not in best or (pos, alt) < best[nid]:
+                best[nid] = (pos, alt)
+    return sorted(best, key=lambda nid: (best[nid][0], -hits[nid], best[nid][1], nid))
 
 
 def _regex_search(query: str, net) -> list[str]:

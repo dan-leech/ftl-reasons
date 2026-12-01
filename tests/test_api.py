@@ -1952,6 +1952,43 @@ class TestOrSearch:
         assert "x" in result
         assert "y" in result
 
+    def _ranked_nodes(self, db_path):
+        # Alphabetical order of IDs is the reverse of relevance for each term.
+        api.add_node("aa-light", "One long remark that mentions the kernel once among "
+                     "many other words about scheduling and planning", db_path=db_path)
+        api.add_node("zz-heavy", "kernel kernel kernel", db_path=db_path)
+        api.add_node("bb-light", "A long note that names the driver once among many "
+                     "other words about installation and setup", db_path=db_path)
+        api.add_node("yy-heavy", "driver driver driver", db_path=db_path)
+
+    def test_pipes_keep_each_term_ranked(self, db_path):
+        import json
+        self._ranked_nodes(db_path)
+        single = api.search("kernel", format="names-only", db_path=db_path).splitlines()
+        assert single == ["zz-heavy", "aa-light"]
+        for fmt in ("names-only", "json"):
+            result = api.search("kernel|driver", format=fmt, db_path=db_path)
+            if fmt == "json":
+                ids = [r["id"] for r in json.loads(result) if r["match"]]
+            else:
+                ids = result.splitlines()
+            assert ids.index("zz-heavy") < ids.index("aa-light")
+            assert ids.index("yy-heavy") < ids.index("bb-light")
+
+    def test_pipes_interleave_alternatives_by_rank(self, db_path):
+        self._ranked_nodes(db_path)
+        result = api.search("kernel|driver", format="names-only", db_path=db_path)
+        assert result.splitlines() == ["zz-heavy", "yy-heavy", "aa-light", "bb-light"]
+
+    def test_merge_ranked_lists(self):
+        from reasons.api import _merge_ranked
+        # Best position first; at equal position, more alternatives matched,
+        # then the earlier alternative.
+        assert _merge_ranked([["a", "b"], ["c", "d"]]) == ["a", "c", "b", "d"]
+        assert _merge_ranked([["a", "b"], ["b", "c"]]) == ["b", "a", "c"]
+        assert _merge_ranked([["a", "x"], ["c", "x"], ["x"]]) == ["x", "a", "c"]
+        assert _merge_ranked([]) == []
+
 
 class TestRegexSearch:
 
