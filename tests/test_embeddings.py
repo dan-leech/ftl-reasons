@@ -1,0 +1,487 @@
+"""Tests for embed / similar: semantic search over stored embedding vectors.
+
+No network: a deterministic fake embedder is injected through the
+``embedder`` argument of the API, or in place of ``http_embedder``.
+"""
+
+import io
+import json
+import sqlite3
+import sys
+import urllib.error
+from io import StringIO
+from unittest.mock import patch
+
+import pytest
+
+from reasons import api
+from reasons import embeddings as emb
+from reasons.cli import main
+from reasons.storage import Storage
+
+VOCAB = ["cache", "parser", "network", "disk", "memory", "query"]
+
+
+class FakeEmbedder:
+    """Counts of vocabulary words plus a constant; records every call."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+
+    def __call__(self, texts):
+        self.calls.append(list(texts))
+        return [self.vector(t) for t in texts]
+
+    @staticmethod
+    def vector(text):
+        words = text.lower().replace(".", " ").split()
+        return [float(words.count(w)) for w in VOCAB] + [0.1]
+
+    @property
+    def embedded(self):
+        return [t for call in self.calls for t in call]
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for var in (emb.ENV_URL, emb.ENV_MODEL, emb.ENV_QUERY_PREFIX, emb.ENV_API_KEY):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture
+def db_path(tmp_path):
+    path = str(tmp_path / "reasons.db")
+    api.init_db(db_path=path)
+    api.add_node("cache-flush", "The cache is flushed on write; cache entries expire.", db_path=path)
+    api.add_node("parser-strict", "The parser accepts only strict input.", db_path=path)
+    api.add_node("disk-io", "Disk writes are batched by the network layer.", db_path=path)
+    return path
+
+
+@pytest.fixture
+def fake():
+    return FakeEmbedder()
+
+
+def _set_text(db_path, node_id, text):
+    store = Storage(db_path)
+    net = store.load()
+    net.nodes[node_id].text = text
+    store.save(net)
+    store.close()
+    api.clear_network_cache()
+
+
+def _remove_node(db_path, node_id):
+    store = Storage(db_path)
+    net = store.load()
+    del net.nodes[node_id]
+    store.save(net)
+    store.close()
+    api.clear_network_cache()
+
+
+def run_cli(*args, db_path=None):
+    argv = ["reasons"]
+    if db_path:
+        argv += ["--db", db_path]
+    argv += list(args)
+    stdout, stderr = StringIO(), StringIO()
+    with patch.object(sys, "argv", argv), \
+         patch.object(sys, "stdout", stdout), \
+         patch.object(sys, "stderr", stderr):
+        try:
+            main()
+        except SystemExit as e:
+            return stdout.getvalue(), stderr.getvalue(), e.code
+    return stdout.getvalue(), stderr.getvalue(), 0
+
+
+class TestVectors:
+
+    def test_pack_round_trip(self):
+        vector = [0.5, -1.25, 3.0, 0.0]
+        blob = emb.pack(vector)
+        assert len(blob) == 16
+        assert emb.unpack(blob, 4) == vector
+
+    def test_cosine(self):
+        assert emb.cosine([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+        assert emb.cosine([1.0, 0.0], [0.0, 2.0]) == pytest.approx(0.0)
+        assert emb.cosine([1.0, 1.0], [-1.0, -1.0]) == pytest.approx(-1.0)
+        assert emb.cosine([0.0, 0.0], [1.0, 0.0]) == 0.0
+
+    def test_cosine_scores_without_numpy_match_with(self, monkeypatch):
+        query = [1.0, 2.0, 0.0]
+        blobs = [emb.pack([1.0, 2.0, 0.0]), emb.pack([0.0, 0.0, 1.0]), emb.pack([0.0, 0.0, 0.0])]
+        with_default = emb.cosine_scores(query, blobs, 3)
+        monkeypatch.setattr(emb, "_np", None)
+        pure = emb.cosine_scores(query, blobs, 3)
+        assert pure == pytest.approx([1.0, 0.0, 0.0])
+        assert with_default == pytest.approx(pure)
+
+    def test_endpoint_url(self):
+        assert emb.endpoint_url("http://h:8080") == "http://h:8080/v1/embeddings"
+        assert emb.endpoint_url("http://h:8080/") == "http://h:8080/v1/embeddings"
+        assert emb.endpoint_url("http://h:8080/v1") == "http://h:8080/v1/embeddings"
+        assert emb.endpoint_url("http://h:8080/v1/embeddings") == "http://h:8080/v1/embeddings"
+
+
+class TestHttpEmbedder:
+
+    def _response(self, payload):
+        return io.BytesIO(json.dumps(payload).encode())
+
+    def test_request_and_response(self):
+        sent = {}
+
+        def fake_urlopen(request, timeout):
+            sent["url"] = request.full_url
+            sent["body"] = json.loads(request.data)
+            sent["timeout"] = timeout
+            sent["auth"] = request.get_header("Authorization")
+            return self._response({"data": [
+                {"index": 1, "embedding": [0.0, 1.0]},
+                {"index": 0, "embedding": [1.0, 0.0]},
+            ]})
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            embed = emb.http_embedder("http://localhost:9", "m1", timeout=5)
+            vectors = embed(["first", "second"])
+        assert sent["url"] == "http://localhost:9/v1/embeddings"
+        assert sent["body"] == {"model": "m1", "input": ["first", "second"]}
+        assert sent["timeout"] == 5
+        assert sent["auth"] is None
+        assert vectors == [[1.0, 0.0], [0.0, 1.0]]
+
+    def test_api_key_sent_as_bearer(self, monkeypatch):
+        monkeypatch.setenv(emb.ENV_API_KEY, "k123")
+        seen = {}
+
+        def fake_urlopen(request, timeout):
+            seen["auth"] = request.get_header("Authorization")
+            return self._response({"data": [{"index": 0, "embedding": [1.0]}]})
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            emb.http_embedder("http://localhost:9", "m")(["x"])
+        assert seen["auth"] == "Bearer k123"
+
+    def test_no_endpoint_configured(self):
+        with pytest.raises(emb.EmbeddingError, match="no embedding endpoint configured"):
+            emb.http_embedder(None, "m")
+
+    def test_url_from_environment(self, monkeypatch):
+        monkeypatch.setenv(emb.ENV_URL, "http://localhost:9")
+        seen = {}
+
+        def fake_urlopen(request, timeout):
+            seen["url"] = request.full_url
+            return self._response({"data": [{"index": 0, "embedding": [1.0]}]})
+
+        with patch("urllib.request.urlopen", fake_urlopen):
+            emb.http_embedder(None, "m")(["x"])
+        assert seen["url"] == "http://localhost:9/v1/embeddings"
+
+    def test_endpoint_not_answering(self):
+        def refuse(request, timeout):
+            raise urllib.error.URLError("connection refused")
+
+        with patch("urllib.request.urlopen", refuse):
+            embed = emb.http_embedder("http://localhost:9", "m")
+            with pytest.raises(emb.EmbeddingError, match="did not answer"):
+                embed(["x"])
+
+    def test_timeout(self):
+        def slow(request, timeout):
+            raise TimeoutError("timed out")
+
+        with patch("urllib.request.urlopen", slow):
+            with pytest.raises(emb.EmbeddingError, match="did not answer"):
+                emb.http_embedder("http://localhost:9", "m", timeout=0.1)(["x"])
+
+    def test_http_error(self):
+        def fail(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, io.BytesIO(b"no such route"))
+
+        with patch("urllib.request.urlopen", fail):
+            with pytest.raises(emb.EmbeddingError, match="HTTP 404"):
+                emb.http_embedder("http://localhost:9", "m")(["x"])
+
+    def test_wrong_vector_count(self):
+        with patch("urllib.request.urlopen", lambda r, timeout: self._response({"data": []})):
+            with pytest.raises(emb.EmbeddingError, match="0 vector"):
+                emb.http_embedder("http://localhost:9", "m")(["x"])
+
+    def test_invalid_json(self):
+        with patch("urllib.request.urlopen", lambda r, timeout: io.BytesIO(b"<html>")):
+            with pytest.raises(emb.EmbeddingError, match="invalid JSON"):
+                emb.http_embedder("http://localhost:9", "m")(["x"])
+
+
+class TestEmbedNodes:
+
+    def test_storage_round_trip(self, db_path, fake):
+        result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert result == {"embedded": 3, "current": 0, "removed": 0, "model": "m1", "total": 3}
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute(
+            "SELECT node_id, model, dim, vector, text_hash FROM node_embeddings ORDER BY node_id"
+        ).fetchall()
+        conn.close()
+        assert [r[0] for r in rows] == ["cache-flush", "disk-io", "parser-strict"]
+        node_id, model, dim, blob, h = rows[0]
+        text = "The cache is flushed on write; cache entries expire."
+        assert (model, dim) == ("m1", len(VOCAB) + 1)
+        assert emb.unpack(blob, dim) == pytest.approx(FakeEmbedder.vector(text))
+        assert h == emb.text_hash(text)
+
+    def test_second_run_embeds_nothing(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        fake.calls.clear()
+        result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert (result["embedded"], result["current"]) == (0, 3)
+        assert fake.calls == []
+
+    def test_changed_text_alone_is_embedded_again(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        _set_text(db_path, "parser-strict", "The parser accepts strict and loose input.")
+        fake.calls.clear()
+        result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert (result["embedded"], result["current"]) == (1, 2)
+        assert fake.embedded == ["The parser accepts strict and loose input."]
+
+    def test_force_embeds_all(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        result = api.embed_nodes(model="m1", force=True, embedder=fake, db_path=db_path)
+        assert result["embedded"] == 3
+
+    def test_models_kept_apart(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        result = api.embed_nodes(model="m2", embedder=fake, db_path=db_path)
+        assert result["embedded"] == 3
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT COUNT(*) FROM node_embeddings").fetchone()[0] == 6
+        conn.close()
+
+    def test_batches(self, db_path, fake):
+        api.embed_nodes(model="m1", batch_size=2, embedder=fake, db_path=db_path)
+        assert [len(c) for c in fake.calls] == [2, 1]
+
+    def test_vectors_survive_network_save(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        api.add_node("new-node", "A memory node.", db_path=db_path)
+        result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert (result["embedded"], result["current"]) == (1, 3)
+
+    def test_removed_node_vector_pruned(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        _remove_node(db_path, "disk-io")
+        result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert result["removed"] == 1
+        assert "disk-io" not in emb.load_vectors(db_path, "m1")
+
+    def test_model_required(self, db_path, fake):
+        with pytest.raises(emb.EmbeddingError, match="no embedding model configured"):
+            api.embed_nodes(embedder=fake, db_path=db_path)
+
+    def test_no_endpoint(self, db_path):
+        with pytest.raises(emb.EmbeddingError, match="no embedding endpoint configured"):
+            api.embed_nodes(model="m1", db_path=db_path)
+
+    def test_pg_not_supported(self):
+        with pytest.raises(NotImplementedError):
+            api.embed_nodes(model="m", pg_conninfo="postgresql://x", domain_id="d")
+
+
+class TestSimilar:
+
+    def test_ranking(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        result = api.similar("cache", model="m1", embedder=fake, db_path=db_path)
+        ids = [r["id"] for r in result["results"]]
+        scores = [r["score"] for r in result["results"]]
+        assert ids[0] == "cache-flush"
+        assert scores == sorted(scores, reverse=True)
+        assert scores[0] > 0.9
+        assert result["missing"] == 0 and result["stale"] == 0
+
+    def test_top(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        result = api.similar("network disk", top=1, model="m1", embedder=fake, db_path=db_path)
+        assert [r["id"] for r in result["results"]] == ["disk-io"]
+
+    def test_query_prefix(self, db_path, fake, monkeypatch):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        fake.calls.clear()
+        api.similar("cache", query_prefix="query: ", model="m1", embedder=fake, db_path=db_path)
+        assert fake.calls == [["query: cache"]]
+
+        monkeypatch.setenv(emb.ENV_QUERY_PREFIX, "Instruct: find\nQuery: ")
+        fake.calls.clear()
+        api.similar("cache", model="m1", embedder=fake, db_path=db_path)
+        assert fake.calls == [["Instruct: find\nQuery: cache"]]
+
+        fake.calls.clear()
+        api.similar("cache", query_prefix="", model="m1", embedder=fake, db_path=db_path)
+        assert fake.calls == [["cache"]]
+
+    def test_out_nodes_excluded_by_default(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        api.retract_node("cache-flush", db_path=db_path)
+        result = api.similar("cache", model="m1", embedder=fake, db_path=db_path)
+        assert "cache-flush" not in [r["id"] for r in result["results"]]
+        result = api.similar("cache", include_out=True, model="m1", embedder=fake, db_path=db_path)
+        assert result["results"][0]["id"] == "cache-flush"
+        assert result["results"][0]["truth_value"] == "OUT"
+
+    def test_visible_to(self, db_path, fake):
+        api.add_node("secret-cache", "cache cache cache", access_tags=["restricted"], db_path=db_path)
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        result = api.similar("cache", visible_to=[], model="m1", embedder=fake, db_path=db_path)
+        assert "secret-cache" not in [r["id"] for r in result["results"]]
+
+    def test_missing_and_stale_reported_not_embedded(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        api.add_node("memory-node", "Memory is limited.", db_path=db_path)
+        _set_text(db_path, "parser-strict", "The parser is lenient.")
+        fake.calls.clear()
+        result = api.similar("cache", model="m1", embedder=fake, db_path=db_path)
+        assert (result["missing"], result["stale"]) == (1, 1)
+        assert fake.calls == [["cache"]]
+        ids = [r["id"] for r in result["results"]]
+        assert "memory-node" not in ids and "parser-strict" not in ids
+
+    def test_embed_missing(self, db_path, fake):
+        api.add_node("memory-node", "Memory is limited.", db_path=db_path)
+        result = api.similar("memory", embed_missing=True, model="m1", embedder=fake, db_path=db_path)
+        assert result["embedded"] == 4
+        assert (result["missing"], result["stale"]) == (0, 0)
+        assert result["results"][0]["id"] == "memory-node"
+
+    def test_no_endpoint(self, db_path):
+        with pytest.raises(emb.EmbeddingError, match="no embedding endpoint configured"):
+            api.similar("cache", model="m1", db_path=db_path)
+
+    def test_pg_not_supported(self):
+        with pytest.raises(NotImplementedError):
+            api.similar("q", model="m", pg_conninfo="postgresql://x", domain_id="d")
+
+
+class TestFormats:
+
+    @pytest.fixture
+    def result(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        return api.similar("cache", top=2, model="m1", embedder=fake, db_path=db_path)
+
+    def test_markdown(self, result):
+        out = emb.format_similar(result, "markdown")
+        assert out.startswith("### cache-flush\n**Score:** ")
+        assert "**Status:** IN" in out
+        assert "The cache is flushed on write" in out
+
+    def test_json(self, result):
+        data = json.loads(emb.format_similar(result, "json"))
+        assert data["model"] == "m1"
+        assert [r["id"] for r in data["results"]] == [r["id"] for r in result["results"]]
+        assert all("score" in r for r in data["results"])
+
+    def test_names_only(self, result):
+        out = emb.format_similar(result, "names-only")
+        assert out.splitlines() == [r["id"] for r in result["results"]]
+
+    def test_empty(self):
+        empty = {"results": [], "missing": 0, "stale": 0}
+        assert emb.format_similar(empty, "markdown") == "No results found."
+        assert emb.format_similar(empty, "names-only") == "No results found."
+
+
+class TestCli:
+
+    @pytest.fixture
+    def patched(self, fake, monkeypatch):
+        seen = {}
+
+        def make(url, model, timeout=60.0, api_key=None):
+            seen.update(url=url, model=model, timeout=timeout)
+            return fake
+
+        monkeypatch.setattr(emb, "http_embedder", make)
+        return seen
+
+    def test_embed(self, db_path, patched):
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1",
+                                 "--timeout", "5", db_path=db_path)
+        assert code == 0
+        assert "Embedded 3 node(s), 0 already current (model: m1)" in out
+        assert patched == {"url": "http://localhost:9", "model": "m1", "timeout": 5.0}
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1", db_path=db_path)
+        assert "Embedded 0 node(s), 3 already current" in out
+
+    def test_embed_model_from_environment(self, db_path, patched, monkeypatch):
+        monkeypatch.setenv(emb.ENV_MODEL, "env-model")
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", db_path=db_path)
+        assert code == 0
+        assert "(model: env-model)" in out
+
+    def test_similar_formats(self, db_path, patched):
+        run_cli("embed", "--url", "http://localhost:9", "--model", "m1", db_path=db_path)
+        out, err, code = run_cli("similar", "cache", "--url", "http://localhost:9", "--model", "m1",
+                                 "--format", "names-only", "--top", "2", db_path=db_path)
+        assert code == 0
+        assert out.splitlines()[0] == "cache-flush"
+        assert len(out.splitlines()) == 2
+        out, _, _ = run_cli("similar", "cache", "--url", "http://localhost:9", "--model", "m1",
+                            "--format", "json", db_path=db_path)
+        assert json.loads(out)["results"][0]["id"] == "cache-flush"
+        out, _, _ = run_cli("similar", "cache", "--url", "http://localhost:9", "--model", "m1",
+                            db_path=db_path)
+        assert "### cache-flush" in out
+
+    def test_similar_notes_missing_vectors(self, db_path, patched):
+        out, err, code = run_cli("similar", "cache", "--url", "http://localhost:9", "--model", "m1",
+                                 db_path=db_path)
+        assert code == 0
+        assert "3 node(s) have no vector" in err
+        assert "reasons embed --model m1" in err
+        assert "--embed-missing" in err
+        assert "No results found." in out
+        out, err, code = run_cli("similar", "cache", "--url", "http://localhost:9", "--model", "m1",
+                                 "--embed-missing", db_path=db_path)
+        assert err == ""
+        assert "### cache-flush" in out
+
+    def test_similar_show_out(self, db_path, patched):
+        run_cli("embed", "--url", "http://localhost:9", "--model", "m1", db_path=db_path)
+        api.retract_node("cache-flush", db_path=db_path)
+        out, _, _ = run_cli("similar", "cache", "--model", "m1", "--url", "http://localhost:9",
+                            "--format", "names-only", db_path=db_path)
+        assert "cache-flush" not in out.splitlines()
+        out, _, _ = run_cli("similar", "cache", "--model", "m1", "--url", "http://localhost:9",
+                            "--format", "names-only", "--show-out", db_path=db_path)
+        assert out.splitlines()[0] == "cache-flush"
+
+    def test_no_endpoint_error(self, db_path):
+        out, err, code = run_cli("similar", "cache", "--model", "m1", db_path=db_path)
+        assert code == 1
+        assert "Error: no embedding endpoint configured" in err
+        out, err, code = run_cli("embed", "--model", "m1", db_path=db_path)
+        assert code == 1
+        assert "REASONS_EMBED_URL" in err
+
+    def test_endpoint_not_answering_error(self, db_path):
+        def refuse(request, timeout):
+            raise urllib.error.URLError("connection refused")
+
+        with patch("urllib.request.urlopen", refuse):
+            out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1",
+                                     db_path=db_path)
+        assert code == 1
+        assert "did not answer" in err
+
+    def test_pg_refused(self, db_path):
+        for command in (["embed"], ["similar", "q"]):
+            out, err, code = run_cli("--pg", "postgresql://x", "--domain-id", "d", *command,
+                                     db_path=db_path)
+            assert code == 1
+            assert "not supported with --pg" in err

@@ -3300,6 +3300,133 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
             return _format_markdown(net, matched_ids, neighbor_ids)
 
 
+def embed_nodes(
+    url: str | None = None,
+    model: str | None = None,
+    batch_size: int = 32,
+    force: bool = False,
+    timeout: float = 60.0,
+    embedder: Callable[[list[str]], list[list[float]]] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Compute embedding vectors for nodes that have none for the model or whose text changed.
+
+    Vectors come from an OpenAI-compatible endpoint (POST {url}/v1/embeddings)
+    and are stored in the node_embeddings table with the hash of the text.
+    Vectors of nodes no longer in the network are removed.
+
+    Args:
+        url: endpoint base URL (default: $REASONS_EMBED_URL)
+        model: model name, also the key of the stored vectors (default: $REASONS_EMBED_MODEL)
+        batch_size: texts per request
+        force: re-embed every node
+        timeout: seconds to wait for each request
+        embedder: a function texts -> vectors used instead of the endpoint
+
+    Returns: {"embedded": int, "current": int, "removed": int, "model": str, "total": int}
+    Raises: EmbeddingError when no endpoint or model is configured or the endpoint fails.
+    """
+    if pg_conninfo:
+        raise NotImplementedError("embed is not supported with PostgreSQL")
+    from . import embeddings as emb
+
+    model = emb.resolve_model(model)
+    if embedder is None:
+        embedder = emb.http_embedder(url, model, timeout=timeout)
+
+    with _with_network(db_path) as net:
+        texts = {nid: node.text for nid, node in net.nodes.items()}
+
+    counts = emb.embed_texts(db_path, texts, model, embedder,
+                             batch_size=batch_size, force=force)
+    removed = emb.prune_vectors(db_path, model, set(texts))
+    return {**counts, "removed": removed, "model": model, "total": len(texts)}
+
+
+def similar(
+    query: str,
+    top: int = 10,
+    include_out: bool = False,
+    visible_to: list[str] | None = None,
+    url: str | None = None,
+    model: str | None = None,
+    query_prefix: str | None = None,
+    embed_missing: bool = False,
+    batch_size: int = 32,
+    timeout: float = 60.0,
+    embedder: Callable[[list[str]], list[list[float]]] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """List the nodes nearest in meaning to a query, by cosine of embedding vectors.
+
+    The query is embedded (with query_prefix before it, for models trained
+    with an instruction before the query); nodes are ranked by their stored
+    vectors. Nodes whose vector is missing or stale are not ranked, only
+    counted, unless embed_missing=True, which embeds them first.
+
+    A similarity is a hint for a reader, not a ground to merge or retract.
+
+    Args:
+        query: text to search for
+        top: number of results
+        include_out: also rank OUT nodes (default: IN only)
+        visible_to: only rank nodes whose access_tags are a subset of these
+        url, model, timeout, embedder: as for embed_nodes
+        query_prefix: text put before the query (default: $REASONS_EMBED_QUERY_PREFIX)
+        embed_missing: embed candidate nodes with missing or stale vectors first
+
+    Returns: {"query", "model", "results": [{"id", "score", "truth_value", "text"}],
+              "missing": int, "stale": int, "embedded": int, "candidates": int}
+    Raises: EmbeddingError when no endpoint or model is configured or the endpoint fails.
+    """
+    if pg_conninfo:
+        raise NotImplementedError("similar is not supported with PostgreSQL")
+    from . import embeddings as emb
+
+    if top < 1:
+        raise ValueError(f"top must be >= 1, got {top}")
+    model = emb.resolve_model(model)
+    prefix = emb.resolve_query_prefix(query_prefix)
+    if embedder is None:
+        embedder = emb.http_embedder(url, model, timeout=timeout)
+
+    with _with_network(db_path) as net:
+        nodes = {
+            nid: (node.text, node.truth_value)
+            for nid, node in net.nodes.items()
+            if (include_out or node.truth_value != "OUT")
+            and (visible_to is None or _is_visible(node, visible_to))
+        }
+    candidates = {nid: text for nid, (text, _) in nodes.items()}
+
+    vectors = embedder([prefix + query])
+    if len(vectors) != 1 or not vectors[0]:
+        raise emb.EmbeddingError("embedder returned no vector for the query")
+    query_vector = vectors[0]
+
+    embedded = 0
+    if embed_missing:
+        embedded = emb.embed_texts(db_path, candidates, model, embedder,
+                                   batch_size=batch_size)["embedded"]
+
+    ranking = emb.rank(db_path, candidates, query_vector, model, top)
+    return {
+        "query": query,
+        "model": model,
+        "results": [
+            {"id": nid, "score": round(score, 6),
+             "truth_value": nodes[nid][1], "text": nodes[nid][0]}
+            for nid, score in ranking["ranked"]
+        ],
+        "missing": len(ranking["missing"]),
+        "stale": len(ranking["stale"]),
+        "embedded": embedded,
+        "candidates": len(candidates),
+    }
+
+
 def _fts_query(conn, terms: list[str], limit: int = 200) -> list[str]:
     fts_query = " ".join(f'"{t}"' for t in terms)
     cursor = conn.execute(

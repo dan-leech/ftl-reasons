@@ -1390,6 +1390,56 @@ def cmd_search(args):
     print(result)
 
 
+def cmd_embed(args):
+    _require_sqlite(args, "embed")
+    from .embeddings import EmbeddingError
+    try:
+        result = api.embed_nodes(
+            url=args.url,
+            model=args.model,
+            batch_size=args.batch_size,
+            force=args.force,
+            timeout=args.timeout,
+            db_path=args.db,
+        )
+    except (EmbeddingError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Embedded {result['embedded']} node(s), {result['current']} already current "
+          f"(model: {result['model']})")
+    if result["removed"]:
+        print(f"Removed {result['removed']} vector(s) of nodes no longer in the network")
+
+
+def cmd_similar(args):
+    _require_sqlite(args, "similar")
+    from .embeddings import EmbeddingError, format_similar
+    try:
+        result = api.similar(
+            args.query,
+            top=args.top,
+            include_out=args.show_out,
+            visible_to=_parse_visible_to(args),
+            url=args.url,
+            model=args.model,
+            query_prefix=args.query_prefix,
+            embed_missing=args.embed_missing,
+            batch_size=args.batch_size,
+            timeout=args.timeout,
+            db_path=args.db,
+        )
+    except (EmbeddingError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    unranked = result["missing"] + result["stale"]
+    if unranked:
+        print(f"Note: {result['missing']} node(s) have no vector and {result['stale']} a stale one "
+              f"for model {result['model']!r}; they are not ranked. "
+              f"Run 'reasons embed --model {result['model']}' or pass --embed-missing.",
+              file=sys.stderr)
+    print(format_similar(result, args.format))
+
+
 def cmd_lookup(args):
     include_out = getattr(args, "show_out", False)
     fmt = getattr(args, "format", "full")
@@ -3787,6 +3837,34 @@ def main():
     p.add_argument("--stream", action="append", metavar="STREAM", help="Filter by workstream tag (can repeat)")
     p.add_argument("--tag", action="append", metavar="PREFIX:VALUE", help="Filter by exact prefixed tag (can repeat)")
 
+    # embed
+    p = sub.add_parser("embed", help="Compute embedding vectors for nodes (OpenAI-compatible endpoint)")
+    p.add_argument("--url", default=None,
+                   help="Endpoint base URL; POSTs to {url}/v1/embeddings (or set REASONS_EMBED_URL)")
+    p.add_argument("--model", default=None, help="Embedding model name (or set REASONS_EMBED_MODEL)")
+    p.add_argument("--batch-size", type=int, default=32, help="Texts per request (default: 32)")
+    p.add_argument("--force", action="store_true", help="Re-embed all nodes, even those with current vectors")
+    p.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per request (default: 60)")
+
+    # similar
+    p = sub.add_parser("similar", help="List nodes nearest in meaning to a query (embedding cosine)")
+    p.add_argument("query", help="Text to search for")
+    p.add_argument("--top", type=int, default=10, help="Number of results (default: 10)")
+    p.add_argument("--format", choices=["markdown", "json", "names-only"], default="markdown",
+                   help="Output format (default: markdown)")
+    p.add_argument("--show-out", action="store_true", help="Include OUT (retracted) beliefs in results")
+    p.add_argument("--visible-to", metavar="TAG,TAG", help="Only show nodes whose access_tags are a subset of these tags")
+    p.add_argument("--url", default=None,
+                   help="Endpoint base URL; POSTs to {url}/v1/embeddings (or set REASONS_EMBED_URL)")
+    p.add_argument("--model", default=None, help="Embedding model name (or set REASONS_EMBED_MODEL)")
+    p.add_argument("--query-prefix", default=None,
+                   help="Text put before the query, for models trained with an instruction "
+                        "(or set REASONS_EMBED_QUERY_PREFIX)")
+    p.add_argument("--embed-missing", action="store_true",
+                   help="Embed nodes with missing or stale vectors before ranking")
+    p.add_argument("--batch-size", type=int, default=32, help="Texts per request with --embed-missing (default: 32)")
+    p.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per request (default: 60)")
+
     # lookup
     p = sub.add_parser("lookup", help="Simple keyword search over beliefs (no neighbor expansion)")
     p.add_argument("query", help="Search terms (all must match, case-insensitive)")
@@ -4226,6 +4304,8 @@ def main():
         "trace-access-tags": cmd_trace_access_tags,
         "search": cmd_search,
         "lookup": cmd_lookup,
+        "embed": cmd_embed,
+        "similar": cmd_similar,
         "ask": cmd_ask,
         "search-sources": cmd_search_sources,
         "deduplicate": cmd_deduplicate,

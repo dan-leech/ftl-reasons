@@ -92,6 +92,22 @@ CREATE TABLE IF NOT EXISTS node_sources (
 CREATE INDEX IF NOT EXISTS idx_node_sources_node ON node_sources(node_id);
 """
 
+# Embedding vectors of nodes, one per (node, model), with the hash of the
+# text each was computed from (see embeddings.py). No foreign key to nodes:
+# save() rewrites the nodes table, and a vector whose node is gone is
+# ignored by readers and removed by `reasons embed`.
+EMBEDDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS node_embeddings (
+    node_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    text_hash TEXT NOT NULL,
+    embedded_at TEXT DEFAULT '',
+    PRIMARY KEY (node_id, model)
+);
+"""
+
 PROPOSALS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS proposals (
     id              TEXT PRIMARY KEY,
@@ -138,6 +154,7 @@ class Storage:
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall())
         self.conn.executescript(SCHEMA)
+        self.conn.executescript(EMBEDDINGS_SCHEMA)
         # Migrate existing databases: add source_url if missing
         cols = [c[1] for c in self.conn.execute("PRAGMA table_info(nodes)").fetchall()]
         if "source_url" not in cols:
