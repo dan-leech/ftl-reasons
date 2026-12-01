@@ -7,6 +7,14 @@ the ``node_embeddings`` table keyed by (node_id, model), with the SHA-256
 of the text they were computed from, so a node is embedded again only
 when its text changes.
 
+Some local servers (llama.cpp with more than one slot, for one) return
+altered vectors for the items of a multi-input request: the same text
+comes back at a cosine well below 1 against its own embedding taken
+alone. So texts are sent one per request by default, strictly in
+sequence, and a larger batch is admitted only after a fidelity check
+that compares each text embedded alone with the same text in a batch.
+Vectors are L2-normalised on receipt.
+
 Cosine similarity uses numpy when it is importable and plain Python
 otherwise.
 
@@ -38,13 +46,27 @@ ENV_QUERY_PREFIX = "REASONS_EMBED_QUERY_PREFIX"
 ENV_API_KEY = "REASONS_EMBED_API_KEY"
 
 DEFAULT_TIMEOUT = 60.0
-DEFAULT_BATCH_SIZE = 32
+DEFAULT_BATCH_SIZE = 1
+DEFAULT_FIDELITY_THRESHOLD = 0.999
+FIDELITY_SAMPLE_SIZE = 4
+
+# Used by the fidelity check when the store has too few texts of its own.
+SAMPLE_TEXTS = [
+    "The cache is flushed after every write to the database.",
+    "A premise holds until one of its sources is retracted.",
+    "The parser rejects input that does not follow the strict grammar.",
+    "Rain is expected in the northern region later this week.",
+]
 
 Embedder = Callable[[list[str]], list[list[float]]]
 
 
 class EmbeddingError(RuntimeError):
     """The embedding endpoint is not configured, does not answer, or answers wrongly."""
+
+
+class FidelityError(EmbeddingError):
+    """Texts embedded in one request differ from the same texts embedded alone."""
 
 
 def resolve_url(url: str | None) -> str:
@@ -153,6 +175,14 @@ def unpack(blob: bytes, dim: int) -> list[float]:
     return list(struct.unpack(f"<{dim}f", blob))
 
 
+def normalize(vector: list[float]) -> list[float]:
+    """Scale a vector to unit L2 norm; a zero vector is an error."""
+    norm = math.sqrt(sum(x * x for x in vector))
+    if norm == 0 or not math.isfinite(norm):
+        raise EmbeddingError("embedder returned a vector of zero (or non-finite) norm")
+    return [x / norm for x in vector]
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
@@ -174,6 +204,57 @@ def cosine_scores(query: list[float], blobs: list[bytes], dim: int) -> list[floa
         scores = _np.divide(dots, norms, out=_np.zeros_like(dots), where=norms > 0)
         return [float(s) for s in scores]
     return [cosine(query, unpack(blob, dim)) for blob in blobs]
+
+
+# --- fidelity ---
+
+
+def fidelity_check(
+    embedder: Embedder,
+    texts: list[str],
+    threshold: float = DEFAULT_FIDELITY_THRESHOLD,
+) -> dict:
+    """Compare each text embedded alone with the same text in one request.
+
+    Each text is embedded alone (one request per text, in sequence), then
+    all of them in a single request; the cosine between the two vectors of
+    each text should be 1 up to rounding.
+
+    Returns: {"texts": list[str], "cosines": list[float], "min": float,
+              "threshold": float, "passed": bool}
+    """
+    if len(texts) < 2:
+        raise ValueError("the fidelity check needs at least two texts")
+    alone = []
+    for text in texts:
+        vectors = embedder([text])
+        if len(vectors) != 1:
+            raise EmbeddingError(f"embedder returned {len(vectors)} vector(s) for 1 input")
+        alone.append(vectors[0])
+    together = embedder(list(texts))
+    if len(together) != len(texts):
+        raise EmbeddingError(
+            f"embedder returned {len(together)} vector(s) for {len(texts)} input(s)"
+        )
+    cosines = [cosine(a, b) for a, b in zip(alone, together)]
+    lowest = min(cosines)
+    return {
+        "texts": list(texts),
+        "cosines": cosines,
+        "min": lowest,
+        "threshold": threshold,
+        "passed": lowest >= threshold,
+    }
+
+
+def fidelity_error_message(check: dict) -> str:
+    return (
+        f"texts embedded in one request differ from the same texts embedded alone "
+        f"(lowest cosine {check['min']:.4f} < {check['threshold']} over {len(check['texts'])} texts). "
+        "The server alters the items of multi-input requests, as llama.cpp does with more "
+        "than one slot, so every similarity would be wrong. Use --batch-size 1, or run the "
+        "server with a single slot (llama.cpp: --parallel 1)."
+    )
 
 
 # --- storage ---
@@ -198,6 +279,18 @@ def load_vectors(db_path: str, model: str) -> dict[str, tuple[str, int, bytes]]:
     return {nid: (h, dim, blob) for nid, h, dim, blob in rows}
 
 
+def stored_dimension(db_path: str, model: str) -> int | None:
+    """The dimension of the model's stored vectors, or None if it has none."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT dim FROM node_embeddings WHERE model = ? LIMIT 1", (model,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
 def embed_texts(
     db_path: str,
     texts: dict[str, str],
@@ -205,14 +298,22 @@ def embed_texts(
     embedder: Embedder,
     batch_size: int = DEFAULT_BATCH_SIZE,
     force: bool = False,
+    fidelity: bool = True,
+    fidelity_threshold: float = DEFAULT_FIDELITY_THRESHOLD,
 ) -> dict:
     """Embed the texts that have no current vector for model, and store them.
 
     A vector is current when it was computed from the same text (same
-    hash). Each batch is committed as it arrives, so an interrupted run
-    keeps what it computed.
+    hash). Requests are sent strictly in sequence. With batch_size > 1,
+    a fidelity check on up to FIDELITY_SAMPLE_SIZE texts of the first
+    batch runs before anything is stored, and a failure raises
+    FidelityError (fidelity=False skips it). Vectors are L2-normalised;
+    a zero vector, or one whose dimension differs from the model's stored
+    dimension, raises EmbeddingError and its batch is not stored. Each
+    batch is committed as it arrives, so an interrupted run keeps what it
+    computed.
 
-    Returns: {"embedded": int, "current": int}
+    Returns: {"embedded": int, "current": int, "fidelity": dict | None}
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -222,6 +323,16 @@ def embed_texts(
         nid for nid in sorted(texts)
         if force or nid not in stored or stored[nid][0] != hashes[nid]
     ]
+
+    check = None
+    first_batch = todo[:batch_size]
+    if fidelity and batch_size > 1 and len(first_batch) > 1:
+        sample = [texts[nid] for nid in first_batch[:FIDELITY_SAMPLE_SIZE]]
+        check = fidelity_check(embedder, sample, fidelity_threshold)
+        if not check["passed"]:
+            raise FidelityError(fidelity_error_message(check))
+
+    dim = stored_dimension(db_path, model)
     conn = _connect(db_path)
     try:
         for start in range(0, len(todo), batch_size):
@@ -231,20 +342,33 @@ def embed_texts(
                 raise EmbeddingError(
                     f"embedder returned {len(vectors)} vector(s) for {len(batch)} input(s)"
                 )
+            rows = []
+            for nid, vector in zip(batch, vectors):
+                if dim is None:
+                    dim = len(vector)
+                if len(vector) != dim:
+                    raise EmbeddingError(
+                        f"embedder returned a vector of dimension {len(vector)} for {nid}; "
+                        f"vectors stored for model {model!r} have dimension {dim} "
+                        "(a different model under the same name? use another --model name)"
+                    )
+                try:
+                    unit = normalize(vector)
+                except EmbeddingError as e:
+                    raise EmbeddingError(f"{e} for {nid}") from None
+                rows.append((nid, unit))
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             with conn:
-                for nid, vector in zip(batch, vectors):
-                    if not vector:
-                        raise EmbeddingError(f"embedder returned an empty vector for {nid}")
+                for nid, unit in rows:
                     conn.execute(
                         "INSERT OR REPLACE INTO node_embeddings "
                         "(node_id, model, dim, vector, text_hash, embedded_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
-                        (nid, model, len(vector), pack(vector), hashes[nid], now),
+                        (nid, model, dim, pack(unit), hashes[nid], now),
                     )
     finally:
         conn.close()
-    return {"embedded": len(todo), "current": len(texts) - len(todo)}
+    return {"embedded": len(todo), "current": len(texts) - len(todo), "fidelity": check}
 
 
 def prune_vectors(db_path: str, model: str, keep: set[str]) -> int:

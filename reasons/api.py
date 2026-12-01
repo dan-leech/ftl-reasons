@@ -3303,29 +3303,38 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
 def embed_nodes(
     url: str | None = None,
     model: str | None = None,
-    batch_size: int = 32,
+    batch_size: int = 1,
     force: bool = False,
     timeout: float = 60.0,
+    fidelity: bool = True,
+    fidelity_threshold: float = 0.999,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     db_path: str = DEFAULT_DB,
     pg_conninfo=None, domain_id=None,
 ) -> dict:
     """Compute embedding vectors for nodes that have none for the model or whose text changed.
 
-    Vectors come from an OpenAI-compatible endpoint (POST {url}/v1/embeddings)
-    and are stored in the node_embeddings table with the hash of the text.
-    Vectors of nodes no longer in the network are removed.
+    Vectors come from an OpenAI-compatible endpoint (POST {url}/v1/embeddings),
+    one request at a time, are L2-normalised and stored in the node_embeddings
+    table with the hash of the text. Vectors of nodes no longer in the network
+    are removed.
 
     Args:
         url: endpoint base URL (default: $REASONS_EMBED_URL)
         model: model name, also the key of the stored vectors (default: $REASONS_EMBED_MODEL)
-        batch_size: texts per request
+        batch_size: texts per request (default 1; some servers alter batched items)
         force: re-embed every node
         timeout: seconds to wait for each request
+        fidelity: with batch_size > 1, first check that batched vectors equal
+            single-text vectors (see embeddings.fidelity_check)
+        fidelity_threshold: lowest admissible cosine in that check
         embedder: a function texts -> vectors used instead of the endpoint
 
-    Returns: {"embedded": int, "current": int, "removed": int, "model": str, "total": int}
-    Raises: EmbeddingError when no endpoint or model is configured or the endpoint fails.
+    Returns: {"embedded": int, "current": int, "fidelity": dict | None,
+              "removed": int, "model": str, "total": int}
+    Raises: EmbeddingError when no endpoint or model is configured or the endpoint
+        fails; FidelityError (a subclass) when the fidelity check fails, before
+        anything is stored.
     """
     if pg_conninfo:
         raise NotImplementedError("embed is not supported with PostgreSQL")
@@ -3339,9 +3348,43 @@ def embed_nodes(
         texts = {nid: node.text for nid, node in net.nodes.items()}
 
     counts = emb.embed_texts(db_path, texts, model, embedder,
-                             batch_size=batch_size, force=force)
+                             batch_size=batch_size, force=force,
+                             fidelity=fidelity, fidelity_threshold=fidelity_threshold)
     removed = emb.prune_vectors(db_path, model, set(texts))
     return {**counts, "removed": removed, "model": model, "total": len(texts)}
+
+
+def embed_check(
+    url: str | None = None,
+    model: str | None = None,
+    timeout: float = 60.0,
+    threshold: float = 0.999,
+    embedder: Callable[[list[str]], list[list[float]]] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Run the batching fidelity check alone against the endpoint; store nothing.
+
+    Uses up to four texts of the store (sample sentences where it has fewer
+    than two), embeds each alone and then all in one request, and returns
+    the cosine of each text's two vectors (see embeddings.fidelity_check).
+    """
+    if pg_conninfo:
+        raise NotImplementedError("embed is not supported with PostgreSQL")
+    from . import embeddings as emb
+
+    model = emb.resolve_model(model)
+    if embedder is None:
+        embedder = emb.http_embedder(url, model, timeout=timeout)
+
+    with _with_network(db_path) as net:
+        texts = [net.nodes[nid].text for nid in sorted(net.nodes)][:emb.FIDELITY_SAMPLE_SIZE]
+    source = "store"
+    if len(texts) < 2:
+        texts = list(emb.SAMPLE_TEXTS[:emb.FIDELITY_SAMPLE_SIZE])
+        source = "samples"
+    check = emb.fidelity_check(embedder, texts, threshold)
+    return {**check, "model": model, "source": source}
 
 
 def similar(
@@ -3353,7 +3396,7 @@ def similar(
     model: str | None = None,
     query_prefix: str | None = None,
     embed_missing: bool = False,
-    batch_size: int = 32,
+    batch_size: int = 1,
     timeout: float = 60.0,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     db_path: str = DEFAULT_DB,
@@ -3404,7 +3447,7 @@ def similar(
     vectors = embedder([prefix + query])
     if len(vectors) != 1 or not vectors[0]:
         raise emb.EmbeddingError("embedder returned no vector for the query")
-    query_vector = vectors[0]
+    query_vector = emb.normalize(vectors[0])
 
     embedded = 0
     if embed_missing:

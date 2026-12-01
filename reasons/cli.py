@@ -1393,6 +1393,31 @@ def cmd_search(args):
 def cmd_embed(args):
     _require_sqlite(args, "embed")
     from .embeddings import EmbeddingError
+    if args.check:
+        try:
+            check = api.embed_check(
+                url=args.url,
+                model=args.model,
+                timeout=args.timeout,
+                threshold=args.fidelity_threshold,
+                db_path=args.db,
+            )
+        except (EmbeddingError, ValueError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Fidelity check (model: {check['model']}, {len(check['texts'])} {check['source']} texts): "
+              "cosine of each text embedded alone against the same text in one request")
+        for text, cos in zip(check["texts"], check["cosines"]):
+            short = text if len(text) <= 60 else text[:57] + "..."
+            print(f"  {cos:.6f}  {short}")
+        verdict = "PASS" if check["passed"] else "FAIL"
+        print(f"{verdict}: lowest {check['min']:.6f}, threshold {check['threshold']}")
+        if not check["passed"]:
+            print("The server alters the items of multi-input requests (as llama.cpp does with more "
+                  "than one slot). Use --batch-size 1, or run the server with a single slot "
+                  "(llama.cpp: --parallel 1).", file=sys.stderr)
+            sys.exit(1)
+        return
     try:
         result = api.embed_nodes(
             url=args.url,
@@ -1400,11 +1425,16 @@ def cmd_embed(args):
             batch_size=args.batch_size,
             force=args.force,
             timeout=args.timeout,
+            fidelity=not args.no_fidelity_check,
+            fidelity_threshold=args.fidelity_threshold,
             db_path=args.db,
         )
     except (EmbeddingError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+    if result.get("fidelity"):
+        print(f"Fidelity check passed (lowest cosine {result['fidelity']['min']:.6f} "
+              f"over {len(result['fidelity']['texts'])} texts)")
     print(f"Embedded {result['embedded']} node(s), {result['current']} already current "
           f"(model: {result['model']})")
     if result["removed"]:
@@ -3842,9 +3872,17 @@ def main():
     p.add_argument("--url", default=None,
                    help="Endpoint base URL; POSTs to {url}/v1/embeddings (or set REASONS_EMBED_URL)")
     p.add_argument("--model", default=None, help="Embedding model name (or set REASONS_EMBED_MODEL)")
-    p.add_argument("--batch-size", type=int, default=32, help="Texts per request (default: 32)")
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="Texts per request (default: 1; above 1 runs a fidelity check first, since "
+                        "some servers alter the items of multi-input requests)")
     p.add_argument("--force", action="store_true", help="Re-embed all nodes, even those with current vectors")
     p.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per request (default: 60)")
+    p.add_argument("--no-fidelity-check", action="store_true",
+                   help="With --batch-size above 1, skip the check that batched vectors equal single-text ones")
+    p.add_argument("--fidelity-threshold", type=float, default=0.999,
+                   help="Lowest cosine admitted by the fidelity check (default: 0.999)")
+    p.add_argument("--check", action="store_true",
+                   help="Only run the fidelity check against the endpoint, print the cosines, store nothing")
 
     # similar
     p = sub.add_parser("similar", help="List nodes nearest in meaning to a query (embedding cosine)")
@@ -3862,7 +3900,8 @@ def main():
                         "(or set REASONS_EMBED_QUERY_PREFIX)")
     p.add_argument("--embed-missing", action="store_true",
                    help="Embed nodes with missing or stale vectors before ranking")
-    p.add_argument("--batch-size", type=int, default=32, help="Texts per request with --embed-missing (default: 32)")
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="Texts per request with --embed-missing (default: 1; above 1 runs the fidelity check)")
     p.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per request (default: 60)")
 
     # lookup

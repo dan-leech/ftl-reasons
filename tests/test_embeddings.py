@@ -42,6 +42,17 @@ class FakeEmbedder:
         return [t for call in self.calls for t in call]
 
 
+class AlteringEmbedder(FakeEmbedder):
+    """Alters every item of a multi-input request, as some servers do."""
+
+    def __call__(self, texts):
+        self.calls.append(list(texts))
+        vectors = [self.vector(t) for t in texts]
+        if len(texts) > 1:
+            vectors = [[x + 0.5 for x in v] for v in vectors]
+        return vectors
+
+
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for var in (emb.ENV_URL, emb.ENV_MODEL, emb.ENV_QUERY_PREFIX, emb.ENV_API_KEY):
@@ -222,7 +233,8 @@ class TestEmbedNodes:
 
     def test_storage_round_trip(self, db_path, fake):
         result = api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
-        assert result == {"embedded": 3, "current": 0, "removed": 0, "model": "m1", "total": 3}
+        assert result == {"embedded": 3, "current": 0, "fidelity": None,
+                          "removed": 0, "model": "m1", "total": 3}
         conn = sqlite3.connect(db_path)
         rows = conn.execute(
             "SELECT node_id, model, dim, vector, text_hash FROM node_embeddings ORDER BY node_id"
@@ -232,7 +244,8 @@ class TestEmbedNodes:
         node_id, model, dim, blob, h = rows[0]
         text = "The cache is flushed on write; cache entries expire."
         assert (model, dim) == ("m1", len(VOCAB) + 1)
-        assert emb.unpack(blob, dim) == pytest.approx(FakeEmbedder.vector(text))
+        assert emb.unpack(blob, dim) == pytest.approx(emb.normalize(FakeEmbedder.vector(text)))
+        assert sum(x * x for x in emb.unpack(blob, dim)) == pytest.approx(1.0)
         assert h == emb.text_hash(text)
 
     def test_second_run_embeds_nothing(self, db_path, fake):
@@ -263,9 +276,58 @@ class TestEmbedNodes:
         assert conn.execute("SELECT COUNT(*) FROM node_embeddings").fetchone()[0] == 6
         conn.close()
 
-    def test_batches(self, db_path, fake):
-        api.embed_nodes(model="m1", batch_size=2, embedder=fake, db_path=db_path)
-        assert [len(c) for c in fake.calls] == [2, 1]
+    def test_default_one_text_per_request(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        assert len(fake.calls) == 3
+        assert [len(c) for c in fake.calls] == [1, 1, 1]
+
+    def test_batches_after_fidelity_check(self, db_path, fake):
+        result = api.embed_nodes(model="m1", batch_size=2, embedder=fake, db_path=db_path)
+        # check: two texts alone, then both in one request; then batches of 2 and 1
+        assert [len(c) for c in fake.calls] == [1, 1, 2, 2, 1]
+        assert result["fidelity"]["passed"]
+        assert result["fidelity"]["min"] == pytest.approx(1.0)
+        assert result["embedded"] == 3
+
+    def test_altered_batches_stop_before_storing(self, db_path):
+        altering = AlteringEmbedder()
+        with pytest.raises(emb.FidelityError, match="--batch-size 1") as info:
+            api.embed_nodes(model="m1", batch_size=3, embedder=altering, db_path=db_path)
+        assert "single slot" in str(info.value)
+        assert emb.load_vectors(db_path, "m1") == {}
+
+    def test_fidelity_check_samples_at_most_four(self, db_path, fake):
+        for i in range(5):
+            api.add_node(f"extra-{i}", f"Extra memory note {i}.", db_path=db_path)
+        api.embed_nodes(model="m1", batch_size=8, embedder=fake, db_path=db_path)
+        assert [len(c) for c in fake.calls] == [1, 1, 1, 1, 4, 8]
+
+    def test_no_fidelity_check(self, db_path):
+        altering = AlteringEmbedder()
+        result = api.embed_nodes(model="m1", batch_size=3, fidelity=False,
+                                 embedder=altering, db_path=db_path)
+        assert result["embedded"] == 3
+        assert result["fidelity"] is None
+        assert [len(c) for c in altering.calls] == [3]
+
+    def test_zero_vector_is_an_error(self, db_path):
+        def zero(texts):
+            return [[0.0, 0.0, 0.0] for _ in texts]
+
+        with pytest.raises(emb.EmbeddingError, match="zero"):
+            api.embed_nodes(model="m1", embedder=zero, db_path=db_path)
+        assert emb.load_vectors(db_path, "m1") == {}
+
+    def test_dimension_change_is_an_error(self, db_path, fake):
+        api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
+        api.add_node("memory-node", "Memory is limited.", db_path=db_path)
+
+        def shorter(texts):
+            return [[1.0, 0.5] for _ in texts]
+
+        with pytest.raises(emb.EmbeddingError, match="dimension 2"):
+            api.embed_nodes(model="m1", embedder=shorter, db_path=db_path)
+        assert "memory-node" not in emb.load_vectors(db_path, "m1")
 
     def test_vectors_survive_network_save(self, db_path, fake):
         api.embed_nodes(model="m1", embedder=fake, db_path=db_path)
@@ -367,6 +429,43 @@ class TestSimilar:
             api.similar("q", model="m", pg_conninfo="postgresql://x", domain_id="d")
 
 
+class TestFidelity:
+
+    def test_faithful_embedder_passes(self, fake):
+        check = emb.fidelity_check(fake, ["cache one", "parser two", "disk three"])
+        assert check["passed"]
+        assert check["cosines"] == pytest.approx([1.0, 1.0, 1.0])
+        assert [len(c) for c in fake.calls] == [1, 1, 1, 3]
+
+    def test_altering_embedder_fails(self):
+        check = emb.fidelity_check(AlteringEmbedder(), ["cache one", "parser two"])
+        assert not check["passed"]
+        assert check["min"] < 0.999
+
+    def test_threshold(self):
+        check = emb.fidelity_check(AlteringEmbedder(), ["cache one", "parser two"], threshold=0.1)
+        assert check["passed"]
+
+    def test_needs_two_texts(self, fake):
+        with pytest.raises(ValueError):
+            emb.fidelity_check(fake, ["only one"])
+
+    def test_embed_check_writes_nothing(self, db_path, fake):
+        before = open(db_path, "rb").read()
+        check = api.embed_check(model="m1", embedder=fake, db_path=db_path)
+        assert check["passed"] and check["source"] == "store"
+        assert len(check["texts"]) == 3
+        assert emb.load_vectors(db_path, "m1") == {}
+        assert open(db_path, "rb").read() == before
+
+    def test_embed_check_uses_samples_on_empty_store(self, tmp_path, fake):
+        path = str(tmp_path / "empty.db")
+        api.init_db(db_path=path)
+        check = api.embed_check(model="m1", embedder=fake, db_path=path)
+        assert check["source"] == "samples"
+        assert check["texts"] == emb.SAMPLE_TEXTS[:4]
+
+
 class TestFormats:
 
     @pytest.fixture
@@ -460,6 +559,43 @@ class TestCli:
         out, _, _ = run_cli("similar", "cache", "--model", "m1", "--url", "http://localhost:9",
                             "--format", "names-only", "--show-out", db_path=db_path)
         assert out.splitlines()[0] == "cache-flush"
+
+    def test_default_batch_size_is_one(self, db_path, patched, fake):
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1", db_path=db_path)
+        assert code == 0
+        assert [len(c) for c in fake.calls] == [1, 1, 1]
+
+    def test_altered_batches_stop_the_command(self, db_path, monkeypatch):
+        altering = AlteringEmbedder()
+        monkeypatch.setattr(emb, "http_embedder", lambda url, model, timeout=60.0, api_key=None: altering)
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1",
+                                 "--batch-size", "3", db_path=db_path)
+        assert code == 1
+        assert "differ from the same texts embedded alone" in err
+        assert "--batch-size 1" in err
+        assert emb.load_vectors(db_path, "m1") == {}
+        out, err, code = run_cli("embed", "--url", "http://localhost:9", "--model", "m1",
+                                 "--batch-size", "3", "--no-fidelity-check", db_path=db_path)
+        assert code == 0
+        assert "Embedded 3 node(s)" in out
+
+    def test_check_exit_codes(self, db_path, monkeypatch):
+        faithful = FakeEmbedder()
+        monkeypatch.setattr(emb, "http_embedder", lambda url, model, timeout=60.0, api_key=None: faithful)
+        out, err, code = run_cli("embed", "--check", "--url", "http://localhost:9", "--model", "m1",
+                                 db_path=db_path)
+        assert code == 0
+        assert "PASS: lowest 1.000000" in out
+        assert len([line for line in out.splitlines() if line.startswith("  1.0000")]) == 3
+
+        altering = AlteringEmbedder()
+        monkeypatch.setattr(emb, "http_embedder", lambda url, model, timeout=60.0, api_key=None: altering)
+        out, err, code = run_cli("embed", "--check", "--url", "http://localhost:9", "--model", "m1",
+                                 db_path=db_path)
+        assert code == 1
+        assert "FAIL" in out
+        assert "single slot" in err
+        assert emb.load_vectors(db_path, "m1") == {}
 
     def test_no_endpoint_error(self, db_path):
         out, err, code = run_cli("similar", "cache", "--model", "m1", db_path=db_path)
