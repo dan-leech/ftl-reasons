@@ -2800,6 +2800,68 @@ def check_stale(
         }
 
 
+def check_quotes(
+    node_id: str | None = None,
+    include_out: bool = False,
+    min_length: int = 12,
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Check that the quotations in belief texts stand in their source files.
+
+    A literal check with no model: text between «…», “…” or straight double
+    quotes is looked up in the node's source files (node.source and sources
+    added with add-source), with whitespace collapsed on both sides. Sources
+    pinned to lines are searched within those lines first, then in the whole
+    file. Read-only.
+
+    Args:
+        node_id: check only this node (whatever its truth value)
+        include_out: also check OUT nodes (default: IN only)
+        min_length: shortest quotation or ellipsis piece checked (default: 12)
+        repos: repo name -> path (defaults to the registered repos)
+
+    Returns: {"nodes": list[dict], "counts": dict[str, int],
+              "nodes_checked": int, "min_length": int}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("check_quotes is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _check
+
+    db_dir = Path(db_path).resolve().parent
+
+    with _with_network(db_path) as net:
+        if node_id is not None and node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        sources: dict[str, list[tuple[str, str]]] = {}
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            conn.close()
+        for nid, ref, pinned in rows:
+            sources.setdefault(nid, []).append((ref or "", pinned or ""))
+        repo_paths = repos
+        if repo_paths is None and net.repos:
+            repo_paths = net.repos
+        if repo_paths:
+            repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+        return _check(
+            net,
+            sources=sources,
+            repos=repo_paths,
+            db_dir=db_dir,
+            node_ids=[node_id] if node_id is not None else None,
+            include_out=include_out,
+            min_length=min_length,
+        )
+
+
 def check_integrity(db_path: str = DEFAULT_DB) -> dict:
     """Verify Merkle hashes for all nodes and justifications.
 
