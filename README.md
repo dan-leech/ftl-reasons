@@ -183,7 +183,7 @@ reasons list --challenged
 | `reasons export` | Export network as JSON |
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes |
-| `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`) |
+| `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
 ## Tests

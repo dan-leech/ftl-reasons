@@ -292,6 +292,18 @@ class TestCheckQuotesApi:
             ("The parser accepts only strict mode input", "FOUND"),
         ]
 
+    def test_visible_to_filters_nodes(self, db_path):
+        api.add_node("open", "«The cache is flushed on every write»",
+                     source="docs/guide.md", db_path=db_path)
+        api.add_node("tagged", "«The parser accepts only strict mode input»",
+                     source="docs/guide.md", access_tags=["restricted"], db_path=db_path)
+        ids = [n["node_id"] for n in api.check_quotes(visible_to=[], db_path=db_path)["nodes"]]
+        assert ids == ["open"]
+        ids = [n["node_id"] for n in api.check_quotes(visible_to=["restricted"], db_path=db_path)["nodes"]]
+        assert ids == ["open", "tagged"]
+        with pytest.raises(PermissionError):
+            api.check_quotes(node_id="tagged", visible_to=[], db_path=db_path)
+
     def test_one_piece_missing_makes_quotation_missing(self, db_path):
         api.add_node("a", '"The cache is flushed ... always on read"',
                      source="docs/guide.md", db_path=db_path)
@@ -485,6 +497,19 @@ class TestCheckQuotesCli:
         out, err, code = run_cli("check-quotes", "--node", "nope", db_path=db_path)
         assert code == 1
         assert "not found" in err
+
+    def test_visible_to_flag(self, db_path):
+        api.add_node("tagged", "«The parser accepts only strict mode input»",
+                     source="docs/guide.md", access_tags=["restricted"], db_path=db_path)
+        out, err, code = run_cli("check-quotes", "--visible-to", "public", db_path=db_path)
+        assert code == 0
+        assert "tagged" not in out
+        out, err, code = run_cli("check-quotes", "--visible-to", "restricted", db_path=db_path)
+        assert "tagged [IN]" in out
+        out, err, code = run_cli("check-quotes", "--node", "tagged", "--visible-to", "public",
+                                 db_path=db_path)
+        assert code == 1
+        assert "Error" in err
 
     def test_pg_refused(self, db_path):
         out, err, code = run_cli("--pg", "postgresql://x", "--domain-id", "d",

@@ -1176,9 +1176,10 @@ def cmd_check_quotes(args):
             node_id=args.node,
             include_out=args.all,
             min_length=args.min_length,
+            visible_to=_parse_visible_to(args),
             db_path=args.db,
         )
-    except (KeyError, ValueError) as e:
+    except (KeyError, ValueError, PermissionError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -3734,6 +3735,8 @@ def main():
                    help="Output format (default: text)")
     p.add_argument("--strict", action="store_true",
                    help="Also exit 1 when a quotation's source cannot be resolved to a file")
+    p.add_argument("--visible-to", metavar="TAG,TAG",
+                   help="Only check nodes whose access_tags are a subset of these tags")
 
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")

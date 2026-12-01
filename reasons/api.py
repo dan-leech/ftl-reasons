@@ -2804,6 +2804,7 @@ def check_quotes(
     node_id: str | None = None,
     include_out: bool = False,
     min_length: int = 12,
+    visible_to: list[str] | None = None,
     repos: dict[str, str] | None = None,
     db_path: str = DEFAULT_DB,
     pg_conninfo=None, domain_id=None,
@@ -2820,7 +2821,10 @@ def check_quotes(
         node_id: check only this node (whatever its truth value)
         include_out: also check OUT nodes (default: IN only)
         min_length: shortest quotation or ellipsis piece checked (default: 12)
+        visible_to: only check nodes whose access_tags are a subset of these
         repos: repo name -> path (defaults to the registered repos)
+
+    Raises PermissionError if node_id is given and not visible to visible_to.
 
     Returns: {"nodes": list[dict], "counts": dict[str, int],
               "nodes_checked": int, "min_length": int}
@@ -2834,6 +2838,19 @@ def check_quotes(
     with _with_network(db_path) as net:
         if node_id is not None and node_id not in net.nodes:
             raise KeyError(f"Node '{node_id}' not found")
+        if node_id is not None:
+            node_ids = [node_id]
+            if visible_to is not None and not _is_visible(net.nodes[node_id], visible_to):
+                raise PermissionError(
+                    f"Node '{node_id}' requires access tags not in {visible_to}"
+                )
+        elif visible_to is not None:
+            node_ids = [
+                nid for nid, node in sorted(net.nodes.items())
+                if (include_out or node.truth_value == "IN") and _is_visible(node, visible_to)
+            ]
+        else:
+            node_ids = None
         sources: dict[str, list[tuple[str, str]]] = {}
         conn = sqlite3.connect(db_path)
         try:
@@ -2856,7 +2873,7 @@ def check_quotes(
             sources=sources,
             repos=repo_paths,
             db_dir=db_dir,
-            node_ids=[node_id] if node_id is not None else None,
+            node_ids=node_ids,
             include_out=include_out,
             min_length=min_length,
         )
