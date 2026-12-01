@@ -1401,6 +1401,8 @@ def cmd_embed(args):
                 model=args.model,
                 timeout=args.timeout,
                 threshold=args.fidelity_threshold,
+                status=args.status,
+                visible_to=_parse_visible_to(args),
                 db_path=args.db,
             )
         except (EmbeddingError, ValueError) as e:
@@ -1414,9 +1416,9 @@ def cmd_embed(args):
         verdict = "PASS" if check["passed"] else "FAIL"
         print(f"{verdict}: lowest {check['min']:.6f}, threshold {check['threshold']}")
         if not check["passed"]:
-            print("The server alters the items of multi-input requests (as llama.cpp does with more "
-                  "than one slot). Use --batch-size 1, or run the server with a single slot "
-                  "(llama.cpp: --parallel 1).", file=sys.stderr)
+            print("The server alters the items of multi-input requests (seen with a llama.cpp "
+                  "server run with more than one slot). Use --batch-size 1, or run the server "
+                  "with a single slot (llama.cpp: --parallel 1).", file=sys.stderr)
             sys.exit(1)
         return
     try:
@@ -1428,6 +1430,8 @@ def cmd_embed(args):
             timeout=args.timeout,
             fidelity=not args.no_fidelity_check,
             fidelity_threshold=args.fidelity_threshold,
+            status=args.status,
+            visible_to=_parse_visible_to(args),
             db_path=args.db,
         )
     except (EmbeddingError, ValueError) as e:
@@ -3886,6 +3890,10 @@ def main():
                    help="Lowest cosine admitted by the fidelity check (default: 0.999)")
     p.add_argument("--check", action="store_true",
                    help="Only run the fidelity check against the endpoint, print the cosines, store nothing")
+    p.add_argument("--status", choices=["IN", "OUT", "all"], default="all",
+                   help="Which nodes to embed; their texts are sent to the endpoint (default: all)")
+    p.add_argument("--visible-to", metavar="TAG,TAG",
+                   help="Only embed nodes whose access_tags are a subset of these tags")
 
     # similar
     p = sub.add_parser("similar", help="List nodes nearest in meaning to a query (embedding cosine)")

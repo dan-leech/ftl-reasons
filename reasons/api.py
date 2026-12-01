@@ -3325,11 +3325,16 @@ def embed_nodes(
     timeout: float = 60.0,
     fidelity: bool = True,
     fidelity_threshold: float = 0.999,
+    status: str = "all",
+    visible_to: list[str] | None = None,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     db_path: str = DEFAULT_DB,
     pg_conninfo=None, domain_id=None,
 ) -> dict:
     """Compute embedding vectors for nodes that have none for the model or whose text changed.
+
+    The text of every selected node is sent to the endpoint; status and
+    visible_to limit the selection.
 
     Vectors come from an OpenAI-compatible endpoint (POST {url}/v1/embeddings),
     one request at a time, are L2-normalised and stored in the node_embeddings
@@ -3345,6 +3350,8 @@ def embed_nodes(
         fidelity: with batch_size > 1, first check that batched vectors equal
             single-text vectors (see embeddings.fidelity_check)
         fidelity_threshold: lowest admissible cosine in that check
+        status: "all" (default), "IN" or "OUT": which nodes to embed
+        visible_to: only embed nodes whose access_tags are a subset of these
         embedder: a function texts -> vectors used instead of the endpoint
 
     Returns: {"embedded": int, "current": int, "fidelity": dict | None,
@@ -3362,13 +3369,25 @@ def embed_nodes(
         embedder = emb.http_embedder(url, model, timeout=timeout)
 
     with _with_network(db_path) as net:
-        texts = {nid: node.text for nid, node in net.nodes.items()}
+        texts = _embedding_texts(net, status, visible_to)
+        all_ids = set(net.nodes)
 
     counts = emb.embed_texts(db_path, texts, model, embedder,
                              batch_size=batch_size, force=force,
                              fidelity=fidelity, fidelity_threshold=fidelity_threshold)
-    removed = emb.prune_vectors(db_path, model, set(texts))
+    removed = emb.prune_vectors(db_path, model, all_ids)
     return {**counts, "removed": removed, "model": model, "total": len(texts)}
+
+
+def _embedding_texts(net, status: str, visible_to: list[str] | None) -> dict[str, str]:
+    """node_id -> text of the nodes selected by truth value and access tags."""
+    if status not in ("all", "IN", "OUT"):
+        raise ValueError(f"status must be 'all', 'IN' or 'OUT', got {status!r}")
+    return {
+        nid: node.text for nid, node in net.nodes.items()
+        if (status == "all" or node.truth_value == status)
+        and (visible_to is None or _is_visible(node, visible_to))
+    }
 
 
 def embed_check(
@@ -3376,14 +3395,16 @@ def embed_check(
     model: str | None = None,
     timeout: float = 60.0,
     threshold: float = 0.999,
+    status: str = "all",
+    visible_to: list[str] | None = None,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     db_path: str = DEFAULT_DB,
     pg_conninfo=None, domain_id=None,
 ) -> dict:
     """Run the batching fidelity check alone against the endpoint; store nothing.
 
-    Uses up to four texts of the store (sample sentences where it has fewer
-    than two), embeds each alone and then all in one request, and returns
+    Uses up to four texts of the store, selected by status and visible_to as
+    for embed_nodes (sample sentences where fewer than two are selected), embeds each alone and then all in one request, and returns
     the cosine of each text's two vectors (see embeddings.fidelity_check).
     """
     if pg_conninfo:
@@ -3395,7 +3416,8 @@ def embed_check(
         embedder = emb.http_embedder(url, model, timeout=timeout)
 
     with _with_network(db_path) as net:
-        texts = [net.nodes[nid].text for nid in sorted(net.nodes)][:emb.FIDELITY_SAMPLE_SIZE]
+        selected = _embedding_texts(net, status, visible_to)
+        texts = [selected[nid] for nid in sorted(selected)][:emb.FIDELITY_SAMPLE_SIZE]
     source = "store"
     if len(texts) < 2:
         texts = list(emb.SAMPLE_TEXTS[:emb.FIDELITY_SAMPLE_SIZE])
@@ -3465,6 +3487,9 @@ def similar(
     if len(vectors) != 1 or not vectors[0]:
         raise emb.EmbeddingError("embedder returned no vector for the query")
     query_vector = emb.normalize(vectors[0])
+    stored_dim = emb.stored_dimension(db_path, model)
+    if stored_dim is not None and len(query_vector) != stored_dim:
+        raise emb.dimension_error(model, len(query_vector), stored_dim, what="a query vector")
 
     embedded = 0
     if embed_missing:

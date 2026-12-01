@@ -178,7 +178,7 @@ reasons list --challenged
 | `reasons propagate` | Recompute all truth values |
 | `reasons log` | Show propagation audit trail |
 | `reasons search QUERY` | Search nodes by text or ID (case-insensitive) |
-| `reasons embed` | Compute embedding vectors for nodes with none or a changed text (`--url`, `--model`, `--force`, `--check`) |
+| `reasons embed` | Compute embedding vectors for nodes with none or a changed text (`--url`, `--model`, `--force`, `--check`, `--status`, `--visible-to`) |
 | `reasons similar QUERY` | List nodes nearest in meaning to a query, with scores (`--top N`, `--show-out`, `--format`) |
 | `reasons list` | List with filters (`--status`, `--premises`, `--has-dependents`, `--challenged`) |
 | `reasons import-beliefs FILE` | Import a beliefs.md registry (auto-detects nogoods.md) |
@@ -210,7 +210,13 @@ run with more than one slot, not with a later one), which makes every
 similarity wrong without an error. So `embed` sends one text per request, in sequence, by
 default; a larger `--batch-size` first checks that each text embedded alone and
 in a batch gives the same vector, and stops if not. `reasons embed --check` runs
-that check alone. Vectors are L2-normalised before they are stored.
+that check alone. Vectors are L2-normalised before they are stored, and a
+model whose vectors change dimension under the same name is an error in both
+`embed` and `similar`; embed it under another `--model` name.
+
+`embed` sends the text of every node it embeds to the endpoint, OUT and
+access-tagged nodes included by default. Where the endpoint is not on the
+machine, `--status IN` and `--visible-to TAG,TAG` limit what is sent.
 
 Vectors are stored in the database per node and model, with the hash of the
 text they were computed from; `similar` reports nodes whose vector is missing

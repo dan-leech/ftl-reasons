@@ -7,16 +7,17 @@ the ``node_embeddings`` table keyed by (node_id, model), with the SHA-256
 of the text they were computed from, so a node is embedded again only
 when its text changes.
 
-Some local servers (llama.cpp with more than one slot, for one) return
-altered vectors for the items of a multi-input request: the same text
-comes back at a cosine well below 1 against its own embedding taken
-alone. So texts are sent one per request by default, strictly in
-sequence, and a larger batch is admitted only after a fidelity check
-that compares each text embedded alone with the same text in a batch.
-Vectors are L2-normalised on receipt.
+Some local servers have returned altered vectors for the items of a
+multi-input request (seen with a llama.cpp server run with more than one
+slot): the same text came back at a cosine well below 1 against its own
+embedding taken alone. So texts are sent one per request by default,
+strictly in sequence, and a larger batch is admitted only after a
+fidelity check that compares each text embedded alone with the same text
+in a batch. Vectors are L2-normalised on receipt, and every vector of a
+model must have the dimension of the vectors already stored for it.
 
-Cosine similarity uses numpy when it is importable and plain Python
-otherwise.
+Cosine similarity is computed in plain Python: about 0.4 s for 5000
+vectors of dimension 1024 on a laptop, which is enough for a belief store.
 
 A similarity is a hint for a reader. It is no ground to merge, retract
 or justify a belief.
@@ -34,11 +35,6 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 
 from .storage import EMBEDDINGS_SCHEMA
-
-try:
-    import numpy as _np
-except ImportError:  # numpy is optional
-    _np = None
 
 ENV_URL = "REASONS_EMBED_URL"
 ENV_MODEL = "REASONS_EMBED_MODEL"
@@ -152,10 +148,19 @@ def parse_response(payload, expected: int, endpoint: str = "endpoint") -> list[l
         raise EmbeddingError(
             f"embedding endpoint {endpoint} returned {got} vector(s) for {expected} input(s)"
         )
+    if not all(isinstance(item, dict) for item in data):
+        raise EmbeddingError(f"embedding endpoint {endpoint} returned a malformed vector")
+    indices = [item.get("index") for item in data]
+    if (not all(type(i) is int for i in indices)
+            or sorted(indices) != list(range(expected))):
+        raise EmbeddingError(
+            f"embedding endpoint {endpoint} returned index values {indices} "
+            f"for {expected} input(s); each of 0..{expected - 1} must appear once"
+        )
     try:
-        items = sorted(data, key=lambda item: item.get("index", 0))
+        items = sorted(data, key=lambda item: item["index"])
         return [[float(x) for x in item["embedding"]] for item in items]
-    except (AttributeError, KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError) as e:
         raise EmbeddingError(f"embedding endpoint {endpoint} returned a malformed vector") from e
 
 
@@ -194,16 +199,15 @@ def cosine(a: list[float], b: list[float]) -> float:
 
 def cosine_scores(query: list[float], blobs: list[bytes], dim: int) -> list[float]:
     """Cosine of query against each packed vector of dimension dim."""
-    if not blobs:
-        return []
-    if _np is not None:
-        matrix = _np.frombuffer(b"".join(blobs), dtype="<f4").reshape(len(blobs), dim).astype(_np.float64)
-        q = _np.asarray(query, dtype=_np.float64)
-        norms = _np.linalg.norm(matrix, axis=1) * _np.linalg.norm(q)
-        dots = matrix @ q
-        scores = _np.divide(dots, norms, out=_np.zeros_like(dots), where=norms > 0)
-        return [float(s) for s in scores]
     return [cosine(query, unpack(blob, dim)) for blob in blobs]
+
+
+def dimension_error(model: str, got: int, stored: int, what: str = "a vector") -> EmbeddingError:
+    return EmbeddingError(
+        f"the endpoint returned {what} of dimension {got} for model {model!r}, but the vectors "
+        f"stored for it have dimension {stored}: the model behind this name has changed. "
+        "Embed under another --model name."
+    )
 
 
 # --- fidelity ---
@@ -251,9 +255,9 @@ def fidelity_error_message(check: dict) -> str:
     return (
         f"texts embedded in one request differ from the same texts embedded alone "
         f"(lowest cosine {check['min']:.4f} < {check['threshold']} over {len(check['texts'])} texts). "
-        "The server alters the items of multi-input requests, as llama.cpp does with more "
-        "than one slot, so every similarity would be wrong. Use --batch-size 1, or run the "
-        "server with a single slot (llama.cpp: --parallel 1)."
+        "The server alters the items of multi-input requests (seen with a llama.cpp server "
+        "run with more than one slot), so every similarity would be wrong. Use --batch-size 1, "
+        "or run the server with a single slot (llama.cpp: --parallel 1)."
     )
 
 
@@ -309,7 +313,10 @@ def embed_texts(
     batch runs before anything is stored, and a failure raises
     FidelityError (fidelity=False skips it). Vectors are L2-normalised;
     a zero vector, or one whose dimension differs from the model's stored
-    dimension, raises EmbeddingError and its batch is not stored. Each
+    dimension, raises EmbeddingError and its batch is not stored. When
+    nothing needs embedding but the model has stored vectors, one text is
+    embedded (not stored) to confirm the endpoint still answers in the
+    stored dimension. Each
     batch is committed as it arrives, so an interrupted run keeps what it
     computed.
 
@@ -333,6 +340,12 @@ def embed_texts(
             raise FidelityError(fidelity_error_message(check))
 
     dim = stored_dimension(db_path, model)
+    if dim is not None and not todo and texts:
+        probe = embedder([texts[min(texts)]])
+        if len(probe) != 1:
+            raise EmbeddingError(f"embedder returned {len(probe)} vector(s) for 1 input")
+        if len(probe[0]) != dim:
+            raise dimension_error(model, len(probe[0]), dim)
     conn = _connect(db_path)
     try:
         for start in range(0, len(todo), batch_size):
@@ -347,11 +360,7 @@ def embed_texts(
                 if dim is None:
                     dim = len(vector)
                 if len(vector) != dim:
-                    raise EmbeddingError(
-                        f"embedder returned a vector of dimension {len(vector)} for {nid}; "
-                        f"vectors stored for model {model!r} have dimension {dim} "
-                        "(a different model under the same name? use another --model name)"
-                    )
+                    raise dimension_error(model, len(vector), dim, what=f"a vector for {nid}")
                 try:
                     unit = normalize(vector)
                 except EmbeddingError as e:
