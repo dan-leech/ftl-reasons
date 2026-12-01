@@ -115,6 +115,52 @@ class TestExtractQuotations:
         assert extract_quotations(text) == ["Система хранит только проверенные утверждения"]
 
 
+class TestStrayStraightQuotes:
+    """A stray straight quote must not shift the pairing of other quotations."""
+
+    def test_inch_mark_before_typographic_and_straight_quotations(self):
+        text = ('A 12" ruler is used. «The cache is flushed on every write» and '
+                '"The parser accepts only strict mode input".')
+        assert extract_quotations(text) == [
+            "The cache is flushed on every write",
+            "The parser accepts only strict mode input",
+        ]
+
+    def test_inch_mark_between_quotations(self):
+        text = ('"The parser accepts only strict mode input" on a 12" screen, '
+                '«The cache is flushed on every write».')
+        assert extract_quotations(text) == [
+            "The parser accepts only strict mode input",
+            "The cache is flushed on every write",
+        ]
+
+    def test_dangling_straight_quote_at_end(self):
+        text = '«The cache is flushed on every write» and then a dangling "'
+        assert extract_quotations(text) == ["The cache is flushed on every write"]
+
+    def test_dangling_straight_quote_at_start(self):
+        text = '" stray mark, then “The cache is flushed on every write” here.'
+        assert extract_quotations(text) == ["The cache is flushed on every write"]
+
+    def test_code_assignment_is_not_an_opening(self):
+        text = 'Set mode="strict" and read «The cache is flushed on every write».'
+        assert extract_quotations(text, min_length=3) == [
+            "strict", "The cache is flushed on every write",
+        ]
+
+    def test_straight_span_cannot_swallow_typographic_quotation(self):
+        text = 'He said "first, «The cache is flushed on every write», last" twice.'
+        assert extract_quotations(text) == ["The cache is flushed on every write"]
+
+    def test_straight_quotes_inside_typographic_quotation_kept(self):
+        text = 'A 12" ruler; «the key "mode" selects the parser» here.'
+        assert extract_quotations(text) == ['the key "mode" selects the parser']
+
+    def test_two_straight_quotations(self):
+        text = 'Both "first quotation here" and "second quotation here" stand.'
+        assert extract_quotations(text) == ["first quotation here", "second quotation here"]
+
+
 class TestSplitPieces:
 
     @pytest.mark.parametrize("quote", [
@@ -158,6 +204,17 @@ class TestHelpers:
         assert index.find_line("four") == 4
         assert index.find_line("five") is None
 
+    def test_word_boundary_at_both_ends(self):
+        index = CollapsedText("Wrong data is recalculated later.")
+        assert index.find_line("ong data is recalculated later") is None
+        assert index.find_line("Wrong data is recalculated late") is None
+        assert index.find_line("Wrong data is recalculated later") == 1
+        assert index.find_line("data is recalculated later.") == 1
+
+    def test_boundary_does_not_apply_to_punctuation_ends(self):
+        index = CollapsedText("x(a, b) is the call.")
+        assert index.find_line("(a, b) is the call") == 1
+
     def test_collapsed_text_first_line_offset(self):
         index = CollapsedText("alpha\nbeta", first_line=10)
         assert index.find_line("beta") == 11
@@ -195,6 +252,45 @@ class TestCheckQuotesApi:
         assert q["status"] == "FOUND"
         assert [p["status"] for p in q["pieces"]] == ["FOUND", "FOUND"]
         assert q["line"] == 8
+
+    def test_pieces_in_reverse_order_are_missing(self, db_path):
+        api.add_node("a", "«Unknown keys are rejected with an error ... "
+                     "The parser accepts only strict mode input»",
+                     source="docs/guide.md", db_path=db_path)
+        [q] = _quotes(api.check_quotes(db_path=db_path), "a")
+        assert q["status"] == "MISSING"
+        assert q["line"] is None
+        assert [p["status"] for p in q["pieces"]] == ["FOUND", "MISSING"]
+
+    def test_pieces_in_order_within_pinned_lines(self, db_path):
+        api.add_node("a", "«The parser accepts only strict ... Unknown keys are rejected»",
+                     source="docs/guide.md:3-5", db_path=db_path)
+        [q] = _quotes(api.check_quotes(db_path=db_path), "a")
+        assert q["status"] == "FOUND"
+        assert [p["line"] for p in q["pieces"]] == [3, 5]
+
+    def test_pieces_in_order_only_across_the_pin(self, db_path):
+        api.add_node("a", "«The parser accepts only strict ... The cache is flushed»",
+                     source="docs/guide.md:3-5", db_path=db_path)
+        [q] = _quotes(api.check_quotes(db_path=db_path), "a")
+        assert q["status"] == "FOUND ELSEWHERE"
+        assert [p["line"] for p in q["pieces"]] == [3, 8]
+
+    def test_inside_word_is_missing(self, workdir, db_path):
+        (workdir / "docs" / "word.md").write_text("Wrong data is recalculated later.\n")
+        api.add_node("a", "«ong data is recalculated later»", source="docs/word.md", db_path=db_path)
+        [q] = _quotes(api.check_quotes(db_path=db_path), "a")
+        assert q["status"] == "MISSING"
+
+    def test_stray_inch_mark_end_to_end(self, db_path):
+        api.add_node("a", 'A 12" ruler is used. «The cache is flushed on every write» and '
+                     '"The parser accepts only strict mode input".',
+                     source="docs/guide.md", db_path=db_path)
+        result = api.check_quotes(db_path=db_path)
+        assert [(q["quote"], q["status"]) for q in _quotes(result, "a")] == [
+            ("The cache is flushed on every write", "FOUND"),
+            ("The parser accepts only strict mode input", "FOUND"),
+        ]
 
     def test_one_piece_missing_makes_quotation_missing(self, db_path):
         api.add_node("a", '"The cache is flushed ... always on read"',

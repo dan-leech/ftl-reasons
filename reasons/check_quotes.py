@@ -3,7 +3,29 @@
 A literal check, with no model. The text between «…», “…” or straight
 double quotes is taken as a quotation and looked up in the file the
 belief names as its source, with whitespace collapsed on both sides.
-A quotation holding an ellipsis is checked as its pieces.
+
+How quotation marks pair:
+    1. Typographic pairs («…», “…”) are found first, on their own terms:
+       they nest among themselves, straight quotes inside them are part of
+       their text, and an opening mark never closed is ignored. Only the
+       outermost typographic quotation is checked.
+    2. Straight quotes pair only in the text outside the typographic
+       quotations, so a straight-quote span can neither swallow nor hide a
+       typographic quotation. A straight quote opens a quotation only where
+       it is preceded by the start of the text or a character that is not a
+       letter or digit, and followed by a character that is not whitespace;
+       it closes one only where it is preceded by a character that is not
+       whitespace, and followed by the end of the text or a character that is
+       not a letter or digit. A mark that can do neither (the inch mark in
+       `12" ruler`, a dangling `"`) is ignored and shifts no other pairing.
+
+How a quotation is matched:
+    - Case and every character count; whitespace runs are collapsed on both
+      sides.
+    - A quotation holding an ellipsis is checked as its pieces, which must
+      stand in the source in their order, each after the one before.
+    - Where a piece begins (ends) with a letter or digit, the source must not
+      have a letter or digit just before (after) it: no match inside a word.
 
 Statuses, per quotation:
     FOUND            found (within the pinned lines, where the source has them)
@@ -28,8 +50,8 @@ STATUSES = (FOUND, FOUND_ELSEWHERE, MISSING, UNRESOLVED)
 
 DEFAULT_MIN_LENGTH = 12
 
-# Opening mark -> closing mark. A straight quote closes itself.
-_PAIRS = {"«": "»", "“": "”", '"': '"'}
+# Typographic opening mark -> closing mark.
+_PAIRS = {"«": "»", "“": "”"}
 
 # "...", "…", optionally in brackets ("[...]", "(…)"), with any spacing.
 _ELLIPSIS = re.compile(r"\s*[\[(]?\s*(?:\.{3,}|…)\s*[\])]?\s*")
@@ -64,25 +86,65 @@ def _closing_index(text: str, start: int) -> int | None:
     return None
 
 
-def extract_quotations(text: str, min_length: int = DEFAULT_MIN_LENGTH) -> list[str]:
-    """Return the outermost quotations in text, whitespace collapsed.
-
-    Quotations shorter than min_length (after collapsing) are skipped.
-    A nested quotation is part of its outer one and is not returned
-    on its own. An opening mark that is never closed is ignored.
-    """
-    quotes = []
+def _typographic_spans(text: str) -> list[tuple[int, int]]:
+    """(open, close) indexes of the outermost typographic quotations."""
+    spans = []
     i = 0
     while i < len(text):
         if text[i] in _PAIRS:
             end = _closing_index(text, i)
             if end is not None:
-                quote = collapse_whitespace(text[i + 1:end])
-                if len(quote) >= min_length:
-                    quotes.append(quote)
+                spans.append((i, end))
                 i = end + 1
                 continue
         i += 1
+    return spans
+
+
+def _can_open(text: str, j: int) -> bool:
+    before = text[j - 1] if j > 0 else ""
+    after = text[j + 1] if j + 1 < len(text) else ""
+    return (not before or not before.isalnum()) and bool(after) and not after.isspace()
+
+
+def _can_close(text: str, j: int) -> bool:
+    before = text[j - 1] if j > 0 else ""
+    after = text[j + 1] if j + 1 < len(text) else ""
+    return bool(before) and not before.isspace() and (not after or not after.isalnum())
+
+
+def _straight_spans(text: str, lo: int, hi: int) -> list[tuple[int, int]]:
+    """(open, close) indexes of straight-quoted quotations within text[lo:hi]."""
+    spans = []
+    opened = None
+    for j in range(lo, hi):
+        if text[j] != '"':
+            continue
+        if opened is not None and _can_close(text, j):
+            spans.append((opened, j))
+            opened = None
+        elif _can_open(text, j):
+            opened = j
+    return spans
+
+
+def extract_quotations(text: str, min_length: int = DEFAULT_MIN_LENGTH) -> list[str]:
+    """Return the outermost quotations in text, in order, whitespace collapsed.
+
+    See the module docstring for how quotation marks pair. Quotations
+    shorter than min_length (after collapsing) are skipped.
+    """
+    typographic = _typographic_spans(text)
+    spans = list(typographic)
+    lo = 0
+    for start, end in typographic + [(len(text), len(text))]:
+        spans.extend(_straight_spans(text, lo, start))
+        lo = end + 1
+    quotes = []
+    for start, end in sorted(spans):
+        quote = collapse_whitespace(text[start + 1:end])
+        if len(quote) >= min_length:
+            quotes.append(quote)
     return quotes
 
 
@@ -135,14 +197,53 @@ class CollapsedText:
         self._newlines = [m.start() for m in re.finditer("\n", text)]
         self._first_line = first_line
 
-    def find_line(self, piece: str) -> int | None:
-        """Line number where piece starts, or None if piece is not in the text."""
-        i = self.text.find(piece)
-        if i < 0 or not piece:
+    def find(self, piece: str, start: int = 0) -> int | None:
+        """Index of piece at or after start, not inside a word; None if absent.
+
+        Where piece begins (ends) with a letter or digit, the character just
+        before (after) the match must not be a letter or digit.
+        """
+        if not piece:
             return None
+        text = self.text
+        left = piece[0].isalnum()
+        right = piece[-1].isalnum()
+        i = text.find(piece, start)
+        while i >= 0:
+            end = i + len(piece)
+            if ((not left or i == 0 or not text[i - 1].isalnum())
+                    and (not right or end == len(text) or not text[end].isalnum())):
+                return i
+            i = text.find(piece, i + 1)
+        return None
+
+    def line_at(self, i: int) -> int:
+        """Line number of the original text at collapsed index i."""
         k = bisect.bisect_right(self._collapsed_starts, i) - 1
         original = self._original_starts[k] + (i - self._collapsed_starts[k])
         return self._first_line + bisect.bisect_right(self._newlines, original)
+
+    def find_line(self, piece: str) -> int | None:
+        """Line number where piece starts, or None if piece is not in the text."""
+        i = self.find(piece)
+        return None if i is None else self.line_at(i)
+
+    def find_sequence(self, pieces: list[str]) -> list[int | None]:
+        """Line of each piece, each searched after the end of the one before.
+
+        A piece not found is None, and the next is searched after the last
+        piece found.
+        """
+        lines: list[int | None] = []
+        pos = 0
+        for piece in pieces:
+            i = self.find(piece, pos)
+            if i is None:
+                lines.append(None)
+            else:
+                lines.append(self.line_at(i))
+                pos = i + len(piece)
+        return lines
 
 
 class _FileIndex:
@@ -161,15 +262,24 @@ class _FileIndex:
         return self._ranges[key]
 
 
-def _check_piece(piece: str, index: _FileIndex, pin: tuple[int, int] | None) -> tuple[str, int | None]:
+def _check_pieces(
+    pieces: list[str], index: _FileIndex, pin: tuple[int, int] | None,
+) -> tuple[str, list[tuple[str, str, int | None]]]:
+    """Status of a quotation's pieces in one file, and (piece, status, line) of each.
+
+    FOUND when all pieces stand in order within the pinned lines (or the
+    whole file, where there is no pin); FOUND ELSEWHERE when they do so only
+    in the whole file; MISSING otherwise.
+    """
     if pin is not None:
-        line = index.lines(*pin).find_line(piece)
-        if line is not None:
-            return FOUND, line
-    line = index.whole.find_line(piece)
-    if line is None:
-        return MISSING, None
-    return (FOUND_ELSEWHERE if pin is not None else FOUND), line
+        lines = index.lines(*pin).find_sequence(pieces)
+        if all(line is not None for line in lines):
+            return FOUND, [(p, FOUND, line) for p, line in zip(pieces, lines)]
+    lines = index.whole.find_sequence(pieces)
+    found = FOUND_ELSEWHERE if pin is not None else FOUND
+    checked = [(p, found if line is not None else MISSING, line) for p, line in zip(pieces, lines)]
+    status = found if all(line is not None for line in lines) else MISSING
+    return status, checked
 
 
 def _format_range(pin: tuple[int, int] | None) -> str | None:
@@ -270,8 +380,7 @@ def check_quotes(
             else:
                 best = None
                 for ref, path, pin in resolved:
-                    checked = [(p, *_check_piece(p, indexes[path], pin)) for p in pieces]
-                    status = max((c[1] for c in checked), key=_RANK.__getitem__)
+                    status, checked = _check_pieces(pieces, indexes[path], pin)
                     candidate = (_RANK[status], ref, path, pin, status, checked)
                     if best is None or candidate[0] < best[0]:
                         best = candidate
@@ -281,7 +390,7 @@ def check_quotes(
                     "status": status,
                     "source": ref,
                     "path": str(path),
-                    "line": checked[0][2],
+                    "line": checked[0][2] if status != MISSING else None,
                     "pinned_lines": _format_range(pin),
                 }
                 if len(pieces) > 1:
