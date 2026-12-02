@@ -1100,7 +1100,9 @@ class TestDerive:
         assert "Prompt" in out
         assert "a" in out
 
-    def test_derive_dry_run_empty(self, db_path):
+    def test_derive_dry_run_empty(self, db_path, tmp_path, monkeypatch):
+        # reviews/ is created before derive finds nothing to derive from.
+        monkeypatch.chdir(tmp_path)
         run_cli("init", db_path=db_path)
         out, err, code = run_cli("derive", "--dry-run", db_path=db_path)
         assert code == 1
