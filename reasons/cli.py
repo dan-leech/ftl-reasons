@@ -13,6 +13,13 @@ from pathlib import Path
 from importlib.metadata import version as _pkg_version
 
 from . import api
+from . import model_calls
+
+
+# Exit code of a command refused because model calls are refused. The CLI
+# otherwise exits 0, 1 (an error) or 2 (argparse usage error), so 3 tells a
+# caller that nothing was sent to a model without parsing stderr.
+EXIT_MODEL_CALLS_REFUSED = 3
 
 
 def cmd_init(args):
@@ -3185,6 +3192,87 @@ def cmd_contradictions(args):
         print(f"  {cost}", file=sys.stderr)
 
 
+def cmd_model_calls(args):
+    kwargs = _backend_kwargs(args)
+    try:
+        if args.action == "refuse":
+            result = api.refuse_model_calls(**kwargs)
+        elif args.action == "allow":
+            result = api.allow_model_calls(**kwargs)
+        else:
+            result = api.model_calls_status(**kwargs)
+    except FileNotFoundError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Model calls: {'refused' if result['refused'] else 'allowed'}")
+    store_state = "refuse" if result["store_refuses"] else "not set"
+    print(f"  store {result['store']}: key {model_calls.STORE_KEY} {store_state}")
+    if result["env_refuses"]:
+        env_state = "set, refuses"
+    else:
+        env_state = "not set"
+    print(f"  environment {model_calls.NO_MODEL_ENV}: {env_state}")
+
+
+# Commands that send store text to a model, each with whether this
+# invocation does: a mode such as --dry-run or --no-llm calls no model and
+# keeps working when model calls are refused.
+_MODEL_CALLING_COMMANDS = {
+    "ask": lambda a: a.dual or not a.no_synth,
+    "build-wiki": lambda a: bool(a.model),
+    "classify-defeaters": lambda a: True,
+    "contradictions": lambda a: not a.accept,
+    "derive": lambda a: not a.dry_run,
+    "list-negative": lambda a: not a.no_llm,
+    "propose-update": lambda a: True,
+    "repair": lambda a: True,
+    "repair-premises": lambda a: True,
+    "repair-smuggled": lambda a: True,
+    "report": lambda a: bool(a.model),
+    "report-gated": lambda a: bool(a.model),
+    "research": lambda a: True,
+    "review-beliefs": lambda a: True,
+    "review-justifications": lambda a: True,
+    "review-premises": lambda a: True,
+    "verify": lambda a: not a.dry_run,
+}
+
+# Of those, the ones that run on PostgreSQL; the rest refuse --pg themselves.
+_PG_MODEL_CALLING_COMMANDS = {"list-negative", "report", "report-gated", "verify"}
+
+
+def _model_store(args):
+    """The store a command works on: a SQLite path, a PgStore, or None."""
+    pg = getattr(args, "pg", None) or os.environ.get("REASONS_PG_CONNINFO")
+    if pg:
+        did = (getattr(args, "domain_id", None)
+               or getattr(args, "project_id", None)
+               or os.environ.get("REASONS_DOMAIN_ID")
+               or os.environ.get("REASONS_PROJECT_ID"))
+        return model_calls.PgStore(pg, did) if did else None
+    return getattr(args, "db", None)
+
+
+def _refuse_model_calls_early(args, store):
+    """Exit before a model-calling command reads anything, if refused."""
+    calls_model = _MODEL_CALLING_COMMANDS.get(args.command)
+    if calls_model is None or not calls_model(args):
+        return
+    if (isinstance(store, model_calls.PgStore)
+            and args.command not in _PG_MODEL_CALLING_COMMANDS):
+        store = None
+    try:
+        refused = model_calls.refusal(store)
+    except Exception as e:
+        print(f"Error: cannot read the store's {model_calls.STORE_KEY} key, "
+              f"so the command does not run: {e}", file=sys.stderr)
+        sys.exit(1)
+    if refused is not None:
+        print(f"Error: {refused}", file=sys.stderr)
+        sys.exit(EXIT_MODEL_CALLS_REFUSED)
+
+
 def cmd_namespaces(args):
     result = api.list_namespaces(**_backend_kwargs(args))
     if not result["namespaces"]:
@@ -4055,6 +4143,15 @@ def main():
     p.add_argument("--accept", metavar="FILE",
                    help="Apply a reviewed contradiction plan file")
 
+    # model-calls
+    p = sub.add_parser(
+        "model-calls",
+        help="Refuse, allow or show model calls for this store "
+             "(refused commands exit 3; REASONS_NO_MODEL also refuses)")
+    p.add_argument("action", choices=["refuse", "allow", "status"],
+                   help="refuse: set the store's model_calls key; "
+                        "allow: remove it; status: show both switches")
+
     # list
     p = sub.add_parser("list", help="List nodes with filters")
     p.add_argument("--status", choices=["IN", "OUT"], help="Filter by truth value")
@@ -4187,5 +4284,13 @@ def main():
         "research": cmd_repair,
         "contradictions": cmd_contradictions,
         "namespaces": cmd_namespaces,
+        "model-calls": cmd_model_calls,
     }
-    commands[args.command](args)
+    store = _model_store(args)
+    _refuse_model_calls_early(args, store)
+    try:
+        with model_calls.using_store(store):
+            commands[args.command](args)
+    except model_calls.ModelCallsRefused as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(EXIT_MODEL_CALLS_REFUSED)

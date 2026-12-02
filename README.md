@@ -184,6 +184,16 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
+| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a `model_calls` key in its metadata, kept by every copy of the file), allow them again, or show both switches |
+
+### Refusing model calls
+
+Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when either switch is set. They print the reason on stderr and exit with code 3; nothing is sent. Modes that call no model (`--dry-run`, `--no-llm`, `ask --no-synth`, `contradictions --accept`, reports and wikis without `--model`) keep working. The Python API raises `ModelCallsRefused` instead.
+
+| Switch | Effect |
+|--------|--------|
+| `REASONS_NO_MODEL` | Set to anything other than empty or `0`: refuses model calls in this environment, for every store |
+| `reasons model-calls refuse` | Refuses model calls on this store (SQLite or PostgreSQL domain) until `reasons model-calls allow` |
 
 ## Tests
 
