@@ -1252,8 +1252,16 @@ def cmd_check_sources(args):
                 print(f"          new pin: {_pin_command(repinned[v['node_id']])}")
         for v in result["drifted"]:
             print(f"  DRIFTED {v['node_id']}  {v['source']} lines {v['old_lines']} -> "
-                  f"{v['new_lines']} (text found once elsewhere; {v['why']}; not broken, "
-                  "not re-pinned)")
+                  f"{v['new_lines']} (unverified: may be a change; the pinned text stands "
+                  f"once elsewhere, but {v['why']}; not broken, not re-pinned)")
+            now = v.get("text_at_old_lines")
+            if now is None:
+                print(f"          now at lines {v['old_lines']}: (past the end of the file)")
+            else:
+                for i, line in enumerate(now.split("\n")):
+                    label = f"now at lines {v['old_lines']}:" if i == 0 else " " * (
+                        len(v["old_lines"]) + 14)
+                    print(f"          {label} | {line}")
             print(f"          proposed pin: {_pin_command(v['pin'])}")
             print(f"          accept it with: reasons review-source {v['node_id']} --accept")
         by_why = {}
@@ -1265,6 +1273,8 @@ def cmd_check_sources(args):
         for v in result["file_changed"]:
             print(f"  CHANGED {v['node_id']}  {v['source']} (whole file; no pinned lines "
                   "to judge, not broken)")
+        for pin in result.get("advanced", []):
+            print(f"  ADVANCED {pin['node_id']}  new pin: {_pin_command(pin)}")
         if args.retract:
             broken = {v["node_id"] for v in result["broken"]}
             for nid in sorted(broken):
@@ -1278,7 +1288,7 @@ def cmd_check_sources(args):
         print(f"{result['checked']} checked: {len(result['broken'])} broken "
               f"({kinds.count('pinned_text_changed')} pinned text changed, "
               f"{kinds.count('source_gone')} gone), {len(result['moved'])} moved, "
-              f"{len(result['drifted'])} drifted, "
+              f"{len(result['drifted'])} drifted (unverified), "
               f"{len(result['unresolved'])} unresolved, {len(result['file_changed'])} "
               "changed (whole file)")
         if result["unresolved"]:
@@ -1289,15 +1299,15 @@ def cmd_check_sources(args):
                   "'reasons review-source ID' shows one and brings it back.")
     if result["broken"]:
         sys.exit(CHECK_SOURCES_BROKEN)
-    if result["unresolved"]:
-        sys.exit(CHECK_SOURCES_UNRESOLVED)
+    if result["unresolved"] or result["drifted"]:
+        sys.exit(CHECK_SOURCES_NOT_JUDGED)
 
 
 # Exit codes of check-sources beyond 0 (all judged, nothing broken). They
 # keep clear of 1 (an error) and 2 (a usage error), so that a build can stop
 # on a broken ground alone.
 CHECK_SOURCES_BROKEN = 3
-CHECK_SOURCES_UNRESOLVED = 4
+CHECK_SOURCES_NOT_JUDGED = 4  # nothing broken; something unresolved or drifted
 
 
 def _print_text(label, text):
@@ -1350,11 +1360,18 @@ def cmd_review_source(args):
         print(f"REVIEWED  {result['node_id']}  by {reviewer}")
     for e in result["evidence"]:
         print(f"  evidence: {describe(e)}")
-    if result["old_text"] is not None:
+    if result.get("drifted"):
+        print("  DRIFTED (unverified: may be a change). Three texts:")
+        _print_text("pinned text:", result["old_text"])
+        _print_text(f"now at the old lines {result['pinned_lines']}:",
+                    result["text_at_old_lines"])
+        _print_text(f"at the proposed lines {result['pin']['pinned_lines']}:",
+                    result["new_text"])
+    elif result["old_text"] is not None:
         _print_text("old text (as pinned):", result["old_text"])
     elif result["old_text_why"]:
         print(f"  old text: not available ({result['old_text_why']})")
-    if result["new_text"] is not None:
+    if result["new_text"] is not None and not result.get("drifted"):
         _print_text(f"new text (lines {result['pin']['pinned_lines']} now):",
                     result["new_text"])
     if status == "kept_out":
@@ -3946,7 +3963,8 @@ def main():
                     "is reported when its whole file changed, never broken. Report only "
                     "unless --retract. Exit codes: "
                     "0 all judged and nothing broken; 3 a ground is broken (retracted "
-                    "with --retract); 4 nothing broken, but a source is unresolved; "
+                    "with --retract); 4 nothing broken, something not judged (a source "
+                    "unresolved, or a pin drifted); "
                     "1 an error; 2 a usage error.")
     p.add_argument("--retract", action="store_true",
                    help="Retract each node whose ground is broken, recording the evidence; "
