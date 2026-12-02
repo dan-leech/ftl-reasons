@@ -315,6 +315,61 @@ class TestFtsSearch:
         result = api.search("deactivation", db_path=db_path)
         assert "a" in result
 
+    def _hyphen_nodes(self, db_path):
+        api.add_node("ff-net", "A feed-forward network layer", db_path=db_path)
+        api.add_node("feed-sep", "We feed the data and then pass it forward", db_path=db_path)
+        api.add_node("cache-flush-rule", "The cache rule", db_path=db_path)
+        api.add_node("snake", "uses snake_case_name everywhere", db_path=db_path)
+
+    def test_hyphenated_word_found_as_a_whole(self, db_path):
+        from reasons.api import _fts_search
+        self._hyphen_nodes(db_path)
+        # the hyphenated query matches the hyphenated word, not the two words apart
+        assert _fts_search("feed-forward", db_path) == ["ff-net"]
+
+    def test_part_of_hyphenated_word_found_by_stem(self, db_path):
+        from reasons.api import _fts_search
+        self._hyphen_nodes(db_path)
+        assert "ff-net" in _fts_search("forwarding", db_path)
+        assert "ff-net" in _fts_search("feeds", db_path)
+
+    def test_hyphenated_id_found(self, db_path):
+        from reasons.api import _fts_search
+        self._hyphen_nodes(db_path)
+        assert _fts_search("cache-flush-rule", db_path) == ["cache-flush-rule"]
+        assert "cache-flush-rule" in _fts_search("flushing", db_path)
+
+    def test_underscored_word_whole_and_part(self, db_path):
+        from reasons.api import _fts_search
+        self._hyphen_nodes(db_path)
+        assert _fts_search("snake_case_name", db_path) == ["snake"]
+        assert "snake" in _fts_search("cases", db_path)
+
+    def test_store_with_old_fts_table_is_migrated(self, db_path):
+        import sqlite3
+        from reasons.api import _fts_search
+        from reasons.storage import Storage
+        api.add_node("a", "sandbox access is auto-deactivated after 21 days", db_path=db_path)
+        # recreate the index the way releases up to 0.59.0 defined it
+        conn = sqlite3.connect(db_path)
+        conn.execute("DROP TABLE nodes_fts")
+        conn.execute("CREATE VIRTUAL TABLE nodes_fts USING fts5(id, text, "
+                     "tokenize=\"porter unicode61 tokenchars '-_'\")")
+        conn.execute("INSERT INTO nodes_fts (id, text) SELECT id, text FROM nodes")
+        conn.commit()
+        conn.close()
+        assert _fts_search("deactivation", db_path) == []
+
+        Storage(db_path).close()
+
+        conn = sqlite3.connect(db_path)
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'nodes_fts'").fetchone()[0]
+        rows = conn.execute("SELECT id, text FROM nodes_fts").fetchall()
+        conn.close()
+        assert "tokenchars" not in sql
+        assert rows == [("a", "sandbox access is auto-deactivated after 21 days")]
+        assert _fts_search("deactivation", db_path) == ["a"]
+
     def test_porter_stemming_plural(self, db_path):
         from reasons.api import _fts_search
         api.add_node("a", "max 250 jobs per pipeline", db_path=db_path)

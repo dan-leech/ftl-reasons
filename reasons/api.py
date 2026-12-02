@@ -3547,7 +3547,9 @@ def _fts_search(query: str, db_path: str) -> list[str]:
     try:
         conn = sqlite3.connect(db_path)
         try:
-            raw_terms = re.findall(r'\w+', query)
+            # A hyphenated word stays one term; quoted in the FTS query, it is a
+            # phrase of its parts, so it matches the word as a whole.
+            raw_terms = re.findall(r'\w+(?:-\w+)*', query)
             terms = [t for t in raw_terms if t.lower() not in _STOP_WORDS and len(t) > 1]
             if not terms:
                 terms = [t for t in raw_terms if len(t) > 1]

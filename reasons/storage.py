@@ -14,6 +14,13 @@ from .metadata import SCHEMA_VERSION, build_meta
 from .network import Network
 
 
+# Full-text index of node IDs and texts. The tokenizer splits hyphenated and
+# underscored words into their parts, so a stem of one part finds the word;
+# api._fts_search queries such a word as a phrase of its parts, so the word
+# is still found as a whole.
+FTS_TOKENIZE = "porter unicode61"
+FTS_CREATE = f"CREATE VIRTUAL TABLE nodes_fts USING fts5(id, text, tokenize='{FTS_TOKENIZE}')"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT PRIMARY KEY,
@@ -68,7 +75,7 @@ CREATE TABLE IF NOT EXISTS network_meta (
     value TEXT NOT NULL
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(id, text, tokenize="porter unicode61 tokenchars '-_'");
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(id, text, tokenize='porter unicode61');
 
 CREATE TABLE IF NOT EXISTS node_tags (
     node_id TEXT NOT NULL REFERENCES nodes(id),
@@ -164,6 +171,16 @@ class Storage:
                 self.conn.execute(f"ALTER TABLE nodes ADD COLUMN {col} TEXT DEFAULT ''")
         if "supporting_justification" not in cols:
             self.conn.execute("ALTER TABLE nodes ADD COLUMN supporting_justification INTEGER DEFAULT NULL")
+        # Migrate: an index built with another tokenizer (releases up to 0.59.0
+        # kept hyphenated words as one token) is rebuilt from the nodes table.
+        fts_sql = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'nodes_fts'"
+        ).fetchone()
+        if fts_sql and f"tokenize='{FTS_TOKENIZE}'" not in fts_sql[0]:
+            self.conn.execute("DROP TABLE nodes_fts")
+            self.conn.execute(FTS_CREATE)
+            self.conn.execute("INSERT INTO nodes_fts (id, text) SELECT id, text FROM nodes")
+            self.conn.commit()
         if "text_hash" not in cols:
             self.conn.execute("ALTER TABLE nodes ADD COLUMN text_hash TEXT DEFAULT ''")
         j_cols = [c[1] for c in self.conn.execute("PRAGMA table_info(justifications)").fetchall()]
@@ -240,7 +257,7 @@ class Storage:
             self.conn.execute("DELETE FROM node_sources")
             self.conn.execute("DELETE FROM justifications")
             self.conn.execute("DROP TABLE IF EXISTS nodes_fts")
-            self.conn.execute('CREATE VIRTUAL TABLE nodes_fts USING fts5(id, text, tokenize="porter unicode61 tokenchars \'-_\'")')
+            self.conn.execute(FTS_CREATE)
             self.conn.execute("DELETE FROM nodes")
             self.conn.execute("DELETE FROM nogoods")
             self.conn.execute("DELETE FROM repos")
