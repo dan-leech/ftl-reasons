@@ -21,6 +21,18 @@ from . import model_calls
 # caller that nothing was sent to a model without parsing stderr.
 EXIT_MODEL_CALLS_REFUSED = 3
 
+# Exit code of `model-calls refuse|allow` when the key was changed but
+# another connection kept it from reaching the main database file, so a
+# copy of that file alone taken now may not show the change.
+EXIT_KEY_NOT_IN_MAIN_FILE = 4
+
+
+def _key_not_in_main_file_warning(store, change):
+    return (f"Warning: the {model_calls.STORE_KEY} key is {change}, but "
+            f"another connection holds {store}, so a copy of its main file "
+            f"taken now may not show it; copy it with its -wal file, or "
+            f"run the command again once the store is closed")
+
 
 def cmd_init(args):
     try:
@@ -1001,6 +1013,9 @@ def cmd_import_json(args):
     print(f"Imported {result['nodes_imported']} nodes")
     if result['nogoods_imported']:
         print(f"Imported {result['nogoods_imported']} nogoods")
+    if result.get("model_calls_in_main_file") is False:
+        print(_key_not_in_main_file_warning(args.db, "set from the file"),
+              file=sys.stderr)
 
 
 def cmd_import_hf(args):
@@ -3194,25 +3209,46 @@ def cmd_contradictions(args):
 
 def cmd_model_calls(args):
     kwargs = _backend_kwargs(args)
+    store = _model_store(args)
+    if args.except_embeddings and args.action != "refuse":
+        print("Error: --except-embeddings goes with refuse", file=sys.stderr)
+        sys.exit(1)
     try:
         if args.action == "refuse":
-            result = api.refuse_model_calls(**kwargs)
+            result = api.refuse_model_calls(
+                except_embeddings=args.except_embeddings, **kwargs)
         elif args.action == "allow":
             result = api.allow_model_calls(**kwargs)
         else:
             result = api.model_calls_status(**kwargs)
-    except FileNotFoundError as e:
-        print(f"Error: {e}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - one line, never a traceback
+        reason = model_calls.redact(e, store).replace("\n", " ")
+        print(f"Error: cannot {args.action} model calls for this store: "
+              f"{reason}", file=sys.stderr)
         sys.exit(1)
 
     print(f"Model calls: {'refused' if result['refused'] else 'allowed'}")
-    store_state = "refuse" if result["store_refuses"] else "not set"
-    print(f"  store {result['store']}: key {model_calls.STORE_KEY} {store_state}")
+    print("Embedding calls: "
+          f"{'refused' if result['embeddings_refused'] else 'allowed'}")
+    value = result["value"]
+    if value is None:
+        key_state = "not set"
+    elif result["known_level"]:
+        key_state = f"{value} ({model_calls.KNOWN_LEVELS[value]})"
+    else:
+        key_state = (f"{value!r} (not a known level; refuses every model "
+                     f"call)")
+    print(f"  store {result['store']}: key {model_calls.STORE_KEY}: {key_state}")
     if result["env_refuses"]:
-        env_state = "set, refuses"
+        env_state = "set, refuses every model call"
     else:
         env_state = "not set"
     print(f"  environment {model_calls.NO_MODEL_ENV}: {env_state}")
+    if result.get("in_main_file") is False:
+        change = "set" if args.action == "refuse" else "removed"
+        print(_key_not_in_main_file_warning(result["store"], change),
+              file=sys.stderr)
+        sys.exit(EXIT_KEY_NOT_IN_MAIN_FILE)
 
 
 # Commands that send store text to a model, each with whether this
@@ -3255,22 +3291,34 @@ def _model_store(args):
 
 
 def _refuse_model_calls_early(args, store):
-    """Exit before a model-calling command reads anything, if refused."""
+    """Exit before a model-calling command reads anything, if refused.
+
+    Returns the store's key as read, so it is not read again during the
+    run, or model_calls.UNREAD when it was not read.
+    """
     calls_model = _MODEL_CALLING_COMMANDS.get(args.command)
     if calls_model is None or not calls_model(args):
-        return
+        return model_calls.UNREAD
     if (isinstance(store, model_calls.PgStore)
             and args.command not in _PG_MODEL_CALLING_COMMANDS):
         store = None
-    try:
-        refused = model_calls.refusal(store)
-    except Exception as e:
-        print(f"Error: cannot read the store's {model_calls.STORE_KEY} key, "
-              f"so the command does not run: {e}", file=sys.stderr)
-        sys.exit(1)
+    refused = model_calls.refusal(None)
+    if refused is None and store is not None:
+        try:
+            value = model_calls.read_store_key(store)
+        except Exception as e:  # noqa: BLE001 - unreadable fails closed
+            reason = model_calls.redact(e, store).replace("\n", " ")
+            print(f"Error: cannot read the {model_calls.STORE_KEY} key of "
+                  f"{model_calls.describe_store(store)}, so the command "
+                  f"does not run: {reason}", file=sys.stderr)
+            sys.exit(1)
+        refused = model_calls.store_refusal(store, value)
+    else:
+        value = model_calls.UNREAD
     if refused is not None:
         print(f"Error: {refused}", file=sys.stderr)
         sys.exit(EXIT_MODEL_CALLS_REFUSED)
+    return value
 
 
 def cmd_namespaces(args):
@@ -4151,6 +4199,9 @@ def main():
     p.add_argument("action", choices=["refuse", "allow", "status"],
                    help="refuse: set the store's model_calls key; "
                         "allow: remove it; status: show both switches")
+    p.add_argument("--except-embeddings", action="store_true",
+                   help="With refuse: refuse language-model calls only and "
+                        "leave embedding calls to their endpoint")
 
     # list
     p = sub.add_parser("list", help="List nodes with filters")
@@ -4287,10 +4338,12 @@ def main():
         "model-calls": cmd_model_calls,
     }
     store = _model_store(args)
-    _refuse_model_calls_early(args, store)
+    value = _refuse_model_calls_early(args, store)
     try:
-        with model_calls.using_store(store):
+        with model_calls.using_store(store, value):
             commands[args.command](args)
     except model_calls.ModelCallsRefused as e:
+        # Raised during the run (the key set meanwhile in this process):
+        # it passes every per-batch handler and ends the command here.
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(EXIT_MODEL_CALLS_REFUSED)

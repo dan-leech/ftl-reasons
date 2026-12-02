@@ -21,6 +21,7 @@ except ImportError:
     )
 
 from reasons import api
+from reasons.model_calls import ModelCallsRefused
 
 mcp = FastMCP("reasons")
 
@@ -310,6 +311,10 @@ def propose_update(belief_ids: list[str] | None = None, model: str = "claude",
             output["proposals"] = result["proposals"]
 
         return json.dumps(output, indent=2)
+    except ModelCallsRefused as e:
+        # A BaseException, so the handler below does not take it; a refused
+        # tool call answers with the refusal instead of ending the server.
+        return json.dumps({"error": str(e), "model_calls_refused": True})
     except (KeyError, ValueError, RuntimeError, OSError) as e:
         return json.dumps({"error": str(e)})
 

@@ -516,6 +516,7 @@ class TestListNegativeDispatch:
             "negative": [{"id": "a", "text": "A bug"}],
             "count": 1, "candidates": 3, "total": 10,
         }
+        mock_pg.get_network_meta.return_value = None  # no model_calls key
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)
@@ -529,6 +530,7 @@ class TestListNegativeDispatch:
         mock_pg.list_negative.return_value = {
             "negative": [], "count": 0, "candidates": 0, "total": 5,
         }
+        mock_pg.get_network_meta.return_value = None  # no model_calls key
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)
@@ -565,6 +567,7 @@ class TestRepoAndNegativeCliNoLongerBlocked:
         mock_pg.list_negative.return_value = {
             "negative": [], "count": 0, "candidates": 0, "total": 0,
         }
+        mock_pg.get_network_meta.return_value = None  # no model_calls key
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)

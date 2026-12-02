@@ -9,6 +9,7 @@ import json
 import sys
 
 from .llm import invoke_model
+from .model_calls import in_context
 from .review import format_belief_for_review
 
 REVIEW_BATCH_SIZE = 15
@@ -153,7 +154,7 @@ def review_justifications(nodes, belief_ids=None, model="claude", timeout=300,
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             futures = {
                 executor.submit(
-                    _process_batch, batch, nodes, model, timeout
+                    in_context(_process_batch), batch, nodes, model, timeout
                 ): batch_num
                 for batch_num, batch in enumerate(batches, 1)
             }

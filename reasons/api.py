@@ -285,57 +285,88 @@ def model_calls_status(db_path: str = DEFAULT_DB,
                        pg_conninfo=None, domain_id=None) -> dict:
     """Report whether model calls are refused for this store.
 
-    Returns: {"store": str, "store_refuses": bool, "env_refuses": bool,
-              "refused": bool}
+    Returns: {"store": str, "value": str | None, "known_level": bool,
+              "env_refuses": bool, "refused": bool,
+              "embeddings_refused": bool}
+    ``value`` is the key's raw value (None when it is not set); ``refused``
+    says whether language-model calls are refused, ``embeddings_refused``
+    whether embedding calls are. A store that cannot be read raises.
     """
     from . import model_calls
     store = _model_calls_store(db_path, pg_conninfo, domain_id)
-    store_refuses = model_calls.value_refuses(model_calls.read_store_key(store))
+    value = model_calls.read_store_key(store)
     env_refuses = model_calls.env_refuses()
     return {
         "store": model_calls.describe_store(store),
-        "store_refuses": store_refuses,
+        "value": value,
+        "known_level": value in model_calls.KNOWN_LEVELS,
         "env_refuses": env_refuses,
-        "refused": store_refuses or env_refuses,
+        "refused": env_refuses or model_calls.level_refuses(
+            value, model_calls.LANGUAGE_MODEL),
+        "embeddings_refused": env_refuses or model_calls.level_refuses(
+            value, model_calls.EMBEDDING),
     }
 
 
-def refuse_model_calls(db_path: str = DEFAULT_DB,
-                       pg_conninfo=None, domain_id=None) -> dict:
-    """Set the store's model_calls key, so every model call on it refuses.
-
-    The key lives in the store's own metadata and so travels with every
-    copy of the store file. Returns model_calls_status().
-    """
-    from .model_calls import STORE_KEY, STORE_REFUSE
-    _model_calls_store(db_path, pg_conninfo, domain_id)
+def _write_model_calls_key(value, db_path, pg_conninfo, domain_id) -> bool:
+    """Write (or with None remove) the key; True when a copy carries it."""
+    from . import model_calls
+    store = _model_calls_store(db_path, pg_conninfo, domain_id)
     if pg_conninfo:
-        _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
-                     key=STORE_KEY, value=STORE_REFUSE)
+        if not _pg_dispatch(pg_conninfo, domain_id, "holds_data"):
+            raise LookupError(
+                f"PostgreSQL domain {domain_id} holds no data; check "
+                f"--domain-id, or run init for it first")
+        if value is None:
+            _pg_dispatch(pg_conninfo, domain_id, "delete_network_meta",
+                         key=model_calls.STORE_KEY)
+        else:
+            _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
+                         key=model_calls.STORE_KEY, value=value)
+        in_main_file = True
     else:
-        with _with_network(db_path, write=True) as net:
-            net.meta[STORE_KEY] = STORE_REFUSE
-    return model_calls_status(db_path, pg_conninfo, domain_id)
+        in_main_file = model_calls.write_sqlite_key(db_path, value)
+    model_calls.note_key_written(store, value)
+    return in_main_file
+
+
+def refuse_model_calls(db_path: str = DEFAULT_DB,
+                       pg_conninfo=None, domain_id=None,
+                       except_embeddings: bool = False) -> dict:
+    """Set the store's model_calls key, so model calls on it refuse.
+
+    The level is ``refuse`` (every model call, embeddings included), or
+    with except_embeddings ``refuse-language-models``. The key is written
+    by one statement of its own and checkpointed into the main file.
+    Returns model_calls_status() plus "in_main_file": False when another
+    connection kept the checkpoint from completing, so a copy of the main
+    file taken now may not carry the key.
+    """
+    from .model_calls import LEVEL_ALL, LEVEL_LANGUAGE_MODELS
+    level = LEVEL_LANGUAGE_MODELS if except_embeddings else LEVEL_ALL
+    in_main_file = _write_model_calls_key(level, db_path, pg_conninfo,
+                                          domain_id)
+    result = model_calls_status(db_path, pg_conninfo, domain_id)
+    result["in_main_file"] = in_main_file
+    return result
 
 
 def allow_model_calls(db_path: str = DEFAULT_DB,
                       pg_conninfo=None, domain_id=None) -> dict:
     """Remove the store's model_calls key. Returns model_calls_status().
 
-    REASONS_NO_MODEL, if set, still refuses; the status says so.
+    REASONS_NO_MODEL, if set, still refuses; the status says so. As with
+    refuse_model_calls, "in_main_file" is False when a copy of the main
+    file taken now may still carry the key.
     """
-    from .model_calls import STORE_KEY
-    _model_calls_store(db_path, pg_conninfo, domain_id)
-    if pg_conninfo:
-        _pg_dispatch(pg_conninfo, domain_id, "delete_network_meta",
-                     key=STORE_KEY)
-    else:
-        with _with_network(db_path, write=True) as net:
-            net.meta.pop(STORE_KEY, None)
-    return model_calls_status(db_path, pg_conninfo, domain_id)
+    in_main_file = _write_model_calls_key(None, db_path, pg_conninfo,
+                                          domain_id)
+    result = model_calls_status(db_path, pg_conninfo, domain_id)
+    result["in_main_file"] = in_main_file
+    return result
 
 
-SOURCE_TYPES ={"code", "document", "self-description", "derived"}
+SOURCE_TYPES = {"code", "document", "self-description", "derived"}
 
 
 def add_node(
@@ -2010,6 +2041,12 @@ def export_network(visible_to: list[str] | None = None, db_path: str = DEFAULT_D
             node_count=len(nodes),
             created_at=net.meta.get("created_at", ""),
         )
+        # The model_calls level travels with an export; it is read from the
+        # table, which holds it even when the cached network is older.
+        from .model_calls import STORE_KEY, read_store_key
+        level = read_store_key(db_path)
+        if level is not None:
+            meta[STORE_KEY] = level
         return {
             "meta": meta,
             "nodes": nodes,
@@ -2244,8 +2281,11 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
 
     Reconstructs the full network: nodes with justifications, truth values,
     metadata, and nogoods. This is a lossless round-trip with export.
+    A model_calls level in the file is set on a store that has none.
 
-    Returns: {"nodes_imported": int, "nogoods_imported": int}
+    Returns: {"nodes_imported": int, "nogoods_imported": int}, plus
+    "model_calls_in_main_file" when the level was set (see
+    refuse_model_calls).
     """
     import json as json_mod
 
@@ -2427,7 +2467,17 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
     finally:
         conn.close()
 
-    return {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
+    result = {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
+    # A model_calls level in the file is set on a store that has no key of
+    # its own; a store's own key is kept.
+    level = (data.get("meta") or {}).get("model_calls")
+    if level is not None:
+        from .model_calls import note_key_written, read_store_key, write_sqlite_key
+        if read_store_key(db_path) is None:
+            result["model_calls_in_main_file"] = write_sqlite_key(
+                db_path, str(level), only_if_absent=True)
+            note_key_written(db_path, read_store_key(db_path))
+    return result
 
 
 def import_hf(repo_id: str, init: bool = False, token: str | None = None,

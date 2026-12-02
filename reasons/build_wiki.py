@@ -296,13 +296,15 @@ def build_wiki(node_details, groups, output_dir, model="", timeout=300,
     if model and parallel > 0:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        from .model_calls import in_context
+
         def _gen(label, nids):
             return label, generate_wiki_page(label, nids, node_details,
                                              model, timeout)
 
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             futures = {
-                executor.submit(_gen, label, nids): label
+                executor.submit(in_context(_gen), label, nids): label
                 for label, nids in groups.items()
             }
             done = 0
