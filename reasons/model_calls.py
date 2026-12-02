@@ -372,7 +372,8 @@ class _Record:
         # run's file now as well. A file put there later meets the next
         # call's check. Not seen: another file there only while the read
         # opened it, the run's file back by now (two replacements within one
-        # read); sqlite3 does not tell which file it opened.
+        # read); sqlite3 does not tell which file it opened. A run that must
+        # not call a model whatever happens to the file sets REASONS_NO_MODEL.
         if _file_identity(path) != self.file:
             raise moved
         return level
