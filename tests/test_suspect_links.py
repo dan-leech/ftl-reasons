@@ -507,6 +507,63 @@ class TestMergeCarry:
         assert suspects(db) == [("d", 0, "p")]
 
 
+class TestMergeFirstStamp:
+    """A link that has a fingerprint in neither store is stamped against
+    the text its target has when the merge is done; a flag stands."""
+
+    def _theirs(self, db, tmp_path, edit):
+        exp = api.export_network(db_path=db)
+        edit(exp["nodes"])
+        f = tmp_path / "theirs.json"
+        f.write_text(json.dumps(exp))
+        return str(f)
+
+    def test_node_added_from_an_old_export_is_not_flagged(self, db, tmp_path):
+        api.add_node("a", "A as ours has it", db_path=db)
+
+        def edit(nodes):
+            nodes["a"]["text"] = "A reworded"
+            nodes["n"] = {"text": "N rests on the reworded A", "truth_value": "IN",
+                          "justifications": [{"type": "SL", "antecedents": ["a"],
+                                              "outlist": [], "label": ""}]}
+        f = self._theirs(db, tmp_path, edit)
+        api.merge_networks(f, strategy="theirs", db_path=db)
+        assert suspects(db) == []
+        assert api.check_links(db_path=db)["unstamped"] == 0
+        rewrite_text(db, "a", "A reworded again")
+        assert suspects(db) == [("n", 0, "a")]
+
+    def test_flag_theirs_holds_on_another_link_of_the_added_node_stands(
+            self, db, tmp_path):
+        api.add_node("a", "A as ours has it", db_path=db)
+        api.add_node("b", "B now", db_path=db)
+
+        def edit(nodes):
+            nodes["a"]["text"] = "A reworded"
+            nodes["n"] = {"text": "N", "truth_value": "IN",
+                          "justifications": [{"type": "SL", "antecedents": ["a", "b"],
+                                              "outlist": [], "label": "",
+                                              "link_hashes": {"b": compute_text_hash("B before")}}]}
+        f = self._theirs(db, tmp_path, edit)
+        api.merge_networks(f, strategy="theirs", db_path=db)
+        assert suspects(db) == [("n", 0, "b")]
+
+    def test_flag_ours_holds_on_another_link_of_a_kept_node_stands(self, db, tmp_path):
+        api.add_node("a", "A as ours has it", db_path=db)
+        api.add_node("p", "P v1", db_path=db)
+        api.add_node("d", "D", sl="p", db_path=db)
+        rewrite_text(db, "p", "P v2")
+        assert suspects(db) == [("d", 0, "p")]
+
+        def edit(nodes):
+            nodes["a"]["text"] = "A reworded"
+            nodes["d"]["justifications"] = [{"type": "SL", "antecedents": ["p", "a"],
+                                             "outlist": [], "label": ""}]
+        f = self._theirs(db, tmp_path, edit)
+        api.merge_networks(f, strategy="theirs", db_path=db)
+        assert suspects(db) == [("d", 0, "p")]
+
+
 class TestDefeaterLinks:
 
     def test_defeat_justification_stamps_defeater(self, db):

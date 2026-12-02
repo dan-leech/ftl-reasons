@@ -266,3 +266,24 @@ class TestDialecticalAPI:
         result = api.list_nodes(challenged=True, db_path=db)
         assert result["count"] == 1
         assert result["nodes"][0]["id"] == "a"
+
+
+class TestChallengeNamedBeforeItExisted:
+
+    def test_component_left_unsettled_is_listed_once(self):
+        """t holds an odd cycle through outlists apart (a: unless c, t;
+        b: unless a; c: unless b); r rests on the cycle and names the
+        challenge of t before it exists. Challenging t leaves the cycle
+        without a labelling; both the target and the node naming the
+        challenge lead to it, and the result lists it once."""
+        net = Network()
+        net.add_node("t", "T")
+        net.add_node("a", "A", justifications=[Justification(type="SL", outlist=["c", "t"])])
+        net.add_node("b", "B", justifications=[Justification(type="SL", outlist=["a"])])
+        net.add_node("c", "C", justifications=[Justification(type="SL", outlist=["b"])])
+        net.add_node("r", "R", justifications=[Justification(
+            type="SL", antecedents=["a"], outlist=["challenge-t"])])
+        assert net.unsettled == []
+        result = net.challenge("t", "T is wrong")
+        assert result["unsettled"] == [["a", "b", "c"]]
+        assert net.nodes["r"].truth_value == "OUT"

@@ -1614,6 +1614,26 @@ class TestImportJsonRoundTrip:
         assert back["d"]["metadata"].get("_retracted") is True
         assert back["d"]["truth_value"] == "OUT"
 
+    def test_agent_claim_out_with_a_justification_stays_retracted(self, pg_api, round_trip):
+        """sync-agent marks a claim the agent holds OUT, with a
+        justification that holds here, retracted; the mark and its time
+        come back from the export."""
+        def claim(claim_id, is_out, antecedents):
+            raw = [{"type": "SL", "antecedents": antecedents, "outlist": [], "label": None}]
+            return {"id": claim_id, "text": claim_id.upper(), "is_out": is_out, "source": "",
+                    "source_hash": "", "date": "", "metadata": {},
+                    "raw_justifications": raw if antecedents else []}
+
+        pg_api.sync_agent("ag", [claim("c1", False, []), claim("c6", True, ["c1"])], [])
+        here = pg_api.show_node("ag:c6")
+        assert here["truth_value"] == "OUT"
+        assert here["metadata"].get("_retracted") is True
+        assert here["retracted_at"]
+        _, back = round_trip()
+        assert back["ag:c6"]["truth_value"] == "OUT"
+        assert back["ag:c6"]["metadata"].get("_retracted") is True
+        assert back["ag:c6"]["retracted_at"]
+
     def test_cycle_that_supports_itself(self, pg_api, round_trip):
         """a: (p) or (b); b: (a); p retracted: a and b hold each other IN."""
         pg_api.add_node("p", "P")

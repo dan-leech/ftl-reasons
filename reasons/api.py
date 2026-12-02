@@ -1731,7 +1731,7 @@ def migrate_retract_to_defeaters(
 
             # Clear the string-based retract metadata
             node.metadata.pop("retract_reason", None)
-            node.metadata.pop("_retracted", None)
+            net._clear_retraction(node)
 
             migrated.append({
                 "id": nid,
@@ -1962,6 +1962,7 @@ def export_network(visible_to: list[str] | None = None, db_path: str = DEFAULT_D
                 "reviewed_at": n.reviewed_at,
                 "verified_at": n.verified_at,
                 "retracted_at": n.retracted_at,
+                "retracted": bool(n.metadata.get("_retracted")),
             }
             for nid, n in sorted(net.nodes.items())
             if visible_to is None or _is_visible(n, visible_to)
@@ -2199,18 +2200,34 @@ def sync_agent(
         )
 
 
+def _exported_retraction(ndata: dict) -> bool:
+    """Whether an exported node records a retraction.
+
+    Export records the retraction mark as "retracted" with the retraction
+    time; an export written before the mark was exported has the time
+    alone, which is read instead. A premise exported OUT can only be
+    retracted. A derived node exported OUT without a retraction is OUT by
+    its justifications. Import and merge read a retraction from an export
+    by this rule alone."""
+    if ndata.get("truth_value") != "OUT":
+        return False
+    if "retracted" in ndata:
+        recorded = bool(ndata["retracted"])
+    else:
+        recorded = bool(ndata.get("retracted_at"))
+    return recorded or not ndata.get("justifications")
+
+
 def _restore_retraction(net, nid: str, ndata: dict) -> None:
-    """Export leaves out the retraction mark, and records a retraction as
-    the retraction time of a node exported OUT; a premise exported OUT can
-    only be retracted. Retract such a node again, also where its
-    justifications gave OUT when it was added (a node on a cycle is added
-    before what it rests on), or it would come IN once they are added. Any
-    other node is not retracted: a derived node exported OUT without a
-    retraction time takes the value its justifications give, and the
-    exported labelling is restored after all nodes are added."""
+    """Retract a node the export records as retracted (_exported_retraction)
+    again, also where its justifications gave OUT when it was added (a node
+    on a cycle is added before what it rests on), or it would come IN once
+    they are added. Any other node is not retracted: a derived node
+    exported OUT without a retraction takes the value its justifications
+    give, and the exported labelling is restored after all nodes are
+    added."""
     node = net.nodes[nid]
-    if (ndata.get("truth_value") == "OUT" and not node.metadata.get("_retracted")
-            and (ndata.get("retracted_at") or not node.justifications)):
+    if not node.metadata.get("_retracted") and _exported_retraction(ndata):
         net.retract(nid)
 
 
@@ -2990,11 +3007,16 @@ def check_links(db_path: str = DEFAULT_DB) -> dict:
     fingerprint taken when the justification was written. Truth values
     are not touched.
 
+    A link without a fingerprint is unwatched: a change of its target's
+    text is not seen. Each is listed in "unstamped_links"
+    ({"node_id", "index", "link_id", "role"}), "unstamped" counts them.
+
     Returns: {"suspect": list[dict], "suspect_count": int,
-              "checked": int, "unstamped": int}
+              "checked": int, "unstamped": int, "unstamped_links": list[dict]}
     """
     with _with_network(db_path) as net:
         suspect = net.suspect_links()
+        unstamped = net.unstamped_link_list()
         checked = sum(
             1
             for n in net.nodes.values() for j in n.justifications
@@ -3005,7 +3027,8 @@ def check_links(db_path: str = DEFAULT_DB) -> dict:
             "suspect": suspect,
             "suspect_count": len(suspect),
             "checked": checked,
-            "unstamped": net.unstamped_links(),
+            "unstamped": len(unstamped),
+            "unstamped_links": unstamped,
         }
 
 
@@ -4329,6 +4352,10 @@ def _compute_sync_diff(db_nodes, disk_nodes):
         elif in_db and in_file:
             db_node = db_nodes[nid]
             file_node = disk_nodes[nid]
+            if "retracted" not in file_node:
+                # A file exported before the retraction mark was: the
+                # retraction time it holds stands for the mark.
+                db_node = {k: v for k, v in db_node.items() if k != "retracted"}
             if db_node.get("text") != file_node.get("text"):
                 changed.append((nid, "text"))
             elif db_node.get("truth_value") != file_node.get("truth_value"):
@@ -4390,7 +4417,10 @@ def merge_networks(
       interactive - print each conflict, return them for caller to resolve
 
     Returns: {"added": int, "only_ours": int, "conflicts": int, "resolved": int,
-              "kept_ours": int, "kept_theirs": int, "conflict_details": list[dict]}
+              "kept_ours": int, "kept_theirs": int, "conflict_details": list[dict],
+              "value_differs": list[dict]}
+    value_differs lists each node taken from theirs whose value here
+    differs from the exported one: {"id", "exported", "value", "added"}.
     """
     valid_strategies = ("ours", "theirs", "newest", "interactive")
     if strategy not in valid_strategies:
@@ -4480,6 +4510,7 @@ def merge_networks(
         kept_theirs = 0
 
         resolution_decisions = []
+        value_differs: list[dict] = []
         for conflict in conflicts:
             if strategy == "ours":
                 resolution_decisions.append((conflict, False))
@@ -4503,6 +4534,9 @@ def merge_networks(
                 resolution_decisions.append((conflict, None))
 
         if not dry_run:
+            # Nodes taken from theirs, with the value theirs exported.
+            taken: dict[str, str] = {}
+            only_theirs_set = set(only_theirs)
             # Phase 1: add beliefs only in theirs (topological sort)
             remaining = {nid: theirs_nodes[nid] for nid in only_theirs}
             existing_ids = set(net.nodes.keys())
@@ -4519,6 +4553,7 @@ def merge_networks(
                     deps_in_theirs = {d for d in all_deps if d in theirs_nodes}
                     if all(d in existing_ids for d in deps_in_theirs):
                         _merge_add_node(net, nid, ndata)
+                        taken[nid] = ndata.get("truth_value", "IN")
                         existing_ids.add(nid)
                         added += 1
                     else:
@@ -4526,6 +4561,7 @@ def merge_networks(
                 if len(next_remaining) == len(remaining):
                     for nid, ndata in next_remaining.items():
                         _merge_add_node(net, nid, ndata)
+                        taken[nid] = ndata.get("truth_value", "IN")
                         existing_ids.add(nid)
                         added += 1
                     break
@@ -4542,13 +4578,6 @@ def merge_networks(
                 existing.text = ndata.get("text", existing.text)
                 jlist = ndata.get("justifications", [])
                 replaced = existing.justifications
-                for j in existing.justifications:
-                    for ant_id in j.antecedents:
-                        if ant_id in net.nodes:
-                            net.nodes[ant_id].dependents.discard(nid)
-                    for out_id in j.outlist:
-                        if out_id in net.nodes:
-                            net.nodes[out_id].dependents.discard(nid)
                 existing.justifications = [
                     Justification(
                         type=j["type"],
@@ -4560,38 +4589,49 @@ def merge_networks(
                     )
                     for j in jlist
                 ]
-                for j in existing.justifications:
-                    for ant_id in j.antecedents:
-                        if ant_id in net.nodes:
-                            net.nodes[ant_id].dependents.add(nid)
-                    for out_id in j.outlist:
-                        if out_id in net.nodes:
-                            net.nodes[out_id].dependents.add(nid)
                 # Per link, theirs' and ours' fingerprints are weighed by
                 # Network._flagging_first (one that flags wins); links neither
                 # side stamped are stamped after every text change of this
                 # merge is applied, so id order does not matter.
                 net._carry_links(replaced, existing.justifications)
                 restamp.append(nid)
-                target_tv = ndata.get("truth_value", "IN")
-                if existing.truth_value != target_tv:
-                    if target_tv == "OUT":
-                        net.retract(nid)
-                    else:
-                        net.assert_node(nid)
                 for field in (
                     "source", "source_url", "source_hash", "text_hash",
                     "date", "updated_at", "reviewed_at", "verified_at",
-                    "retracted_at",
                 ):
                     val = ndata.get(field, "")
                     if val:
                         setattr(existing, field, val)
-                existing.metadata = ndata.get("metadata", {})
-                import_si = ndata.get("supporting_justification")
-                if import_si is not None:
-                    existing.supporting_justification = import_si
-            net.stamp_links(restamp)
+                ours_retracted_at = existing.retracted_at
+                existing.metadata = {
+                    k: v for k, v in (ndata.get("metadata") or {}).items()
+                    if not k.startswith("_")
+                }
+                # The retraction follows theirs, the mark with its time.
+                if _exported_retraction(ndata):
+                    existing.metadata["_retracted"] = True
+                    existing.retracted_at = (ndata.get("retracted_at") or ours_retracted_at
+                                             or datetime.now(timezone.utc).isoformat(
+                                                 timespec="seconds"))
+                else:
+                    existing.retracted_at = ""
+                # An index into the replaced list; labelling below sets it.
+                existing.supporting_justification = None
+                taken[nid] = ndata.get("truth_value", "IN")
+
+            if taken:
+                _settle_taken(net, taken)
+            # The value a node takes here can differ from the one theirs
+            # exported, where its justifications give another in this store.
+            for nid, exported in sorted(taken.items()):
+                reached = net.nodes[nid].truth_value
+                if exported in ("IN", "OUT") and reached != exported:
+                    value_differs.append({"id": nid, "exported": exported,
+                                          "value": reached, "added": nid in only_theirs})
+            # Links neither side stamped, of replaced lists and of added
+            # nodes, are stamped now that every text of this merge is in
+            # place: a first stamp, which never replaces a fingerprint.
+            net.stamp_links(restamp + [nid for nid in taken if nid in only_theirs_set])
 
         conflict_details = [
             {
@@ -4615,6 +4655,7 @@ def merge_networks(
             "kept_ours": kept_ours,
             "kept_theirs": kept_theirs,
             "conflict_details": conflict_details,
+            "value_differs": value_differs,
         }
 
 
@@ -4655,23 +4696,47 @@ def _merge_add_node(net, nid, ndata):
         source_url=ndata.get("source_url", ""),
         source_hash=ndata.get("source_hash", ""),
         date=ndata.get("date", ""),
-        metadata=ndata.get("metadata", {}),
+        metadata={k: v for k, v in (ndata.get("metadata") or {}).items()
+                  if not k.startswith("_")},
         created_at=ndata.get("created_at", ""),
         updated_at=ndata.get("updated_at", ""),
+        # A link theirs did not stamp is stamped when the merge is done,
+        # against the text its target has then (merge_networks).
+        stamp=False,
     )
-    target_tv = ndata.get("truth_value", "IN")
-    if node.truth_value != target_tv:
-        if target_tv == "OUT":
-            net.retract(nid)
-        else:
-            net.assert_node(nid)
+    # The retraction follows theirs, the mark with its time; the value is
+    # settled with every other node taken from theirs (_settle_taken).
+    retracted = _exported_retraction(ndata)
+    if retracted:
+        net.retract(nid)
     node.reviewed_at = ndata.get("reviewed_at", "")
     node.verified_at = ndata.get("verified_at", "")
-    node.retracted_at = ndata.get("retracted_at", "")
+    node.retracted_at = (ndata.get("retracted_at") or node.retracted_at) if retracted else ""
     node.updated_at = ndata.get("updated_at", "")
-    import_si = ndata.get("supporting_justification")
-    if import_si is not None:
-        node.supporting_justification = import_si
+
+
+def _settle_taken(net, taken: dict[str, str]) -> None:
+    """Label the nodes a merge took from theirs, and what rests on them.
+
+    taken maps each such node to the value theirs exported. A retracted
+    node is OUT and a premise that is not retracted IN; a derived node
+    starts from the exported value and takes the value its justifications
+    give in the merged store, so where they admit more than one labelling
+    (a cycle) the exported one is kept when it is consistent. A node whose
+    justification list was replaced is labelled even where its value does
+    not change, and so is every node resting on it.
+    """
+    net._rebuild_dependents()
+    for nid, exported in taken.items():
+        node = net.nodes[nid]
+        if node.metadata.get("_retracted"):
+            node.truth_value = "OUT"
+            node.supporting_justification = None
+        elif not node.justifications:
+            node.truth_value = "IN"
+        elif exported in ("IN", "OUT"):
+            node.truth_value = exported
+    net._relabel(sorted(taken), {})
 
 
 def report_gated(

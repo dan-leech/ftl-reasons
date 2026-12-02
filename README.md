@@ -203,12 +203,27 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
-| `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any) |
+| `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any), and each link with no fingerprint, which is unwatched (exit 3 if no link is suspect but one is unstamped) |
 | `reasons review-link ID` | Clear suspect links of a node after review (`--index N` for one justification) |
-| `reasons stamp-links` | Take missing link fingerprints from current text (stores created before `check-links`) |
+| `reasons stamp-links` | Take missing link fingerprints from current text, which records that text as read (stores written before fingerprints) |
 | `reasons stamp-links --from FILE` | Take fingerprints from an earlier export for justifications whose structure is unchanged (stores rebuilt from scratch); never clears a suspect link |
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
+
+## Suspect links and older versions
+
+A version of `reasons` from before link fingerprints opens a store written
+by this one and writes to it without error, but it rewrites every
+justification without its fingerprints: after any write by such a version
+every link of the store is unstamped, flags included, and a premise
+rewritten before that write is no longer seen. `reasons check-links` then
+lists every link as `UNSTAMPED` and exits 3. `reasons stamp-links` without
+`--from` would record the present text of each target as read, so it is not
+the remedy here; `reasons stamp-links --from FILE`, with an export this
+version took before the older version wrote the store, restores the
+fingerprints that export held, flags included, for each justification whose
+structure is unchanged. The older version's write cannot be prevented from
+this side.
 
 ## Semantic search
 

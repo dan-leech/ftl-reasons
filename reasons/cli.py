@@ -1301,6 +1301,12 @@ def cmd_check_integrity(args):
         print("All Merkle hashes verified — no mutations detected")
 
 
+# Exit status of check-links when no link is suspect but some link has no
+# fingerprint. 1 is taken by suspect links and by errors, 2 by argparse for
+# a usage error; no command of this tool exits with 3.
+EXIT_UNSTAMPED_LINKS = 3
+
+
 def cmd_check_links(args):
     _require_sqlite(args, "check-links")
     result = api.check_links(db_path=args.db)
@@ -1310,14 +1316,21 @@ def cmd_check_links(args):
         print(f"           text hash: {item['old_hash']} -> {item['new_hash']}")
         print()
 
+    for item in result["unstamped_links"]:
+        print(f"  UNSTAMPED  {item['node_id']} j{item['index']} <- {item['link_id']} ({item['role']})")
     if result["unstamped"]:
-        print(f"Unstamped links: {result['unstamped']} (run 'reasons stamp-links' to take fingerprints)")
+        print(f"Unstamped links: {result['unstamped']}. An unstamped link is unwatched: "
+              f"a change of its target's text is not seen.")
+        print("'reasons stamp-links' without --from records the present text of each as read; "
+              "'reasons stamp-links --from OLD_EXPORT' takes the fingerprints an earlier export holds.")
 
     count = result["suspect_count"]
     print(f"{count} suspect link(s) of {result['checked']} checked")
     if count:
         print("Re-read the changed premises, then run 'reasons review-link NODE' to clear.")
         sys.exit(1)
+    if result["unstamped"]:
+        sys.exit(EXIT_UNSTAMPED_LINKS)
 
 
 def cmd_review_link(args):
@@ -2440,8 +2453,17 @@ def cmd_merge(args):
     if args.dry_run:
         print("Dry run — no changes applied\n")
 
+    differs = result.get("value_differs", [])
+
+    def print_differs(added):
+        for d in differs:
+            if d["added"] == added:
+                print(f"    {d['id']}: exported {d['exported']}, {d['value']} here "
+                      f"(its justifications give {d['value']} in this store)")
+
     if result["added"]:
         print(f"Added {result['added']} beliefs from remote")
+        print_differs(True)
     if result["only_ours"]:
         print(f"Kept {result['only_ours']} beliefs only in local")
 
@@ -2454,6 +2476,7 @@ def cmd_merge(args):
                 print(f"  Kept ours: {result['kept_ours']}")
             if result["kept_theirs"]:
                 print(f"  Kept theirs: {result['kept_theirs']}")
+                print_differs(False)
         else:
             print(f"\nConflicts: {result['conflicts']} unresolved")
 
@@ -3969,7 +3992,9 @@ def main():
 
     # check-links / review-link / stamp-links
     p = sub.add_parser("check-links",
-                       help="List justifications whose antecedent or outlist text changed since written")
+                       help="List justifications whose antecedent or outlist text changed since "
+                            "written, and links with no fingerprint (exit 1 if any is suspect, "
+                            "3 if none is but some link is unstamped)")
     p = sub.add_parser("review-link", help="Clear suspect links of a node after re-reading its premises")
     p.add_argument("node_id", help="Node whose justification links were reviewed")
     p.add_argument("--index", type=int, default=None,

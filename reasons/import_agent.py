@@ -83,9 +83,15 @@ def _update_node_justifications(network, node_id, new_justifications):
 
     Link fingerprints of the replaced list are carried to the new one
     (Network._carry_links): a fingerprint is replaced only by review-link.
+    The supporting justification is an index into the list, so it is
+    computed again from the new list (none for a retracted node).
     """
-    network._carry_links(network.nodes[node_id].justifications, new_justifications)
-    network.nodes[node_id].justifications = new_justifications
+    node = network.nodes[node_id]
+    network._carry_links(node.justifications, new_justifications)
+    node.justifications = new_justifications
+    node.supporting_justification = None
+    if new_justifications and not node.metadata.get("_retracted"):
+        network._compute_truth(node)
     network._rebuild_dependents()
     network.stamp_links([node_id])
 
@@ -314,7 +320,7 @@ def _import_claims(network, agent_name, claims, source_path, nogoods):
         if claim["is_out"] and not claim["raw_justifications"]:
             retract_after.append(node_id)
         elif claim["is_out"]:
-            network.nodes[node_id].metadata["_retracted"] = True
+            network._mark_retracted(network.nodes[node_id])
             network.nodes[node_id].truth_value = "OUT"
 
     nogoods_imported = _import_nogoods(network, prefix, nogoods)
@@ -415,7 +421,7 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                     _update_node_justifications(network, node_id, new_justs)
                     changed = True
                 if not node.metadata.get("_retracted"):
-                    node.metadata["_retracted"] = True
+                    network._mark_retracted(node)
                     changed = True
                 if node.truth_value != "OUT":
                     node.truth_value = "OUT"
@@ -429,7 +435,7 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                     changed = True
 
                 if node.metadata.get("_retracted"):
-                    node.metadata.pop("_retracted", None)
+                    network._clear_retraction(node)
                     changed = True
 
                 if node.truth_value == "OUT":
@@ -470,7 +476,7 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                 # Set _retracted directly instead of using retract_after,
                 # matching the existing-node sync path which relies on
                 # _retracted to keep OUT-with-justifications nodes locked.
-                network.nodes[node_id].metadata["_retracted"] = True
+                network._mark_retracted(network.nodes[node_id])
                 network.nodes[node_id].truth_value = "OUT"
 
     beliefs_removed = 0
@@ -481,14 +487,14 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
             network.retract(node_id)
             beliefs_removed += 1
         elif not node.metadata.get("_retracted"):
-            node.metadata["_retracted"] = True
+            network._mark_retracted(node)
             beliefs_removed += 1
 
     _fixup_dependents(network)
 
     for node_id in assert_after:
         node = network.nodes[node_id]
-        node.metadata.pop("_retracted", None)
+        network._clear_retraction(node)
         if node.truth_value == "OUT":
             network.assert_node(node_id)
 
@@ -501,7 +507,7 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
             if node.truth_value != "OUT":
                 network.retract(node_id)
             else:
-                node.metadata["_retracted"] = True
+                network._mark_retracted(node)
             beliefs_retracted += 1
 
     nogoods_imported = _import_nogoods(network, prefix, nogoods)
