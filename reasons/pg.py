@@ -1852,19 +1852,21 @@ class PgApi:
                     "source": source, "metadata": meta,
                 })
 
-            # Fetch nogoods (filter by visible_to — hide nogoods referencing inaccessible nodes)
+            # Fetch nogoods; as in the SQLite path, hide a nogood that names a
+            # node left out above (inaccessible, or OUT without include_out)
             cur.execute(
                 "SELECT id, nodes, resolution FROM rms_nogoods "
                 "WHERE domain_id = %s ORDER BY id",
                 (pid,),
             )
             visible_ids = {n["id"] for n in all_nodes}
+            filter_nogoods = visible_to is not None or not include_out
             nogoods = []
             for row in cur.fetchall():
                 ng_id, nodes, resolution = row
                 if isinstance(nodes, str):
                     nodes = json.loads(nodes)
-                if visible_to is not None and not all(n in visible_ids for n in nodes):
+                if filter_nogoods and not all(n in visible_ids for n in nodes):
                     continue
                 nogoods.append({"id": ng_id, "nodes": nodes, "resolution": resolution or ""})
 
