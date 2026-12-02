@@ -1071,6 +1071,39 @@ class PgApi:
         repos = {key[5:]: value for key, value in rows}
         return {"repos": repos}
 
+    def get_network_meta(self, key):
+        """Return one key of the domain's network metadata, or None."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT value FROM rms_network_meta "
+                "WHERE domain_id = %s AND key = %s",
+                (self.domain_id, key),
+            )
+            row = cur.fetchone()
+        return row[0] if row else None
+
+    def set_network_meta(self, key, value):
+        """Set one key of the domain's network metadata."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO rms_network_meta (key, domain_id, value) "
+                "VALUES (%s, %s, %s) "
+                "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
+                (key, self.domain_id, value),
+            )
+        self.conn.commit()
+        return {"key": key, "value": value}
+
+    def delete_network_meta(self, key):
+        """Remove one key of the domain's network metadata."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM rms_network_meta WHERE domain_id = %s AND key = %s",
+                (self.domain_id, key),
+            )
+        self.conn.commit()
+        return {"key": key}
+
     def _load_repos(self):
         """Load stored repos as a Path dict for source resolution."""
         from pathlib import Path
