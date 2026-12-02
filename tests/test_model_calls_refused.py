@@ -1319,9 +1319,39 @@ class TestPostgresServer:
             fresh.init_db()
             fresh.import_json(data)
             assert fresh.get_network_meta(KEY) == "refuse"
+            # The stricter level wins in both directions.
             fresh.set_network_meta(KEY, LANG_ONLY)
             fresh.import_json(data)
-            assert fresh.get_network_meta(KEY) == LANG_ONLY
+            assert fresh.get_network_meta(KEY) == "refuse"
+            weaker = dict(data, meta=dict(data["meta"], **{KEY: LANG_ONLY}))
+            fresh.import_json(weaker)
+            assert fresh.get_network_meta(KEY) == "refuse"
+
+    def test_key_read_leaves_no_transaction_open(self, pg_api):
+        import psycopg
+        from reasons.pg import PgApi
+        conn = psycopg.connect(pg_conninfo(), autocommit=False)
+        try:
+            PgApi(conn, pg_api.domain_id).get_network_meta(KEY)
+            assert (conn.info.transaction_status
+                    == psycopg.pq.TransactionStatus.IDLE)
+        finally:
+            conn.close()
+
+    def test_level_set_during_a_run_stops_it(self, pg_api, transport):
+        from reasons.llm import invoke_model
+        from reasons.model_calls import PgStore, using_store
+        with using_store(PgStore(pg_conninfo(), pg_api.domain_id)):
+            with pytest.raises(TransportReached):
+                invoke_model("a prompt", model="claude")
+            from reasons.pg import PgApi
+            with PgApi(pg_conninfo(), pg_api.domain_id) as other:
+                other.set_network_meta(KEY, "refuse")
+            del transport[:]
+            with pytest.raises(BaseException) as exc_info:
+                invoke_model("a prompt", model="claude")
+        assert refused_type_name(exc_info) == "ModelCallsRefused"
+        assert transport == []
 
     def test_key_survives_import_into_the_domain(self, pg_api):
         pg_api.set_network_meta(KEY, "refuse")
