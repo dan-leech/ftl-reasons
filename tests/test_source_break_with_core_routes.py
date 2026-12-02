@@ -1,15 +1,25 @@
-"""The source-break commands on the routes the core fixes rewrote.
+"""The source-break commands on the routes the core fixes and the refusal rewrote.
 
-check-sources --retract retracts through Network.retract and review-source
---accept restores through Network.restore. The core fixes rewrote how a
-retraction is written (the mark with its time), cleared and settled, how
-export records it and how import-json and merge read it. These tests hold
-the two together: a restore leaves what an assert leaves, and a break
-comes back from an export retracted and still restorable.
+check-sources, review-source, pin-lines and record-quotes keep a node's
+ground in its source hash and its metadata (the pin, its lines hash and
+commit, the quotations seen); check-sources --retract retracts through
+Network.retract and review-source --accept restores through
+Network.restore. The core fixes rewrote how a retraction is written (the
+mark with its time) and settled, how export records it and how
+import-json, merge, import-agent and sync-agent read it; the refusal of
+model calls gave exit codes 3 and 4 to its own commands, and check-links
+uses 3 for unstamped links. These tests hold the two together: a restore
+leaves what an assert leaves, a ground survives every import route and is
+judged in the receiving store's own repository, a break carries the mark
+with its time and comes back from an export still restorable, each
+command keeps its own exit codes, and none of the four commands calls a
+model, so neither switch refuses them.
 """
 
 import json
+import sqlite3
 import subprocess
+import types
 
 import pytest
 
@@ -204,7 +214,89 @@ class TestRestoreTakesTheRouteOfAssert:
         assert _snapshot(net) == before
 
 
-# --- A break travels ---
+# --- A ground survives every import route ---
+
+
+class TestGroundTravels:
+
+    def test_the_source_store_holds_every_field(self, origin):
+        db = grounded_store(origin)
+        held = ground(db, "cache")
+        assert all(held.values()), held
+        assert held["pinned_lines"] == "7-7"
+        assert held["pinned_sha"] == _git(origin, "rev-parse", "HEAD")
+        assert held["quotations_seen"] == ["The cache is flushed on every write."]
+        assert judged(db) == FRESH
+
+    def test_export_then_import_json_keeps_the_ground(self, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = grounded_store(origin)
+        target = store_in(theirs)
+        api.import_json(export_of(db, tmp_path / "export.json"), db_path=target)
+        for nid in ("cache", "strict"):
+            assert ground(target, nid) == ground(db, nid)
+        assert judged(target) == judged(db) == FRESH
+
+    @pytest.mark.parametrize("ours", ["nothing", "the same ids with no ground"])
+    def test_merge_keeps_the_ground(self, ours, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = grounded_store(origin)
+        target = store_in(theirs)
+        if ours != "nothing":
+            api.add_node("strict", "The parser is strict", source="guide.md", db_path=target)
+            api.add_node("cache", QUOTED, source="guide.md", db_path=target)
+            assert ground(target, "cache")["pinned_lines"] is None
+        result = api.merge_networks(export_of(db, tmp_path / "export.json"),
+                                    strategy="theirs", db_path=target)
+        assert (result["added"], result["kept_theirs"]) == \
+            ((2, 0) if ours == "nothing" else (0, 2))
+        for nid in ("cache", "strict"):
+            assert ground(target, nid) == ground(db, nid)
+        assert judged(target) == judged(db) == FRESH
+
+    @pytest.mark.parametrize("route", ["import-agent", "sync-agent"])
+    def test_an_agent_import_keeps_the_ground(self, route, origin):
+        theirs = clone_of(origin, "theirs")
+        db = grounded_store(origin)
+        target = store_in(theirs)
+        # The file lies in the receiving checkout, which becomes the root
+        # the peer's sources are read under.
+        exported = export_of(db, theirs / "peer.json")
+        call = api.import_agent if route == "import-agent" else api.sync_agent
+        call("peer", exported, db_path=target)
+        for nid in ("cache", "strict"):
+            assert ground(target, f"peer:{nid}") == ground(db, nid)
+        verdicts = judged(target)
+        assert verdicts == dict(FRESH)
+
+    @pytest.mark.parametrize("route", ["import-json", "merge"])
+    def test_the_receiving_store_judges_in_its_own_repository(self, route, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = grounded_store(origin)
+        target = store_in(theirs)
+        exported = export_of(db, tmp_path / "export.json")
+        if route == "import-json":
+            api.import_json(exported, db_path=target)
+        else:
+            api.merge_networks(exported, strategy="theirs", db_path=target)
+        # The line changes in the receiving checkout alone.
+        _edit(theirs, 7, "The cache is flushed on every second write.")
+        _commit(theirs, "second write")
+        verdicts = judged(target)
+        assert verdicts["broken"] == ["cache"] and verdicts["checked"] == 2
+        assert judged(db) == FRESH
+        # And the same change in the source checkout is judged the same there.
+        _edit(origin, 7, "The cache is flushed on every second write.")
+        _commit(origin, "second write")
+        assert judged(db) == verdicts
+        kinds = [[e["kind"] for e in v["evidence"]]
+                 for v in api.check_sources(db_path=target)["broken"]]
+        assert kinds == [[e["kind"] for e in v["evidence"]]
+                         for v in api.check_sources(db_path=db)["broken"]]
+        assert kinds == [["quotation_missing", "pinned_text_changed"]]
+
+
+# --- A break carries the mark with its time, and travels ---
 
 
 def broken_store(repo):
@@ -220,6 +312,52 @@ def broken_store(repo):
     assert code == 3, err
     assert "Retracted strict" in out
     return db
+
+
+class TestBreakIsARetractionOfTheCore:
+
+    def test_retract_writes_the_mark_and_its_time_together(self, origin):
+        db = broken_store(origin)
+        nodes = api.export_network(db_path=db)["nodes"]
+        strict = nodes["strict"]
+        assert (strict["truth_value"], strict["retracted"]) == ("OUT", True)
+        assert strict["retracted_at"]
+        record = strict["metadata"]["source_break"]
+        assert record["broken_at"] == strict["retracted_at"]
+        assert record["break_id"] == strict["metadata"]["retract_token"]
+        assert strict["metadata"]["retract_reason"] == record["reason"]
+        # The dependent fell by the cascade: OUT, and not retracted itself.
+        assert (nodes["parser-safe"]["truth_value"], nodes["parser-safe"]["retracted"],
+                nodes["parser-safe"]["retracted_at"]) == ("OUT", False, "")
+
+    def test_the_export_lists_it_among_the_retracted(self, origin):
+        db = broken_store(origin)
+        api.retract_node("cache", reason="by hand", db_path=db)
+        nodes = api.export_network(db_path=db)["nodes"]
+        assert {nid for nid, nd in nodes.items() if nd["retracted"]} == {"cache", "strict"}
+        assert all(nodes[nid]["retracted_at"] for nid in ("cache", "strict"))
+
+    def test_the_report_of_retracted_premises_lists_it(self, origin):
+        db = broken_store(origin)
+        result = api.report_gated(db_path=db)
+        assert result["retracted_count"] == 1
+        assert "strict" in result["report"]
+        assert "source ground broken" in result["report"]
+
+    def test_propagate_changes_nothing_after_a_break(self, origin):
+        db = broken_store(origin)
+        assert api.propagate(db_path=db)["changed"] == []
+        assert (_tv(db, "strict"), _tv(db, "parser-safe")) == ("OUT", "OUT")
+
+    def test_a_reviewed_break_leaves_no_mark_time_or_token(self, origin):
+        db = broken_store(origin)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is True and result["went_in"] == ["parser-safe", "strict"]
+        strict = api.export_network(db_path=db)["nodes"]["strict"]
+        assert (strict["truth_value"], strict["retracted"], strict["retracted_at"]) == \
+            ("IN", False, "")
+        assert "retract_token" not in strict["metadata"]
+        assert api.propagate(db_path=db)["changed"] == []
 
 
 class TestBreakTravels:
@@ -261,3 +399,212 @@ class TestBreakTravels:
         result = api.review_source("strict", accept=True, reviewer="alice", db_path=target)
         assert result["restored"] is True
         assert _tv(target, "parser-safe") == "IN"
+
+
+# --- Each command keeps its own exit codes ---
+
+
+def erase_fingerprints(db):
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE justifications SET link_hashes_json = '{}'")
+    conn.close()
+    api.clear_network_cache(db)
+
+
+def unregister_repos(db):
+    with api._with_network(db, write=True) as net:
+        net.repos.clear()
+
+
+@pytest.fixture
+def both_kinds(origin, monkeypatch, tmp_path_factory):
+    """One store with an unstamped link and an unresolved source: 'far' is
+    read through a registered repository that is then no longer registered;
+    'near' is pinned in the store's own directory."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    db = store_in(origin)
+    api.add_repo("docs", str(origin), db_path=db)
+    _premise(db, "far", "Writes flush the cache", 7, 7, source="docs/guide.md")
+    _premise(db, "near", "The parser is strict", 3, 4)
+    api.add_node("dep", "derived", sl="far,near", db_path=db)
+    assert api.check_sources(db_path=db)["checked"] == 2
+    unregister_repos(db)
+    erase_fingerprints(db)
+    return db
+
+
+class TestExitCodesStayApart:
+
+    @pytest.mark.parametrize("env_refuses", [False, True])
+    def test_one_store_with_an_unstamped_link_and_an_unresolved_source(
+            self, both_kinds, origin, env_refuses, monkeypatch):
+        db = both_kinds
+        if env_refuses:
+            monkeypatch.setenv(model_calls.NO_MODEL_ENV, "1")
+        api.refuse_model_calls(db_path=db)
+
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 3 and "UNSTAMPED" in out
+        assert "UNRESOLVED" not in out and REFUSAL_MESSAGE not in err
+
+        out, err, code = run_cli("check-sources", db_path=db)
+        assert code == 4 and "UNRESOLVED" in out
+        assert "repository docs is not registered" in out
+        assert "UNSTAMPED" not in out and REFUSAL_MESSAGE not in err
+
+        # A broken ground beside the unresolved source: 3, for the break.
+        _edit(origin, 3, LENIENT)
+        out, err, code = run_cli("check-sources", db_path=db)
+        assert code == 3 and "BROKEN  near" in out and "UNRESOLVED" in out
+        assert REFUSAL_MESSAGE not in err
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 3 and "UNSTAMPED" in out and "BROKEN" not in out
+
+        # Each code follows its own cause alone.
+        out, err, code = run_cli("stamp-links", db_path=db)
+        assert code == 0, err
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 0, err
+        out, err, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3 and "Retracted near" in out
+        out, err, code = run_cli("check-sources", db_path=db)
+        assert code == 4 and "BROKEN" not in out and "UNRESOLVED" in out
+        api.add_repo("docs", str(origin), db_path=db)
+        out, err, code = run_cli("check-sources", db_path=db)
+        assert code == 0, (out, err)
+
+    def test_a_retraction_by_check_sources_makes_no_link_suspect(self, origin):
+        db = broken_store(origin)
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 0, (out, err)
+        api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 0, (out, err)
+
+    def test_json_output_keeps_the_codes(self, both_kinds):
+        out, err, code = run_cli("check-sources", "--format", "json", db_path=both_kinds)
+        assert code == 4
+        assert [v["node_id"] for v in json.loads(out)["unresolved"]] == ["far"]
+
+
+# --- None of the four commands calls a model ---
+
+
+class TransportReached(AssertionError):
+    """Raised by a trapped transport: no test here may reach a model."""
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    """Trap the ways llm.py and embeddings.py reach a model; return the touches.
+
+    The source commands ask git, so a git process passes; any other
+    process started while the trap is set is a touch.
+    """
+    from reasons import embeddings, llm
+
+    touched = []
+
+    def trap(name):
+        def _trap(*args, **kwargs):
+            touched.append(name)
+            raise TransportReached(name)
+        return _trap
+
+    def git_only(real, name):
+        def _guard(args, *rest, **kwargs):
+            argv = [args] if isinstance(args, (str, bytes)) else list(args)
+            if argv[:1] != ["git"]:
+                touched.append(f"{name}:{argv[:1]}")
+                raise TransportReached(name)
+            return real(args, *rest, **kwargs)
+        return _guard
+
+    monkeypatch.setattr("reasons.llm.shutil.which", trap("which"))
+    monkeypatch.setattr(subprocess, "run", git_only(subprocess.run, "subprocess.run"))
+    monkeypatch.setattr(subprocess, "Popen", git_only(subprocess.Popen, "subprocess.Popen"))
+    monkeypatch.setattr(llm, "ChatAnthropic", trap("ChatAnthropic"))
+    monkeypatch.setattr(llm, "ChatAnthropicVertex", trap("ChatAnthropicVertex"))
+    monkeypatch.setattr(llm, "_openai_mod", types.SimpleNamespace(OpenAI=trap("OpenAI")))
+    monkeypatch.setattr(embeddings.urllib.request, "urlopen", trap("urlopen"))
+    return touched
+
+
+SWITCHES = ["level refuse", "level refuse-language-models", "environment"]
+
+
+@pytest.fixture(params=SWITCHES)
+def refusing(request, origin, monkeypatch):
+    """A store with a pinned node and a quotation, under one of the switches."""
+    db = grounded_store(origin)
+    api.add_node("dep", "derived", sl="strict,cache", db_path=db)
+    if request.param == "environment":
+        monkeypatch.setenv(model_calls.NO_MODEL_ENV, "1")
+    else:
+        api.refuse_model_calls(
+            db_path=db, except_embeddings=request.param != "level refuse")
+    assert api.model_calls_status(db_path=db)["refused"] is True
+    return db
+
+
+class TestSourceCommandsCallNoModel:
+
+    def test_the_four_commands_run_and_a_model_command_is_refused(
+            self, refusing, origin, transport):
+        db = refusing
+        sha = _git(origin, "rev-parse", "HEAD")
+        lines_hash = api.show_node("strict", db_path=db)["metadata"]["pinned_lines_hash"]
+
+        def ran(*args, expect=0):
+            out, err, code = run_cli(*args, db_path=db)
+            assert code == expect, (args, out, err)
+            assert REFUSAL_MESSAGE not in err and REFUSAL_MESSAGE not in out
+            return out
+
+        assert "2 checked: 0 broken" in ran("check-sources")
+        assert "PINNED  strict" in ran("pin-lines", "strict", "3", "4")
+        assert "PINNED  strict" in ran("pin-lines", "strict", "3", "4",
+                                       "--lines-hash", lines_hash, "--sha", sha)
+        assert "RECORDED  cache" in ran("record-quotes", "cache")
+        assert "RECORDED  cache" in ran(
+            "record-quotes", "cache", "--quote", "The cache is flushed on every write.")
+        assert "PREVIEW  strict" in ran("review-source", "strict")
+        assert "Nothing awaits review." in ran("review-source", "--pending")
+
+        _edit(origin, 3, LENIENT)
+        _commit(origin, "lenient")
+        assert "BROKEN  strict" in ran("check-sources", expect=3)
+        assert "Retracted strict" in ran("check-sources", "--retract", expect=3)
+        assert "strict" in ran("review-source", "--pending")
+        assert "Restored strict" in ran("review-source", "strict", "--accept", "--by", "alice")
+        assert "2 checked: 0 broken" in ran("check-sources", "--retract")
+        assert "KEPT OUT  cache" in ran("review-source", "cache", "--keep-out", "--by", "alice")
+
+        # The refusal still stops a model command on the same store.
+        out, err, code = run_cli("review-beliefs", db_path=db)
+        assert code == 3 and REFUSAL_MESSAGE in err
+        with pytest.raises(model_calls.ModelCallsRefused):
+            api.review_beliefs(db_path=db)
+        assert transport == []
+
+    def test_no_table_of_model_commands_names_them(self):
+        from reasons import cli
+        for command in ("check-sources", "review-source", "pin-lines", "record-quotes",
+                        "check-quotes"):
+            assert command not in cli._MODEL_CALLING_COMMANDS
+            assert command not in cli._EMBEDDING_CALLING_COMMANDS
+
+    def test_the_source_modules_import_no_model_transport(self):
+        import ast
+        import inspect
+        from reasons import check_quotes, check_stale, source_break
+        for module in (source_break, check_quotes, check_stale):
+            names = set()
+            for node in ast.walk(ast.parse(inspect.getsource(module))):
+                if isinstance(node, ast.ImportFrom):
+                    names.add(node.module or "")
+                elif isinstance(node, ast.Import):
+                    names.update(alias.name for alias in node.names)
+            assert not names & {"llm", "embeddings", "model_calls", "urllib.request",
+                                "urllib", "http.client", "socket"}, module.__name__
