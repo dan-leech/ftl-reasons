@@ -16,8 +16,10 @@ whole-file hash is reported when the file changed, never broken: any edit
 of the file changes that hash.
 
 A quotation in the node's text (see check_quotes) is part of its ground
-once it was seen: check_sources(retract=True) and an accepted review record
-the quotations found (metadata ``quotations_seen``). A seen quotation no
+once it was seen: check_sources(retract=True), an accepted review and
+record_quotes record the quotations found (metadata ``quotations_seen``,
+beside the pin); record_quotes also takes the record from data, so that a
+store rebuilt at every build carries it. A seen quotation no
 longer found in the node's sources breaks the node; one never found is
 reported as unverified and never breaks it.
 
@@ -41,7 +43,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .check_quotes import FOUND, FOUND_ELSEWHERE, MISSING, check_quotes
+from .check_quotes import FOUND, FOUND_ELSEWHERE, MISSING, check_quotes, extract_quotations
 from .check_stale import _text_lines, parse_pinned_lines
 from .network import Network
 
@@ -396,6 +398,30 @@ def apply_quotations(verdict: dict, node, quotations: list[dict], retract: bool)
         node.metadata["quotations_seen"] = sorted(seen | found)
 
 
+def record_quotes(network: Network, node_id: str, quotations: list[dict],
+                  given: list[str] | None = None) -> dict:
+    """Record which quotations of a node were found: as found now, or as given.
+
+    quotations: check_quotes results for the node. given: the record from
+    data (each must be a quotation in the node's text; ValueError otherwise),
+    [] for a record of none. Returns {"node_id", "quotations_seen",
+    "never_found"}.
+    """
+    node = network.nodes[node_id]
+    if given is None:
+        seen = sorted(q["quote"] for q in quotations if q["status"] in (FOUND, FOUND_ELSEWHERE))
+    else:
+        in_text = set(extract_quotations(node.text))
+        for quote in given:
+            if quote not in in_text:
+                raise ValueError(f"{quote!r} is not a quotation in the text of {node_id!r}")
+        seen = sorted(set(given))
+    node.metadata["quotations_seen"] = seen
+    return {"node_id": node_id, "quotations_seen": seen,
+            "never_found": sorted(q["quote"] for q in quotations
+                                  if q["status"] == MISSING and q["quote"] not in seen)}
+
+
 def check_sources(
     network: Network,
     repos: dict[str, Path] | None = None,
@@ -636,9 +662,10 @@ def review_source(
         head = reader.blobs(root, [f"HEAD:{rel}"])[f"HEAD:{rel}"] if root is not None else None
         result["uncommitted"] = head != reader.data(path)
     node.source_hash = hashlib.sha256(reader.data(path)).hexdigest()
-    if quotations is not None:
+    if quotations:
         meta["quotations_seen"] = sorted(q["quote"] for q in quotations
                                          if q["status"] in (FOUND, FOUND_ELSEWHERE))
+        result["quotations_seen"] = meta["quotations_seen"]
     if why_not is None:
         if meta.get("retract_reason") == record["reason"]:
             meta.pop("retract_reason", None)

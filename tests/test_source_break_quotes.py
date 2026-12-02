@@ -76,3 +76,93 @@ class TestQuotations:
         api.check_sources(retract=True, db_path=db)
         out, _, _ = run_cli("explain", "cache", db_path=db)
         assert 'quotation not found in guide.md: "The cache is flushed on every write."' in out
+
+
+QUOTE = "The cache is flushed on every write."
+
+
+class TestRecordFromData:
+
+    def test_record_quotes_records_the_quotations_found_now(self, repo, db):
+        _premise(db, "cache", QUOTED)
+        _premise(db, "never", NEVER)
+        out, _, code = run_cli("record-quotes", "cache", db_path=db)
+        assert code == 0
+        assert _meta(db, "cache")["quotations_seen"] == [QUOTE]
+        assert f'reasons record-quotes cache --quote "{QUOTE}"' in out
+        out, _, code = run_cli("record-quotes", "never", db_path=db)
+        assert code == 0 and "never found" in out
+        assert _meta(db, "never").get("quotations_seen", []) == []
+
+    def test_record_quotes_takes_the_record_from_data(self, repo, db):
+        _premise(db, "cache", QUOTED)
+        _, _, code = run_cli("record-quotes", "cache", "--quote", QUOTE, db_path=db)
+        assert code == 0
+        assert _meta(db, "cache")["quotations_seen"] == [QUOTE]
+
+    def test_a_quote_from_data_must_be_in_the_node_text(self, repo, db):
+        _premise(db, "cache", QUOTED)
+        _, err, code = run_cli("record-quotes", "cache", "--quote", "Something else entirely",
+                               db_path=db)
+        assert code == 1 and "not a quotation in the text" in err
+
+    def test_accept_prints_the_record_for_the_data(self, repo, db):
+        _premise(db, "cache", QUOTED + " and «Reads never flush the cache.»")
+        api.check_sources(retract=True, db_path=db)
+        _edit(repo, 7, "The cache is flushed on every second write.")
+        api.check_sources(retract=True, db_path=db)
+        out, _, code = run_cli("review-source", "cache", "--accept", "--by", "alice",
+                               db_path=db)
+        assert code == 0
+        assert 'new record: reasons record-quotes cache --quote "Reads never flush the cache."' \
+            in out
+
+
+class TestRebuiltStoreWithAQuotation:
+
+    def _build(self, repo, name, record_args):
+        db = str(repo / name)
+        api.init_db(db_path=db)
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        api.add_node("fast", "Writes are durable", sl="cache", db_path=db)
+        api.hash_sources(db_path=db)
+        if record_args:
+            _, err, code = run_cli(*record_args, db_path=db)
+            assert code == 0, err
+        return db
+
+    @staticmethod
+    def _record_args(out):
+        import shlex
+        line = [x for x in out.splitlines() if "reasons record-quotes" in x][0]
+        return shlex.split(line.split("reasons ", 1)[1])
+
+    def test_a_record_from_data_breaks_at_a_later_commit(self, repo):
+        # Commit A: the quotation is found and recorded; the record is kept in data.
+        db_a = self._build(repo, "a.db", None)
+        out, _, _ = run_cli("record-quotes", "cache", db_path=db_a)
+        record_args = self._record_args(out)
+
+        # Commit B: the quoted line changes. A fresh build with the record from A.
+        _edit(repo, 7, "The cache is flushed on every second write.")
+        _commit(repo, "second write")
+        db_b = self._build(repo, "b.db", record_args)
+        out, _, code = run_cli("check-sources", "--retract", db_path=db_b)
+        assert code == 0
+        assert (_tv(db_b, "cache"), _tv(db_b, "fast")) == ("OUT", "OUT")
+        assert _meta(db_b, "cache")["source_break"]["evidence"][0]["kind"] == \
+            "quotation_missing"
+
+        # Without the record, the same build breaks nothing: the quotation was never seen.
+        db_n = self._build(repo, "n.db", None)
+        assert api.check_sources(retract=True, db_path=db_n)["broken"] == []
+
+        # Review accepts; the new record (no quotation found) is printed for the data.
+        out, err, code = run_cli("review-source", "cache", "--accept", "--by", "alice",
+                                 db_path=db_b)
+        assert code == 0, err
+        assert (_tv(db_b, "cache"), _tv(db_b, "fast")) == ("IN", "IN")
+        new_args = self._record_args(out)
+        assert new_args == ["record-quotes", "cache", "--none"]
+        db_c = self._build(repo, "c.db", new_args)
+        assert api.check_sources(retract=True, db_path=db_c)["broken"] == []

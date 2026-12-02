@@ -2932,6 +2932,31 @@ def review_source(
         return result
 
 
+def record_quotes(node_id: str, quotes: list[str] | None = None,
+                  db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> dict:
+    """Record which quotations of a node were found in its sources.
+
+    With quotes=None the record is what is found now; with a list it is
+    that list as given (from data), [] for none. check-sources breaks a
+    node only on a recorded quotation that is gone.
+
+    Returns: {"node_id", "quotations_seen", "never_found"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("record_quotes is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _quotes
+    from .source_break import record_quotes as _record
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=True) as net:
+        if node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        quoted = _quotes(net, sources=_extra_sources(db_path), repos=_repo_paths(None, net),
+                         db_dir=db_dir, node_ids=[node_id])
+        quotations = quoted["nodes"][0]["quotations"] if quoted["nodes"] else []
+        return _record(net, node_id, quotations, given=quotes)
+
+
 def awaiting_review(db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> list[dict]:
     """Nodes retracted by check-sources --retract and not reviewed since, by id.
 

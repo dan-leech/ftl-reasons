@@ -1367,6 +1367,8 @@ def cmd_review_source(args):
         _print_cascade(result)
     elif result["not_restored_why"]:
         print(f"Not restored: {result['not_restored_why']}.")
+    if "quotations_seen" in result:
+        print(f"  new record: {_record_command(result['node_id'], result['quotations_seen'])}")
     if result["pin"]:
         print(f"  new pin: {_pin_command(result['pin'])}")
         if result["uncommitted"]:
@@ -1424,6 +1426,34 @@ def cmd_check_quotes(args):
 
     if counts["MISSING"] or (args.strict and counts["UNRESOLVED"]):
         sys.exit(1)
+
+
+def _record_command(node_id, seen):
+    """The quotations record as a record-quotes command, to keep with the data."""
+    import shlex
+    if not seen:
+        return f"reasons record-quotes {node_id} --none"
+    parts = []
+    for quote in seen:
+        if any(ch in quote for ch in '"\\$`'):
+            parts.append(f"--quote {shlex.quote(quote)}")
+        else:
+            parts.append(f'--quote "{quote}"')
+    return f"reasons record-quotes {node_id} " + " ".join(parts)
+
+
+def cmd_record_quotes(args):
+    _require_sqlite(args, "record-quotes")
+    quotes = [] if args.none else args.quote
+    try:
+        result = api.record_quotes(args.node_id, quotes=quotes, db_path=args.db)
+    except (KeyError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"  RECORDED  {args.node_id}  {len(result['quotations_seen'])} quotation(s) found")
+    for quote in result["never_found"]:
+        print(f'  never found, so never breaks the node: "{quote}"')
+    print(f"  data:   {_record_command(args.node_id, result['quotations_seen'])}")
 
 
 def cmd_check_integrity(args):
@@ -4029,6 +4059,20 @@ def main():
     p.add_argument("--visible-to", metavar="TAG,TAG",
                    help="Only check nodes whose access_tags are a subset of these tags")
 
+    # record-quotes
+    p = sub.add_parser(
+        "record-quotes",
+        help="Record which quotations of a node stand in its sources",
+        description="Record the quotations of a node's text found in its sources now, "
+                    "or, with --quote / --none, the record as given from data. "
+                    "check-sources breaks a node only on a recorded quotation that is "
+                    "gone. Prints the record as a command to keep with the data.")
+    p.add_argument("node_id", help="Node whose quotations to record")
+    p.add_argument("--quote", action="append", metavar="TEXT",
+                   help="A quotation recorded as found (repeatable): the record from data")
+    p.add_argument("--none", action="store_true",
+                   help="Record that no quotation was found (from data)")
+
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")
 
@@ -4508,6 +4552,7 @@ def main():
         "hash-sources": cmd_hash_sources,
         "check-stale": cmd_check_stale,
         "check-sources": cmd_check_sources,
+        "record-quotes": cmd_record_quotes,
         "review-source": cmd_review_source,
         "check-quotes": cmd_check_quotes,
         "check-integrity": cmd_check_integrity,
