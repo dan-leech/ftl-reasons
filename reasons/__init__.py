@@ -21,6 +21,9 @@ class Justification:
     outlist: list[str] = field(default_factory=list)  # must be OUT
     label: str = ""
     content_hash: str = ""
+    # node id -> fingerprint of that antecedent's or outlist node's text
+    # when this link was written; compared by Network.suspect_links().
+    link_hashes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

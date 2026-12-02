@@ -79,9 +79,15 @@ def _justifications_match(old, new):
 
 
 def _update_node_justifications(network, node_id, new_justifications):
-    """Replace justifications on an existing node, fixing dependent registrations."""
+    """Replace justifications on an existing node, fixing dependent registrations.
+
+    Link fingerprints of the replaced list are carried to the new one
+    (Network._carry_links): a fingerprint is replaced only by review-link.
+    """
+    network._carry_links(network.nodes[node_id].justifications, new_justifications)
     network.nodes[node_id].justifications = new_justifications
     network._rebuild_dependents()
+    network.stamp_links([node_id])
 
 
 # ---------------------------------------------------------------------------

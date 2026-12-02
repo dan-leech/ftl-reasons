@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS justifications (
     antecedents_json TEXT NOT NULL DEFAULT '[]',
     outlist_json TEXT NOT NULL DEFAULT '[]',
     label TEXT DEFAULT '',
-    content_hash TEXT DEFAULT ''
+    content_hash TEXT DEFAULT '',
+    link_hashes_json TEXT DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS nogoods (
@@ -186,6 +187,8 @@ class Storage:
         j_cols = [c[1] for c in self.conn.execute("PRAGMA table_info(justifications)").fetchall()]
         if "content_hash" not in j_cols:
             self.conn.execute("ALTER TABLE justifications ADD COLUMN content_hash TEXT DEFAULT ''")
+        if "link_hashes_json" not in j_cols:
+            self.conn.execute("ALTER TABLE justifications ADD COLUMN link_hashes_json TEXT DEFAULT '{}'")
         # Migrate: populate node_tags / node_sources for existing databases
         # Tables already created by SCHEMA above; populate data only on first upgrade
         if "node_tags" not in pre_tables:
@@ -294,9 +297,11 @@ class Storage:
                 )
                 for j in node.justifications:
                     self.conn.execute(
-                        "INSERT INTO justifications (node_id, type, antecedents_json, outlist_json, label, content_hash) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (node.id, j.type, json.dumps(j.antecedents), json.dumps(j.outlist), j.label, j.content_hash),
+                        "INSERT INTO justifications (node_id, type, antecedents_json, outlist_json, label, "
+                        "content_hash, link_hashes_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (node.id, j.type, json.dumps(j.antecedents), json.dumps(j.outlist), j.label,
+                         j.content_hash, json.dumps(j.link_hashes)),
                     )
 
             # Sync node_tags and node_sources (already cleared above before nodes)
@@ -422,19 +427,22 @@ class Storage:
         # Load justifications keyed by node_id
         j_cols = [c[1] for c in self.conn.execute("PRAGMA table_info(justifications)").fetchall()]
         has_content_hash = "content_hash" in j_cols
+        has_link_hashes = "link_hashes_json" in j_cols
         just_cursor = self.conn.execute(
             "SELECT node_id, type, antecedents_json, outlist_json, label"
             + (", content_hash" if has_content_hash else ", ''")
+            + (", link_hashes_json" if has_link_hashes else ", '{}'")
             + " FROM justifications ORDER BY rowid"
         )
         justifications_by_node: dict[str, list[Justification]] = {}
-        for node_id, jtype, ant_json, out_json, label, content_hash in just_cursor:
+        for node_id, jtype, ant_json, out_json, label, content_hash, links_json in just_cursor:
             j = Justification(
                 type=jtype,
                 antecedents=json.loads(ant_json),
                 outlist=json.loads(out_json),
                 label=label,
                 content_hash=content_hash or "",
+                link_hashes=json.loads(links_json) if links_json else {},
             )
             justifications_by_node.setdefault(node_id, []).append(j)
 

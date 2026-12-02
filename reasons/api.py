@@ -989,7 +989,9 @@ def show_node(node_id: str, visible_to: list[str] | None = None, db_path: str = 
             "text_hash": node.text_hash,
             "justifications": [
                 {"type": j.type, "antecedents": j.antecedents, "outlist": j.outlist,
-                 "label": j.label, "content_hash": j.content_hash}
+                 "label": j.label, "content_hash": j.content_hash,
+                 "link_hashes": dict(j.link_hashes),
+                 "suspect": [s[0] for s in net._suspect_in(j)]}
                 for j in node.justifications
             ],
             "dependents": sorted(node.dependents),
@@ -1483,6 +1485,7 @@ def defeat_justification(
 
         if defeater_id not in justification.outlist:
             justification.outlist.append(defeater_id)
+        net._stamp_links(justification)
         defeater.dependents.add(node_id)
         node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1617,6 +1620,7 @@ def defeat_with_scope(
 
         if defeater_id not in justification.outlist:
             justification.outlist.append(defeater_id)
+        net._stamp_links(justification)
         defeater.dependents.add(node_id)
         node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1719,6 +1723,7 @@ def migrate_retract_to_defeaters(
             justification = node.justifications[satisfied_idx]
             if defeater_id not in justification.outlist:
                 justification.outlist.append(defeater_id)
+            net._stamp_links(justification)
             defeater.dependents.add(nid)
             node.updated_at = datetime.now(timezone.utc).isoformat(
                 timespec="seconds"
@@ -1940,7 +1945,8 @@ def export_network(visible_to: list[str] | None = None, db_path: str = DEFAULT_D
                 "supporting_justification": n.supporting_justification,
                 "justifications": [
                     {"type": j.type, "antecedents": j.antecedents, "outlist": j.outlist,
-                     "label": j.label, "content_hash": j.content_hash}
+                     "label": j.label, "content_hash": j.content_hash,
+                     "link_hashes": dict(j.link_hashes)}
                     for j in n.justifications
                 ],
                 "source": n.source,
@@ -2260,6 +2266,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
         # Topological sort: add nodes whose antecedents are already in the network first
         remaining = dict(data.get("nodes", {}))
         added = set(net.nodes.keys())
+        pre_existing = set(added)
         nodes_imported = 0
         skipped = 0
 
@@ -2290,6 +2297,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                                 outlist=j.get("outlist", []),
                                 label=j.get("label", ""),
                                 content_hash=j.get("content_hash", ""),
+                                link_hashes=dict(j.get("link_hashes") or {}),
                             )
                             for j in jlist
                         ]
@@ -2331,6 +2339,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                                 outlist=j.get("outlist", []),
                                 label=j.get("label", ""),
                                 content_hash=j.get("content_hash", ""),
+                                link_hashes=dict(j.get("link_hashes") or {}),
                             )
                             for j in jlist
                         ]
@@ -2357,6 +2366,12 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
             remaining = next_remaining
 
         _restore_exported_labelling(net, data.get("nodes", {}))
+
+        # Fingerprints absent from the JSON (older exports, forward
+        # references) are taken now, when every imported node exists.
+        net.stamp_links(
+            nid for nid in data.get("nodes", {}) if nid not in pre_existing
+        )
 
         # Import nogoods
 
@@ -2950,6 +2965,107 @@ def backfill_hashes(db_path: str = DEFAULT_DB) -> dict:
     from .merkle import backfill_hashes as _backfill
     with _with_network(db_path, write=True) as net:
         return _backfill(net)
+
+
+def check_links(db_path: str = DEFAULT_DB) -> dict:
+    """List justification links whose antecedent or outlist text changed.
+
+    A link is suspect when the linked node's text no longer matches the
+    fingerprint taken when the justification was written. Truth values
+    are not touched.
+
+    Returns: {"suspect": list[dict], "suspect_count": int,
+              "checked": int, "unstamped": int}
+    """
+    with _with_network(db_path) as net:
+        suspect = net.suspect_links()
+        checked = sum(
+            1
+            for n in net.nodes.values() for j in n.justifications
+            for link_id in set(j.antecedents) | set(j.outlist)
+            if link_id in net.nodes and link_id in j.link_hashes
+        )
+        return {
+            "suspect": suspect,
+            "suspect_count": len(suspect),
+            "checked": checked,
+            "unstamped": net.unstamped_links(),
+        }
+
+
+def review_link(node_id: str, index: int | None = None,
+                db_path: str = DEFAULT_DB) -> dict:
+    """Clear suspect links of a node after review by re-stamping them.
+
+    index selects one justification; None reviews all of the node's.
+
+    Returns: {"node_id": str, "index": int | None, "restamped": list[str]}
+    """
+    with _with_network(db_path, write=True) as net:
+        restamped = net.review_links(node_id, index=index)
+        return {"node_id": node_id, "index": index, "restamped": restamped}
+
+
+def _read_export_nodes(path: Path) -> dict:
+    """Read and check the "nodes" of a JSON export before anything is written.
+
+    Raises ValueError("not a reasons export: ...") on any shape the carry
+    could not read.
+    """
+    def bad(why):
+        return ValueError(f"not a reasons export: {path}: {why}")
+
+    try:
+        data = json.loads(path.read_text())
+    except (ValueError, UnicodeDecodeError) as e:
+        raise bad(f"invalid JSON ({e})") from None
+    if not isinstance(data, dict):
+        raise bad("top level is not an object")
+    nodes = data.get("nodes", {})
+    if not isinstance(nodes, dict):
+        raise bad('"nodes" is not an object')
+    for nid, nd in nodes.items():
+        if not isinstance(nd, dict):
+            raise bad(f"node {nid!r} is not an object")
+        justs = nd.get("justifications") or []
+        if not isinstance(justs, list):
+            raise bad(f"justifications of {nid!r} are not a list")
+        for j in justs:
+            if not isinstance(j, dict):
+                raise bad(f"a justification of {nid!r} is not an object")
+            for key in ("antecedents", "outlist"):
+                if not isinstance(j.get(key) or [], list):
+                    raise bad(f"{key} of a justification of {nid!r} is not a list")
+            if not isinstance(j.get("link_hashes") or {}, dict):
+                raise bad(f"link_hashes of a justification of {nid!r} is not an object")
+    return nodes
+
+
+def stamp_links(db_path: str = DEFAULT_DB, from_export: str | None = None) -> dict:
+    """Take missing link fingerprints from current text (old stores).
+
+    Never overwrites an existing fingerprint from current text, so it
+    cannot clear a suspect link. With from_export (a JSON export of an
+    earlier build of this store), first take that export's fingerprints
+    for every justification whose type, antecedent set and outlist set
+    are unchanged (Network.carry_links_from), so a store rebuilt from scratch
+    flags premises whose text changed between builds.
+
+    Returns: {"stamped": int} and, with from_export, the carry counts
+    ("carried", "matched", "no_equal", "gone", "old_has_fingerprints").
+    """
+    old_nodes = None
+    if from_export:
+        path = Path(from_export)
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {from_export}")
+        old_nodes = _read_export_nodes(path)
+    with _with_network(db_path, write=True) as net:
+        result = {}
+        if old_nodes is not None:
+            result.update(net.carry_links_from(old_nodes))
+        result["stamped"] = net.stamp_links()
+        return result
 
 
 def hash_sources(
@@ -4262,7 +4378,8 @@ def merge_networks(
                     diffs.append("text")
                 if ours_n.get("truth_value") != theirs_n.get("truth_value"):
                     diffs.append("truth_value")
-                if ours_n.get("justifications") != theirs_n.get("justifications"):
+                if _without_link_hashes(ours_n.get("justifications")) != \
+                        _without_link_hashes(theirs_n.get("justifications")):
                     diffs.append("justifications")
                 if ours_n.get("metadata") != theirs_n.get("metadata"):
                     diffs.append("metadata")
@@ -4331,6 +4448,7 @@ def merge_networks(
                     break
                 remaining = next_remaining
 
+            restamp = []
             # Phase 3: apply conflict resolutions
             for conflict, use_theirs in resolution_decisions:
                 if not use_theirs:
@@ -4340,6 +4458,7 @@ def merge_networks(
                 existing = net.nodes[nid]
                 existing.text = ndata.get("text", existing.text)
                 jlist = ndata.get("justifications", [])
+                replaced = existing.justifications
                 for j in existing.justifications:
                     for ant_id in j.antecedents:
                         if ant_id in net.nodes:
@@ -4354,6 +4473,7 @@ def merge_networks(
                         outlist=j.get("outlist", []),
                         label=j.get("label", ""),
                         content_hash=j.get("content_hash", ""),
+                        link_hashes=dict(j.get("link_hashes") or {}),
                     )
                     for j in jlist
                 ]
@@ -4364,6 +4484,12 @@ def merge_networks(
                     for out_id in j.outlist:
                         if out_id in net.nodes:
                             net.nodes[out_id].dependents.add(nid)
+                # Per link, theirs' and ours' fingerprints are weighed by
+                # Network._flagging_first (one that flags wins); links neither
+                # side stamped are stamped after every text change of this
+                # merge is applied, so id order does not matter.
+                net._carry_links(replaced, existing.justifications)
+                restamp.append(nid)
                 target_tv = ndata.get("truth_value", "IN")
                 if existing.truth_value != target_tv:
                     if target_tv == "OUT":
@@ -4382,6 +4508,7 @@ def merge_networks(
                 import_si = ndata.get("supporting_justification")
                 if import_si is not None:
                     existing.supporting_justification = import_si
+            net.stamp_links(restamp)
 
         conflict_details = [
             {
@@ -4408,6 +4535,19 @@ def merge_networks(
         }
 
 
+def _without_link_hashes(justifications):
+    """Justification dicts minus link fingerprints, for merge comparison.
+
+    Fingerprints are review state: two stores that reviewed a link at
+    different times, or an export written before fingerprints existed,
+    are not in structural conflict.
+    """
+    return [
+        {k: v for k, v in j.items() if k != "link_hashes"}
+        for j in justifications or []
+    ]
+
+
 def _merge_add_node(net, nid, ndata):
     """Add a node from theirs data during merge."""
     justifications = None
@@ -4420,6 +4560,7 @@ def _merge_add_node(net, nid, ndata):
                 outlist=j.get("outlist", []),
                 label=j.get("label", ""),
                 content_hash=j.get("content_hash", ""),
+                link_hashes=dict(j.get("link_hashes") or {}),
             )
             for j in jlist
         ]
@@ -5720,6 +5861,11 @@ def _rewrite_dependents(net, old_id: str, new_id: str):
             if old_id in j.outlist:
                 j.outlist = [new_id if o == old_id else o for o in j.outlist]
                 new_node.dependents.add(dep_id)
+            # The dependent was justified against old_id's text; keep that
+            # fingerprint so check-links flags the link if new_id says
+            # something else.
+            if old_id in j.link_hashes:
+                j.link_hashes.setdefault(new_id, j.link_hashes.pop(old_id))
         old_node.dependents.discard(dep_id)
 
 

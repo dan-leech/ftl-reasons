@@ -124,6 +124,22 @@ reasons export-markdown -o beliefs.md
 reasons check-stale
 # 5 fresh, 14 STALE (of 19 checked)
 
+# Check for premises rewritten since a justification was written
+# (a premise amended in place stays IN, so nothing is retracted)
+reasons check-links
+#   SUSPECT  kettle-boils j0 <- boiling-point (antecedent)
+# 1 suspect link(s) of 12 checked
+reasons review-link kettle-boils   # after re-reading the premise
+
+# A store rebuilt from scratch on every build stamps every link fresh;
+# carry the previous build's fingerprints to see what changed between builds.
+# Carry once per build, before reviewing: the same export applied again after
+# a review-link brings the flag back (it errs toward a flag).
+reasons stamp-links --from prev/network.json   # after building the new store
+reasons check-links
+reasons review-link NODE                       # after reading each flagged premise
+reasons export -o network.json                 # the next build carries from this
+
 # Token-budgeted summary for context injection
 reasons compact --budget 500
 
@@ -186,6 +202,10 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
+| `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any) |
+| `reasons review-link ID` | Clear suspect links of a node after review (`--index N` for one justification) |
+| `reasons stamp-links` | Take missing link fingerprints from current text (stores created before `check-links`) |
+| `reasons stamp-links --from FILE` | Take fingerprints from an earlier export for justifications whose structure is unchanged (stores rebuilt from scratch); never clears a suspect link |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
 ## Semantic search
