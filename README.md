@@ -198,9 +198,15 @@ it stays OUT until someone re-reads it with `review-source`.
   the node only when it was recorded as found and is no longer found in the
   node's sources. `check-sources --retract`, `review-source --accept` and
   `record-quotes` record the quotations found (beside the pin);
-  `record-quotes ID --quote TEXT` (or `--none`) takes the record from data.
-  A quotation never recorded as found (a scare quote, a misquotation) is
-  reported as UNVERIFIED and breaks nothing.
+  `record-quotes ID --was-seen --quote TEXT` (or `--none`) takes the record from data.
+  A `--quote` not found now is refused unless `--was-seen` says it was found
+  at an earlier read (checked against the file at the pinned commit where git
+  has it). A quotation never recorded as found (a scare quote, a
+  misquotation) is reported as UNVERIFIED and breaks nothing. A recorded
+  quotation that is gone breaks the node whatever its pin says; a pin that
+  moved or drifted while every recorded quotation is found is reported as
+  such. `review-source --accept` replaces the record with the quotations found
+  then: a gone quotation is dropped, meaning the text holds without it.
 - **Whole file only.** A node without pinned lines is only reported when its
   file changes: its whole-file hash changes with any edit of the file.
 
@@ -260,7 +266,7 @@ reasons add input-safe "Bad input cannot reach the core" --sl parser-strict
 reasons check-sources --retract  # lines 3-4 changed since 1f2e3d: parser-strict OUT
 ```
 
-A quotation record travels the same way: `reasons record-quotes ID --quote "..."`
+A quotation record travels the same way: `reasons record-quotes ID --was-seen --quote "..."`
 in the build script, as `record-quotes` and `review-source --accept` print it.
 After a review or a move, paste the new pin and record into the data. Pins and break
 records travel with `export` and `import-json`. These commands are SQLite
@@ -296,7 +302,7 @@ only.
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text; prints the pin as a command to keep with data. `--lines-hash H [--sha S]` stores a pin from data as given, without reading the file (the hash must be 64 hex characters; a commit not in the repository is kept as unverified, with a warning; a pin without `--sha` on a file in git is warned about, since its moves can only drift) |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
 | `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved by git's line mapping) or a file gone from a trusted root breaks a node; text found once elsewhere without a readable pinned commit is DRIFTED (reported, not broken); a source under an untrusted, missing or unregistered root is UNRESOLVED and never broken. Report only. Exit codes: 0 nothing broken, 3 broken, 4 unresolved only. `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
-| `reasons record-quotes ID` | Record which quotations in a node's text stand in its sources now, or as given from data (`--quote TEXT`, repeatable, or `--none`); check-sources breaks a node only on a recorded quotation that is gone. Prints the record as a command to keep with data |
+| `reasons record-quotes ID` | Record which quotations in a node's text stand in its sources now, or as given from data (`--quote TEXT`, repeatable, or `--none`; a quotation not found now needs `--was-seen`); check-sources breaks a node only on a recorded quotation that is gone. Prints the record as a command to keep with data |
 | `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 

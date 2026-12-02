@@ -1455,14 +1455,15 @@ def _record_command(node_id, seen):
             parts.append(f"--quote {shlex.quote(quote)}")
         else:
             parts.append(f'--quote "{quote}"')
-    return f"reasons record-quotes {node_id} " + " ".join(parts)
+    return f"reasons record-quotes {node_id} --was-seen " + " ".join(parts)
 
 
 def cmd_record_quotes(args):
     _require_sqlite(args, "record-quotes")
     quotes = [] if args.none else args.quote
     try:
-        result = api.record_quotes(args.node_id, quotes=quotes, db_path=args.db)
+        result = api.record_quotes(args.node_id, quotes=quotes, was_seen=args.was_seen,
+                                   db_path=args.db)
     except (KeyError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -4061,7 +4062,8 @@ def main():
     group = p.add_mutually_exclusive_group()
     group.add_argument("--accept", action="store_true",
                        help="Re-pin to the text shown and restore the node if this check "
-                            "retracted it")
+                            "retracted it. The quotations record becomes the quotations "
+                            "found now: a gone one is dropped, as the text holds without it")
     group.add_argument("--keep-out", action="store_true",
                        help="Re-read, and the node no longer holds: retract it with that "
                             "reason; it no longer awaits review")
@@ -4091,7 +4093,9 @@ def main():
         "record-quotes",
         help="Record which quotations of a node stand in its sources",
         description="Record the quotations of a node's text found in its sources now, "
-                    "or, with --quote / --none, the record as given from data. "
+                    "or, with --quote / --none, the record as given from data. A --quote "
+                    "not found now is refused unless --was-seen says it was found at an "
+                    "earlier read. "
                     "check-sources breaks a node only on a recorded quotation that is "
                     "gone. Prints the record as a command to keep with the data.")
     p.add_argument("node_id", help="Node whose quotations to record")
@@ -4099,6 +4103,10 @@ def main():
                    help="A quotation recorded as found (repeatable): the record from data")
     p.add_argument("--none", action="store_true",
                    help="Record that no quotation was found (from data)")
+    p.add_argument("--was-seen", action="store_true",
+                   help="A --quote not found now was found at an earlier read (as in data "
+                        "kept from an earlier build); checked against the file at the "
+                        "node's pinned commit where git has it")
 
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")

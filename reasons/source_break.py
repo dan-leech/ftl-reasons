@@ -538,23 +538,67 @@ def apply_quotations(verdict: dict, node, quotations: list[dict], retract: bool)
         node.metadata["quotations_seen"] = sorted(seen | found)
 
 
+def _quote_at_commit(node, quote: str, repos, db_dir) -> tuple[bool | None, str]:
+    """Whether quote stood in the node's source at its pinned commit.
+
+    (True/False, where) when that file can be read from git; (None, "") when
+    the node has no readable pinned commit, so the claim cannot be checked.
+    """
+    from .check_quotes import CollapsedText, split_pieces
+    sha = (node.metadata or {}).get("pinned_sha", "")
+    if not sha or not node.source:
+        return None, ""
+    trusted = {root for root in [source_root(node.source, repos, db_dir)[0]] if root}
+    state, path, _ = locate_source(node.source, repos, db_dir,
+                                   (node.metadata or {}).get("agent"), trusted)
+    if state != "found":
+        return None, ""
+    reader = _Reader()
+    root = reader.root(path.parent)
+    if root is None or sha not in reader.commits(root, [sha]):
+        return None, ""
+    request = f"{sha}:{_rel(root, path)}"
+    blob = reader.blobs(root, [request])[request]
+    if blob is None:
+        return False, f"{node.source} at {sha[:12]}"
+    text = CollapsedText(blob.decode("utf-8", errors="replace"))
+    pieces = split_pieces(quote, 1) or [quote]
+    found = all(line is not None for line in text.find_sequence(pieces))
+    return found, f"{node.source} at {sha[:12]}"
+
+
 def record_quotes(network: Network, node_id: str, quotations: list[dict],
-                  given: list[str] | None = None) -> dict:
+                  given: list[str] | None = None, was_seen: bool = False,
+                  repos: dict[str, Path] | None = None,
+                  db_dir: Path | None = None) -> dict:
     """Record which quotations of a node were found: as found now, or as given.
 
     quotations: check_quotes results for the node. given: the record from
-    data (each must be a quotation in the node's text; ValueError otherwise),
-    [] for a record of none. Returns {"node_id", "quotations_seen",
-    "never_found"}.
+    data, [] for a record of none; each must be a quotation in the node's
+    text and found in its sources now, or, with was_seen, one the caller
+    says was found at an earlier read (checked against the file at the
+    node's pinned commit where that can be read). ValueError otherwise.
+    Returns {"node_id", "quotations_seen", "never_found"}.
     """
     node = network.nodes[node_id]
+    found_now = {q["quote"] for q in quotations if q["status"] in (FOUND, FOUND_ELSEWHERE)}
     if given is None:
-        seen = sorted(q["quote"] for q in quotations if q["status"] in (FOUND, FOUND_ELSEWHERE))
+        seen = sorted(found_now)
     else:
         in_text = set(extract_quotations(node.text))
         for quote in given:
             if quote not in in_text:
                 raise ValueError(f"{quote!r} is not a quotation in the text of {node_id!r}")
+            if quote in found_now:
+                continue
+            if not was_seen:
+                raise ValueError(f"{quote!r} is not found in the sources of {node_id!r} now; "
+                                 "pass --was-seen if it was found at an earlier read")
+            if repos is None and network.repos:
+                repos = {k: Path(v) for k, v in network.repos.items()}
+            stood, where = _quote_at_commit(node, quote, repos, db_dir)
+            if stood is False:
+                raise ValueError(f"{quote!r} is not in {where} either")
         seen = sorted(set(given))
     node.metadata["quotations_seen"] = seen
     return {"node_id": node_id, "quotations_seen": seen,

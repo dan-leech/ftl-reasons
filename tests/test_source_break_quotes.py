@@ -10,6 +10,7 @@ import pytest
 
 from reasons import api
 from tests.test_cli import run_cli
+from reasons.check_stale import hash_lines
 from tests.test_source_break import (
     GUIDE, _commit, _edit, _git, _insert, _meta, _premise, _tv, _write,
 )
@@ -109,7 +110,7 @@ class TestRecordFromData:
         out, _, code = run_cli("record-quotes", "cache", db_path=db)
         assert code == 0
         assert _meta(db, "cache")["quotations_seen"] == [QUOTE]
-        assert f'reasons record-quotes cache --quote "{QUOTE}"' in out
+        assert f'reasons record-quotes cache --was-seen --quote "{QUOTE}"' in out
         out, _, code = run_cli("record-quotes", "never", db_path=db)
         assert code == 0 and "never found" in out
         assert _meta(db, "never").get("quotations_seen", []) == []
@@ -134,8 +135,8 @@ class TestRecordFromData:
         out, _, code = run_cli("review-source", "cache", "--accept", "--by", "alice",
                                db_path=db)
         assert code == 0
-        assert 'new record: reasons record-quotes cache --quote "Reads never flush the cache."' \
-            in out
+        assert 'new record: reasons record-quotes cache --was-seen ' \
+            '--quote "Reads never flush the cache."' in out
 
 
 class TestRebuiltStoreWithAQuotation:
@@ -186,3 +187,99 @@ class TestRebuiltStoreWithAQuotation:
         assert new_args == ["record-quotes", "cache", "--none"]
         db_c = self._build(repo, "c.db", new_args)
         assert api.check_sources(retract=True, db_path=db_c)["broken"] == []
+
+
+GONE_LINE = "The cache is flushed on every second write."
+
+
+class TestBuiltAsAUserDoes:
+    """No hash-sources call: add --source, record-quotes, then check."""
+
+    def test_a_gone_quotation_on_a_node_never_hashed_breaks_without_a_crash(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        api.add_node("fast", "Writes are durable", sl="cache", db_path=db)
+        assert _meta(db, "cache").get("pinned_lines") is None
+        _, err, code = run_cli("record-quotes", "cache", db_path=db)
+        assert code == 0, err
+        _edit(repo, 7, GONE_LINE)
+        out, err, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3, err
+        assert (_tv(db, "cache"), _tv(db, "fast")) == ("OUT", "OUT")
+
+    def test_a_gone_quotation_through_add_source_only(self, repo, db):
+        api.add_node("cache", QUOTED, db_path=db)
+        api.add_source("cache", "guide.md", db_path=db)
+        run_cli("record-quotes", "cache", db_path=db)
+        assert _meta(db, "cache")["quotations_seen"] == [QUOTE]
+        _edit(repo, 7, GONE_LINE)
+        out, err, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3, err
+        assert _tv(db, "cache") == "OUT"
+
+
+class TestWasSeen:
+
+    def test_a_given_quotation_not_found_now_is_refused(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        _edit(repo, 7, GONE_LINE)
+        _, err, code = run_cli("record-quotes", "cache", "--quote", QUOTE, db_path=db)
+        assert code == 1 and "--was-seen" in err
+        assert "quotations_seen" not in _meta(db, "cache")
+
+    def test_with_was_seen_it_is_recorded_and_breaks_at_the_next_check(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        _edit(repo, 7, GONE_LINE)
+        _, err, code = run_cli("record-quotes", "cache", "--was-seen", "--quote", QUOTE,
+                               db_path=db)
+        assert code == 0, err
+        assert _broken_ids(api.check_sources(db_path=db)) == ["cache"]
+
+    def test_was_seen_is_checked_against_the_pinned_commit(self, repo, db):
+        api.add_node("cache", "It says «The cache is flushed on every third write.»",
+                     source="guide.md", db_path=db)
+        api.pin_lines("cache", 7, 7, db_path=db)
+        _, err, code = run_cli("record-quotes", "cache", "--was-seen", "--quote",
+                               "The cache is flushed on every third write.", db_path=db)
+        assert code == 1 and "not in guide.md at" in err
+
+    def test_a_straight_apostrophe_against_a_curly_one_is_refused(self, repo, db):
+        _write(repo / "rule.md", ["The rule: it’s flushed on write, always."])
+        _commit(repo)
+        api.add_node("n3", 'The rule says "it\'s flushed on write, always"',
+                     source="rule.md", db_path=db)
+        _, err, code = run_cli("record-quotes", "n3", "--quote",
+                               "it's flushed on write, always", db_path=db)
+        assert code == 1 and "not found" in err
+        assert _tv(db, "n3") == "IN"
+        assert api.check_sources(retract=True, db_path=db)["broken"] == []
+
+    def test_the_printed_record_carries_was_seen(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        out, _, _ = run_cli("record-quotes", "cache", db_path=db)
+        assert f'reasons record-quotes cache --was-seen --quote "{QUOTE}"' in out
+
+
+class TestPinAndQuotationTogether:
+
+    def test_a_drifted_pin_with_its_quotation_found_is_drifted_not_broken(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        api.pin_lines("cache", 7, 7, lines_hash=hash_lines(repo / "guide.md", 7, 7),
+                      db_path=db)
+        run_cli("record-quotes", "cache", db_path=db)
+        _insert(repo, 1, "Title")
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == []
+        assert [d["node_id"] for d in result["drifted"]] == ["cache"]
+        assert _tv(db, "cache") == "IN"
+
+    def test_a_fresh_pin_with_its_quotation_gone_is_broken(self, repo, db):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        api.pin_lines("cache", 3, 4, db_path=db)
+        run_cli("record-quotes", "cache", db_path=db)
+        _edit(repo, 7, GONE_LINE)
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["cache"]
+        assert [e["kind"] for e in _meta(db, "cache")["source_break"]["evidence"]] == \
+            ["quotation_missing"]

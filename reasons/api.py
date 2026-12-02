@@ -2932,13 +2932,16 @@ def review_source(
         return result
 
 
-def record_quotes(node_id: str, quotes: list[str] | None = None,
+def record_quotes(node_id: str, quotes: list[str] | None = None, was_seen: bool = False,
                   db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> dict:
     """Record which quotations of a node were found in its sources.
 
     With quotes=None the record is what is found now; with a list it is
-    that list as given (from data), [] for none. check-sources breaks a
-    node only on a recorded quotation that is gone.
+    that list as given (from data), [] for none. A given quotation must be
+    found now, or, with was_seen, have been found at an earlier read (it is
+    checked against the file at the node's pinned commit where git has
+    it). check-sources breaks a node only on a recorded quotation that is
+    gone.
 
     Returns: {"node_id", "quotations_seen", "never_found"}
     """
@@ -2954,7 +2957,8 @@ def record_quotes(node_id: str, quotes: list[str] | None = None,
         quoted = _quotes(net, sources=_extra_sources(db_path), repos=_repo_paths(None, net),
                          db_dir=db_dir, node_ids=[node_id])
         quotations = quoted["nodes"][0]["quotations"] if quoted["nodes"] else []
-        return _record(net, node_id, quotations, given=quotes)
+        return _record(net, node_id, quotations, given=quotes, was_seen=was_seen,
+                       repos=_repo_paths(None, net), db_dir=db_dir)
 
 
 def awaiting_review(db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> list[dict]:
