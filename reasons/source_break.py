@@ -25,7 +25,7 @@ A source is resolved only through the store's directory and the registered
 repositories. A root is trusted when it holds at least one of the sources
 the store cites under it. A file that is not there under a trusted root is
 gone (a break) only where git's history, reachable from HEAD, records that
-it was there and was removed (see _Reader.removed); absence alone leaves it
+it was there and was removed (see _removal_recorded); absence alone leaves it
 unresolved. Under an untrusted or missing root every source is unresolved:
 reported, never broken. A node with only a whole-file hash is reported when
 the file changed, never broken: any edit of the file changes that hash.
@@ -184,15 +184,15 @@ def locate_source(
     agent: str | None,
     trusted: set[Path],
     reader: "_Reader | None" = None,
-    pinned_sha: str = "",
+    node=None,
 ) -> tuple[str, Path | None, str]:
     """("found", file, ""), ("gone", root, why) or ("unresolved", None, why).
 
     Only under a trusted root (see trusted_roots) is a file found or gone;
     under any other root, or with no root, a source is unresolved, whether
     or not a file of its name is there. A file that is not there is gone
-    only where git records its removal (see _Reader.removed; pinned_sha is
-    the node's pinned commit, if it has one). Absence alone is unresolved:
+    only where git records the removal of the file of node, the node whose
+    source this is (see _removal_recorded). Absence alone is unresolved:
     a root trusted by one agreeing file may be another directory, or an
     older checkout, in which the other cited files never were.
     """
@@ -206,12 +206,39 @@ def locate_source(
         return "found", path, ""
     reader = reader or _Reader()
     git_root = reader.root(path.parent)
-    if git_root is not None:
+    if git_root is not None and node is not None:
         rel = (path.parent.resolve() / path.name).relative_to(git_root).as_posix()
-        if reader.removed(git_root, rel, pinned_sha):
+        if _removal_recorded(node, git_root, rel, reader):
             return "gone", root, f"{path.name} is not in {path.parent}"
     return "unresolved", None, (f"{path.name} is absent from {path.parent} and no commit "
                                 "reachable from HEAD records its removal")
+
+
+def _removal_recorded(node, git_root: Path, rel: str, reader: "_Reader") -> bool:
+    """Whether git records that the node's file was at rel and was removed.
+
+    The node's pinned commit names its file: that commit must hold a file
+    at rel and HEAD, its descendant, none (see _Reader.removed). Without a
+    pinned commit, a file that history held at rel before its removal (see
+    _Reader.once_held) must be the node's: its hash is the node's
+    whole-file hash, or the node's pinned text stands in it. A file put
+    again at a path that a commit once removed, never committed itself and
+    then deleted, is not the file that commit removed.
+    """
+    meta = node.metadata or {}
+    if meta.get("pinned_sha"):
+        return reader.removed(git_root, rel, meta["pinned_sha"])
+    pinned = parse_pinned_lines(meta.get("pinned_lines"))
+    lines_hash = meta.get("pinned_lines_hash") if pinned else None
+    old = node.source_hash
+    for blob in reader.once_held(git_root, rel):
+        current = hashlib.sha256(blob).hexdigest()
+        if old and (current == old or (len(old) == 16 and current.startswith(old))):
+            return True
+        lines = _text_lines(blob) if lines_hash else None
+        if lines is not None and lines_hash in reader.index_of(lines, pinned[1] - pinned[0] + 1):
+            return True
+    return False
 
 
 # --- Reading files and git, once per file and once per repository and commit ---
@@ -227,6 +254,7 @@ class _Reader:
         self._heads: dict[Path, str] = {}
         self._removed: dict[tuple, bool] = {}
         self._ancestors: dict[tuple, bool] = {}
+        self._once_held: dict[tuple, list[bytes]] = {}
 
     def data(self, path: Path) -> bytes:
         if path not in self._bytes:
@@ -314,44 +342,53 @@ class _Reader:
                 pos += size + 1
         return found
 
-    def removed(self, root: Path, rel: str, sha: str = "") -> bool:
-        """Whether the history reachable from HEAD records that rel was there and is not now.
+    def removed(self, root: Path, rel: str, sha: str) -> bool:
+        """Whether commit sha records that rel was there and HEAD that it is not now.
 
         rel is a file in the tree of commit sha, sha is an ancestor of HEAD,
         and rel is not in HEAD's tree: the file was removed, or renamed
-        away, by a commit since. Without sha (no pinned commit), the newest
-        commit reachable from HEAD that touched rel stands for sha: it or
-        one of its parents must hold a file at exactly rel (commits that
-        touched only files under a directory of that name record nothing
-        of it). A file deleted in the working tree alone is still in HEAD's
-        tree, so its removal is not recorded; nor is that of a path the
-        history never held, or held only in a commit HEAD does not descend
+        away, by a commit since. A file deleted in the working tree alone
+        is still in HEAD's tree, so its removal is not recorded; nor is
+        that of a path sha never held, or of a commit HEAD does not descend
         from. False when git cannot be asked. Asked once per path and
-        commit: one cat-file process, then with sha at most one ancestry
-        query (one per commit), without sha one log query and one more
-        cat-file process.
+        commit: one cat-file process, then at most one ancestry query (one
+        per commit).
         """
         key = (root, rel, sha)
         if key not in self._removed:
-            self._removed[key] = self._removal_recorded(root, rel, sha)
+            self._removed[key] = (
+                self._kinds(root, [f"HEAD:{rel}", f"{sha}:{rel}"]) == [None, b"blob"]
+                and self._is_ancestor(root, sha))
         return self._removed[key]
 
-    def _removal_recorded(self, root: Path, rel: str, sha: str) -> bool:
-        held = self._kinds(root, [f"HEAD:{rel}", f"{sha}:{rel}"] if sha else [f"HEAD:{rel}"])
-        if not held or held[0] is not None:
-            return False
-        if not sha:
-            touched = self._git(root, "--literal-pathspecs", "log", "--full-history", "-1",
-                                "--format=%H %P", "HEAD", "--", rel)
-            commits = (touched or b"").decode().split()
-            return bool(commits) and b"blob" in self._kinds(
-                root, [f"{commit}:{rel}" for commit in commits])
-        if held[1] != b"blob":
-            return False
+    def _is_ancestor(self, root: Path, sha: str) -> bool:
         if (root, sha) not in self._ancestors:
             self._ancestors[(root, sha)] = self._git(
                 root, "merge-base", "--is-ancestor", sha, "HEAD") is not None
         return self._ancestors[(root, sha)]
+
+    def once_held(self, root: Path, rel: str) -> list[bytes]:
+        """The files that history last held at rel, where HEAD's tree holds nothing there.
+
+        The newest commit reachable from HEAD that touched rel, and its
+        parents: each file one of them holds at exactly rel, the file as it
+        was before its removal (commits that touched only files under a
+        directory of that name hold none). [] when HEAD's tree holds rel,
+        when no commit touched it, or when git cannot be asked. Asked once
+        per path: one log query and at most three cat-file processes (rel
+        at HEAD, what the commits hold at rel, the files).
+        """
+        if (root, rel) not in self._once_held:
+            files: list[str] = []
+            if self._kinds(root, [f"HEAD:{rel}"]) == [None]:
+                touched = self._git(root, "--literal-pathspecs", "log", "--full-history", "-1",
+                                    "--format=%H %P", "HEAD", "--", rel)
+                at = [f"{commit}:{rel}" for commit in (touched or b"").decode().split()]
+                kinds = self._kinds(root, at) if at else []
+                files = [request for request, kind in zip(at, kinds) if kind == b"blob"]
+            self._once_held[(root, rel)] = [
+                blob for blob in self.blobs(root, files).values() if blob is not None]
+        return self._once_held[(root, rel)]
 
     def _kinds(self, root: Path, requests: list[str]) -> list[bytes | None]:
         """The kind of object (b"blob", b"tree", ...) at each "rev:path", None where
@@ -651,7 +688,7 @@ def judge_nodes(network: Network, ids: list[str], repos: dict[str, Path] | None,
         node = network.nodes[nid]
         meta = node.metadata or {}
         located = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted,
-                                 reader, meta.get("pinned_sha", ""))
+                                 reader, node)
                    if node.source else ("unresolved", None, "the node has no source"))
         verdicts.append(judge_ground(node, located, reader))
     judge_pins([v for v in verdicts if v["status"] == "candidate"], reader)
@@ -818,7 +855,7 @@ def review_source(
     reader = _Reader()
     trusted = trusted_roots(network, repos, db_dir, reader)
     state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted,
-                                        reader, meta.get("pinned_sha", ""))
+                                        reader, node)
                           if node.source else ("unresolved", None, "the node has no source"))
     if state != "found":
         path = None
