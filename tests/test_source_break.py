@@ -530,6 +530,27 @@ class TestRoots:
         assert _broken_ids(result) == ["other"]
         assert _evidence(db, "other")[0]["kind"] == "source_gone"
 
+    def test_a_store_in_an_unrelated_git_repository_is_not_trusted_by_its_pinned_commits(
+            self, repo, db, tmp_path_factory):
+        # The pins carry commits of the store's own repository. Another
+        # repository does not hold them, so the one file of a cited name
+        # there, with other content, vouches for nothing.
+        _five_cited_files(repo, db, 2)
+        assert all(_meta(db, f"n{i}")["pinned_sha"] for i in range(5))
+        other = tmp_path_factory.mktemp("unrelated")
+        _git(other, "init", "-q")
+        _git(other, "config", "user.email", "test@example.com")
+        _git(other, "config", "user.name", "Test")
+        _write(other / "f0.md", ["another project", "unrelated"])
+        _commit(other, "init")
+        copy = _store_copied_to(repo, other)
+        out, _, code = run_cli("check-sources", "--retract", db_path=copy)
+        assert code == 4 and "agrees with the store" in out
+        result = api.check_sources(retract=True, db_path=copy)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == [f"n{i}" for i in range(5)]
+        assert [_tv(copy, f"n{i}") for i in range(5)] == ["IN"] * 5
+
 
 # --- A file that is not there: gone only where git records its removal ---
 
