@@ -99,6 +99,7 @@ class Network:
         reviewed_at: str = "",
         verified_at: str = "",
         retracted_at: str = "",
+        stamp: bool = True,
     ) -> Node:
         """Add a node to the network and propagate.
 
@@ -112,6 +113,10 @@ class Network:
         an earlier version wrote; it is logged as a warning, and the node is
         labelled by the rule for a cycle through an outlist. The commands that
         create nodes (api.add_node) refuse it.
+
+        The node's own links are stamped from the present text of their
+        targets; with stamp=False they are left for the caller to stamp
+        (a merge stamps them once every text it changes is in place).
         """
         if id in self.nodes:
             raise ValueError(f"Node '{id}' already exists")
@@ -156,8 +161,9 @@ class Network:
                     for j in self.nodes[referrer].justifications):
                 node.dependents.add(referrer)
 
-        for j in node.justifications:
-            self._stamp_links(j)
+        if stamp:
+            for j in node.justifications:
+                self._stamp_links(j)
 
         # Compute Merkle hashes
         if not node.text_hash:

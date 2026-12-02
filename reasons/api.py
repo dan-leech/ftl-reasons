@@ -4530,6 +4530,7 @@ def merge_networks(
         if not dry_run:
             # Nodes taken from theirs, with the value theirs exported.
             taken: dict[str, str] = {}
+            only_theirs_set = set(only_theirs)
             # Phase 1: add beliefs only in theirs (topological sort)
             remaining = {nid: theirs_nodes[nid] for nid in only_theirs}
             existing_ids = set(net.nodes.keys())
@@ -4621,7 +4622,10 @@ def merge_networks(
                 if exported in ("IN", "OUT") and reached != exported:
                     value_differs.append({"id": nid, "exported": exported,
                                           "value": reached, "added": nid in only_theirs})
-            net.stamp_links(restamp)
+            # Links neither side stamped, of replaced lists and of added
+            # nodes, are stamped now that every text of this merge is in
+            # place: a first stamp, which never replaces a fingerprint.
+            net.stamp_links(restamp + [nid for nid in taken if nid in only_theirs_set])
 
         conflict_details = [
             {
@@ -4690,6 +4694,9 @@ def _merge_add_node(net, nid, ndata):
                   if not k.startswith("_")},
         created_at=ndata.get("created_at", ""),
         updated_at=ndata.get("updated_at", ""),
+        # A link theirs did not stamp is stamped when the merge is done,
+        # against the text its target has then (merge_networks).
+        stamp=False,
     )
     # The retraction follows theirs, the mark with its time; the value is
     # settled with every other node taken from theirs (_settle_taken).
