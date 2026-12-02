@@ -13,6 +13,7 @@ import sys
 
 from . import api
 from .llm import invoke_model
+from .model_calls import refuses_model_calls
 
 
 _CITE_RULE = "- Cite belief IDs in [brackets] when referencing specific beliefs."
@@ -380,6 +381,7 @@ def _build_mcp_instructions(mcp_servers):
     return "\n\n".join(parts)
 
 
+@refuses_model_calls(when=lambda a: a["dual"] or not a["no_synth"])
 def ask(question, db_path="reasons.db", timeout=300, no_synth=False, format=None,
         model="claude", simple=False, sources_db=None, natural=False, dual=False,
         mcp_servers=None):

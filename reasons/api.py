@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import Justification
 from . import pubsub
+from .model_calls import refuses_model_calls
 from .metadata import build_meta
 from .network import Network
 from .storage import PROPOSALS_SCHEMA, Storage
@@ -271,7 +272,70 @@ def list_namespaces(db_path: str = DEFAULT_DB,
         return {"namespaces": namespaces}
 
 
-SOURCE_TYPES = {"code", "document", "self-description", "derived"}
+def _model_calls_store(db_path, pg_conninfo, domain_id):
+    from .model_calls import PgStore
+    if pg_conninfo:
+        return PgStore(pg_conninfo, domain_id)
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Store not found: {db_path}")
+    return db_path
+
+
+def model_calls_status(db_path: str = DEFAULT_DB,
+                       pg_conninfo=None, domain_id=None) -> dict:
+    """Report whether model calls are refused for this store.
+
+    Returns: {"store": str, "store_refuses": bool, "env_refuses": bool,
+              "refused": bool}
+    """
+    from . import model_calls
+    store = _model_calls_store(db_path, pg_conninfo, domain_id)
+    store_refuses = model_calls.value_refuses(model_calls.read_store_key(store))
+    env_refuses = model_calls.env_refuses()
+    return {
+        "store": model_calls.describe_store(store),
+        "store_refuses": store_refuses,
+        "env_refuses": env_refuses,
+        "refused": store_refuses or env_refuses,
+    }
+
+
+def refuse_model_calls(db_path: str = DEFAULT_DB,
+                       pg_conninfo=None, domain_id=None) -> dict:
+    """Set the store's model_calls key, so every model call on it refuses.
+
+    The key lives in the store's own metadata and so travels with every
+    copy of the store file. Returns model_calls_status().
+    """
+    from .model_calls import STORE_KEY, STORE_REFUSE
+    _model_calls_store(db_path, pg_conninfo, domain_id)
+    if pg_conninfo:
+        _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
+                     key=STORE_KEY, value=STORE_REFUSE)
+    else:
+        with _with_network(db_path, write=True) as net:
+            net.meta[STORE_KEY] = STORE_REFUSE
+    return model_calls_status(db_path, pg_conninfo, domain_id)
+
+
+def allow_model_calls(db_path: str = DEFAULT_DB,
+                      pg_conninfo=None, domain_id=None) -> dict:
+    """Remove the store's model_calls key. Returns model_calls_status().
+
+    REASONS_NO_MODEL, if set, still refuses; the status says so.
+    """
+    from .model_calls import STORE_KEY
+    _model_calls_store(db_path, pg_conninfo, domain_id)
+    if pg_conninfo:
+        _pg_dispatch(pg_conninfo, domain_id, "delete_network_meta",
+                     key=STORE_KEY)
+    else:
+        with _with_network(db_path, write=True) as net:
+            net.meta.pop(STORE_KEY, None)
+    return model_calls_status(db_path, pg_conninfo, domain_id)
+
+
+SOURCE_TYPES ={"code", "document", "self-description", "derived"}
 
 
 def add_node(
@@ -1721,6 +1785,7 @@ def migrate_retract_to_defeaters(
         return {"migrated": migrated, "skipped": skipped, "errors": errors}
 
 
+@refuses_model_calls()
 def classify_defeat_reason_types(
     defeater_type_filter: str | None = None,
     model: str = "claude",
@@ -3631,6 +3696,7 @@ def topics(
         }
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def build_wiki(
     output_dir: str = "wiki",
     status: str | None = None,
@@ -4098,6 +4164,7 @@ def _merge_add_node(net, nid, ndata):
         node.supporting_justification = import_si
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def report_gated(
     visible_to: list[str] | None = None,
     model: str = "",
@@ -4159,6 +4226,7 @@ def report_gated(
     }
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def report_belief(
     node_id: str,
     sources_db: str | None = None,
@@ -4214,6 +4282,7 @@ def report_belief(
     }
 
 
+@refuses_model_calls(when=lambda a: not a["dry_run"])
 def verify_belief(
     node_id: str,
     trace: bool = False,
@@ -4383,6 +4452,7 @@ If none are genuinely negative, return: []
 {candidates}"""
 
 
+@refuses_model_calls(when=lambda a: not a["skip_llm"])
 def list_negative(
     visible_to: list[str] | None = None,
     model: str = "claude",
@@ -4486,6 +4556,7 @@ def _classify_review_result(result: dict) -> str:
     return "pass"
 
 
+@refuses_model_calls()
 def review_beliefs(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -4604,6 +4675,7 @@ def review_beliefs(
     }
 
 
+@refuses_model_calls()
 def review_justifications(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -4657,6 +4729,7 @@ def review_justifications(
     }
 
 
+@refuses_model_calls()
 def review_premises(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -4774,6 +4847,7 @@ def review_premises(
     }
 
 
+@refuses_model_calls()
 def repair_premises(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -4885,6 +4959,7 @@ def repair_premises(
     }
 
 
+@refuses_model_calls()
 def propose_update(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -5047,6 +5122,7 @@ def store_llm_proposals(
     }
 
 
+@refuses_model_calls()
 def repair_smuggled(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -5111,6 +5187,7 @@ def repair_smuggled(
     }
 
 
+@refuses_model_calls()
 def repair(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -5182,6 +5259,7 @@ def repair(
 research = repair
 
 
+@refuses_model_calls()
 def detect_contradictions(
     belief_ids: list[str] | None = None,
     model: str = "claude",
