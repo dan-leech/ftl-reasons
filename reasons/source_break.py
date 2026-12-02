@@ -225,37 +225,40 @@ def locate_source(
     git_root = reader.root(path.parent)
     if git_root is not None and node is not None:
         rel = (path.parent.resolve() / path.name).relative_to(git_root).as_posix()
-        if _removal_recorded(node, git_root, rel, reader):
+        recorded = _removal_recorded(node, git_root, rel, reader)
+        if recorded:
             return "gone", root, f"{path.name} is not in {path.parent}"
+        if recorded is None:
+            return "unresolved", None, (
+                f"{path.name} is absent from {path.parent}; a commit removed a file at that "
+                "path, but the node's record does not show it was this file")
     return "unresolved", None, (f"{path.name} is absent from {path.parent} and no commit "
                                 "reachable from HEAD records its removal")
 
 
-def _removal_recorded(node, git_root: Path, rel: str, reader: "_Reader") -> bool:
+def _removal_recorded(node, git_root: Path, rel: str, reader: "_Reader") -> bool | None:
     """Whether git records that the node's file was at rel and was removed.
 
     The node's pinned commit names its file: that commit must hold a file
     at rel and HEAD, its descendant, none (see _Reader.removed). Without a
     pinned commit, a file that history held at rel before its removal (see
-    _Reader.once_held) must be the node's: its hash is the node's
-    whole-file hash, or the node's pinned text stands in it. A file put
-    again at a path that a commit once removed, never committed itself and
-    then deleted, is not the file that commit removed.
+    _Reader.once_held) must have the node's whole-file hash: only the same
+    content at the same path is taken for the node's file. Pinned text is
+    not asked for: one line may stand in another file by accident. None
+    when a commit removed a file at rel that is not shown to be the node's
+    (a file put again at a removed path and never committed; a hash of an
+    older version; a node with no whole-file hash).
     """
     meta = node.metadata or {}
     if meta.get("pinned_sha"):
         return reader.removed(git_root, rel, meta["pinned_sha"])
-    pinned = parse_pinned_lines(meta.get("pinned_lines"))
-    lines_hash = meta.get("pinned_lines_hash") if pinned else None
+    held = reader.once_held(git_root, rel)
     old = node.source_hash
-    for blob in reader.once_held(git_root, rel):
+    for blob in held:
         current = hashlib.sha256(blob).hexdigest()
         if old and (current == old or (len(old) == 16 and current.startswith(old))):
             return True
-        lines = _text_lines(blob) if lines_hash else None
-        if lines is not None and lines_hash in reader.index_of(lines, pinned[1] - pinned[0] + 1):
-            return True
-    return False
+    return None if held else False
 
 
 # --- Reading files and git, once per file and once per repository and commit ---
