@@ -3007,11 +3007,16 @@ def check_links(db_path: str = DEFAULT_DB) -> dict:
     fingerprint taken when the justification was written. Truth values
     are not touched.
 
+    A link without a fingerprint is unwatched: a change of its target's
+    text is not seen. Each is listed in "unstamped_links"
+    ({"node_id", "index", "link_id", "role"}), "unstamped" counts them.
+
     Returns: {"suspect": list[dict], "suspect_count": int,
-              "checked": int, "unstamped": int}
+              "checked": int, "unstamped": int, "unstamped_links": list[dict]}
     """
     with _with_network(db_path) as net:
         suspect = net.suspect_links()
+        unstamped = net.unstamped_link_list()
         checked = sum(
             1
             for n in net.nodes.values() for j in n.justifications
@@ -3022,7 +3027,8 @@ def check_links(db_path: str = DEFAULT_DB) -> dict:
             "suspect": suspect,
             "suspect_count": len(suspect),
             "checked": checked,
-            "unstamped": net.unstamped_links(),
+            "unstamped": len(unstamped),
+            "unstamped_links": unstamped,
         }
 
 

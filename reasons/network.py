@@ -155,11 +155,7 @@ class Network:
                     self.nodes[ref].dependents.add(id)
                 else:
                     pending.setdefault(ref, set()).add(id)
-        for referrer in pending.pop(id, ()):
-            if referrer in self.nodes and any(
-                    id in j.antecedents or id in j.outlist
-                    for j in self.nodes[referrer].justifications):
-                node.dependents.add(referrer)
+        self._arrive(node, pending)
 
         if stamp:
             for j in node.justifications:
@@ -190,6 +186,31 @@ class Network:
             # a component left without a labelling, which may now have one.
             self._propagate(id, relabel=bool(self._unsettled_marks()))
         return node
+
+    def _arrive(self, node: Node, pending: dict[str, set[str]]) -> list[str]:
+        """Register the nodes that named node.id before it existed.
+
+        The single arrival path of a node (add_node, challenge): each node
+        waiting in the pending index (built before the node was inserted)
+        for this id becomes its dependent, and its links to this id take
+        the fingerprint of the arriving text. _stamp_links fills only a
+        missing fingerprint, so a link that already holds one (an import
+        that carries it) keeps it and a flag is never cleared. Returns the
+        referrers; the caller evaluates them.
+        """
+        referrers = []
+        for referrer in sorted(pending.pop(node.id, ())):
+            if referrer not in self.nodes:
+                continue
+            naming = [j for j in self.nodes[referrer].justifications
+                      if node.id in j.antecedents or node.id in j.outlist]
+            if not naming:
+                continue
+            node.dependents.add(referrer)
+            for j in naming:
+                self._stamp_links(j, only=node.id)
+            referrers.append(referrer)
+        return referrers
 
     def retract(self, node_id: str, reason: str = "") -> list[str]:
         """Mark a node OUT and propagate the retraction cascade.
@@ -650,14 +671,17 @@ class Network:
         if challenge_id in self.nodes:
             raise ValueError(f"Challenge node '{challenge_id}' already exists")
         self.unsettled, self.undecided = [], []
+        pending = self._pending_references()
 
-        # Create the challenge node (premise — IN by default)
+        # Create the challenge node (premise — IN by default); nodes that
+        # named its id before it existed rest on it from now on.
         challenge_node = Node(
             id=challenge_id,
             text=reason,
             metadata={"challenge_target": target_id},
         )
         self.nodes[challenge_id] = challenge_node
+        referrers = self._arrive(challenge_node, pending)
         self._log("add", challenge_id, "IN")
 
         # Add challenge to target's outlist
@@ -684,6 +708,7 @@ class Network:
         target.metadata["challenges"] = challenges
 
         # Recompute target truth value and propagate
+        initial: dict[str, str] = {}
         old_value = target.truth_value
         new_value = self._evaluate(target)
         if old_value != new_value:
@@ -691,7 +716,14 @@ class Network:
             self._log("challenge", target_id, new_value)
         else:
             self._log("challenge", target_id, f"unchanged ({old_value})")
-        changed = self._settle(target_id, old_value)
+        self._settle(target_id, old_value, initial)
+        if any(r != target_id for r in referrers):
+            # The other nodes that named the challenge, and what rests on them.
+            self._propagate(challenge_id, initial, relabel=bool(self._unsettled_marks()))
+            # Both passes may label the same component; list it once.
+            self.unsettled = [list(c) for c in dict.fromkeys(map(tuple, self.unsettled))]
+            self.undecided = [list(c) for c in dict.fromkeys(map(tuple, self.undecided))]
+        changed = self._changed_since(initial)
 
         return self._with_unsettled(
             {"challenge_id": challenge_id, "target_id": target_id, "changed": changed})
@@ -901,17 +933,21 @@ class Network:
             "truth_value": node.truth_value,
         }
 
-    def _stamp_links(self, j: Justification, overwrite: bool = False) -> list[str]:
+    def _stamp_links(self, j: Justification, overwrite: bool = False,
+                     only: str | None = None) -> list[str]:
         """Record the text fingerprint of each antecedent and outlist node.
 
         The single place where link fingerprints are taken. Without
         overwrite only missing entries are filled, so stamping never
         clears a suspect link; review_links() passes overwrite=True.
+        With only, the link to that one id alone (a node arriving).
         Ids not in the network are skipped. Returns the ids written.
         """
         from .merkle import compute_text_hash
         written = []
         for link_id in dict.fromkeys(list(j.antecedents) + list(j.outlist)):
+            if only is not None and link_id != only:
+                continue
             if link_id not in self.nodes:
                 continue
             if overwrite or link_id not in j.link_hashes:
@@ -1064,13 +1100,28 @@ class Network:
 
     def unstamped_links(self) -> int:
         """Count links to existing nodes that carry no fingerprint."""
-        count = 0
-        for node in self.nodes.values():
-            for j in node.justifications:
-                for link_id in set(j.antecedents) | set(j.outlist):
-                    if link_id in self.nodes and link_id not in j.link_hashes:
-                        count += 1
-        return count
+        return len(self.unstamped_link_list())
+
+    def unstamped_link_list(self) -> list[dict]:
+        """Links to existing nodes that carry no fingerprint: a change of
+        the target's text is not seen on them.
+
+        Sorted by node id, then justification index, then link position
+        (antecedents before outlist). Changes nothing.
+        """
+        result = []
+        for nid in sorted(self.nodes):
+            for idx, j in enumerate(self.nodes[nid].justifications):
+                seen = set()
+                for role, ids in (("antecedent", j.antecedents), ("outlist", j.outlist)):
+                    for link_id in ids:
+                        if link_id in seen:
+                            continue
+                        seen.add(link_id)
+                        if link_id in self.nodes and link_id not in j.link_hashes:
+                            result.append({"node_id": nid, "index": idx,
+                                           "link_id": link_id, "role": role})
+        return result
 
     def stamp_links(self, node_ids=None) -> int:
         """Fill missing fingerprints from current text; never overwrite.

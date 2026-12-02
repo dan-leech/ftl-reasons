@@ -344,14 +344,9 @@ def test_merge_leaves_no_node_disagreeing_with_its_justifications(seed, tmp_path
 
 # --- export then import keeps every label and every retraction -----------------
 
-# A challenge does not yet evaluate again a node that named the challenge
-# before it existed, so such a node can hold a value an import corrects.
-ROUND_TRIP_KINDS = {k: w for k, w in ALL_KINDS.items() if k not in ("challenge", "defend")}
-
-
 @pytest.mark.parametrize("seed", range(N_SEEDS))
 def test_round_trip_keeps_labels_and_retractions(seed, tmp_path):
-    seq = Sequence(str(tmp_path / "s"), random.Random(seed), ROUND_TRIP_KINDS)
+    seq = Sequence(str(tmp_path / "s"), random.Random(seed))
     for i in range(N_OPS):
         seq.step()
         context = describe(seed, seq.ops)
@@ -360,3 +355,23 @@ def test_round_trip_keeps_labels_and_retractions(seed, tmp_path):
             imported = round_trip(seq.db, str(tmp_path), f"rt{i}")
             assert labels(imported) == labels(seq.db), context
             assert retraction_state(imported) == retraction_state(seq.db), context
+
+
+# --- no link is left unstamped --------------------------------------------------
+
+def unstamped(db):
+    """Links to an existing node that carry no fingerprint."""
+    net = load(db)
+    return sorted((nid, i, x) for nid, n in net.nodes.items()
+                  for i, j in enumerate(n.justifications)
+                  for x in (*j.antecedents, *j.outlist)
+                  if x in net.nodes and x not in j.link_hashes)
+
+
+@pytest.mark.parametrize("seed", range(N_SEEDS))
+def test_commands_leave_no_link_unstamped(seed, tmp_path):
+    seq = Sequence(str(tmp_path / "s"), random.Random(seed))
+    for _ in range(N_OPS):
+        seq.step()
+        assert unstamped(seq.db) == [], describe(seed, seq.ops)
+        assert disagreeing(seq.db) == [], describe(seed, seq.ops)
