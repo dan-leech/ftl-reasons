@@ -2921,6 +2921,85 @@ def awaiting_review(db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None)
         return _awaiting(net)
 
 
+def check_quotes(
+    node_id: str | None = None,
+    include_out: bool = False,
+    min_length: int = 12,
+    visible_to: list[str] | None = None,
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Check that the quotations in belief texts stand in their source files.
+
+    A literal check with no model: text between «…», “…” or straight double
+    quotes is looked up in the node's source files (node.source and sources
+    added with add-source), with whitespace collapsed on both sides. Sources
+    pinned to lines are searched within those lines first, then in the whole
+    file. Read-only.
+
+    Args:
+        node_id: check only this node (whatever its truth value)
+        include_out: also check OUT nodes (default: IN only)
+        min_length: shortest quotation or ellipsis piece checked (default: 12)
+        visible_to: only check nodes whose access_tags are a subset of these
+        repos: repo name -> path (defaults to the registered repos)
+
+    Raises PermissionError if node_id is given and not visible to visible_to.
+
+    Returns: {"nodes": list[dict], "counts": dict[str, int],
+              "nodes_checked": int, "min_length": int}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("check_quotes is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _check
+
+    db_dir = Path(db_path).resolve().parent
+
+    with _with_network(db_path) as net:
+        if node_id is not None and node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        if node_id is not None:
+            node_ids = [node_id]
+            if visible_to is not None and not _is_visible(net.nodes[node_id], visible_to):
+                raise PermissionError(
+                    f"Node '{node_id}' requires access tags not in {visible_to}"
+                )
+        elif visible_to is not None:
+            node_ids = [
+                nid for nid, node in sorted(net.nodes.items())
+                if (include_out or node.truth_value == "IN") and _is_visible(node, visible_to)
+            ]
+        else:
+            node_ids = None
+        sources: dict[str, list[tuple[str, str]]] = {}
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            conn.close()
+        for nid, ref, pinned in rows:
+            sources.setdefault(nid, []).append((ref or "", pinned or ""))
+        repo_paths = repos
+        if repo_paths is None and net.repos:
+            repo_paths = net.repos
+        if repo_paths:
+            repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+        return _check(
+            net,
+            sources=sources,
+            repos=repo_paths,
+            db_dir=db_dir,
+            node_ids=node_ids,
+            include_out=include_out,
+            min_length=min_length,
+        )
+
+
 def check_integrity(db_path: str = DEFAULT_DB) -> dict:
     """Verify Merkle hashes for all nodes and justifications.
 

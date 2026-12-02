@@ -1369,6 +1369,58 @@ def cmd_review_source(args):
                   "does not hold this text. Commit, then review again for a pin to keep.")
 
 
+def cmd_check_quotes(args):
+    _require_sqlite(args, "check-quotes")
+    try:
+        result = api.check_quotes(
+            node_id=args.node,
+            include_out=args.all,
+            min_length=args.min_length,
+            visible_to=_parse_visible_to(args),
+            db_path=args.db,
+        )
+    except (KeyError, ValueError, PermissionError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    counts = result["counts"]
+    if args.format == "json":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        for node in result["nodes"]:
+            print(f"{node['node_id']} [{node['truth_value']}]")
+            for ref in node["unresolved_sources"]:
+                print(f"  (unresolved source: {ref})")
+            for q in node["quotations"]:
+                if q["status"] == "UNRESOLVED":
+                    where = "(no source file)"
+                else:
+                    where = q["source"]
+                    if q["line"] is not None:
+                        where = f"{where} line {q['line']}"
+                    if q["pinned_lines"]:
+                        where = f"{where} (pinned {q['pinned_lines']})"
+                print(f"  {q['status']:<16} {where}")
+                print(f"    \"{q['quote']}\"")
+                if q["status"] != "FOUND":
+                    for piece in q.get("pieces", []):
+                        line = f" line {piece['line']}" if piece["line"] is not None else ""
+                        print(f"      {piece['status']:<16}{line} \"{piece['text']}\"")
+            print()
+
+        total = sum(counts.values())
+        if not total:
+            print(f"No quotations of at least {result['min_length']} characters "
+                  f"in {result['nodes_checked']} node(s) checked.")
+        else:
+            print(f"{total} quotation(s) in {len(result['nodes'])} node(s): "
+                  f"{counts['FOUND']} found, {counts['FOUND ELSEWHERE']} found elsewhere, "
+                  f"{counts['MISSING']} missing, {counts['UNRESOLVED']} unresolved")
+
+    if counts["MISSING"] or (args.strict and counts["UNRESOLVED"]):
+        sys.exit(1)
+
+
 def cmd_check_integrity(args):
     _require_sqlite(args, "check-integrity")
     result = api.check_integrity(db_path=args.db)
@@ -3958,6 +4010,20 @@ def main():
     p.add_argument("--pending", action="store_true",
                    help="List the nodes check-sources retracted that await review")
 
+    # check-quotes
+    p = sub.add_parser("check-quotes",
+                       help="Check that quotations in belief text stand in their source files (no LLM)")
+    p.add_argument("--node", metavar="ID", help="Check only this node (whatever its truth value)")
+    p.add_argument("--all", action="store_true", help="Include OUT nodes (default: IN only)")
+    p.add_argument("--min-length", type=int, default=12,
+                   help="Shortest quotation or ellipsis piece checked, after collapsing whitespace (default: 12)")
+    p.add_argument("--format", choices=["text", "json"], default="text",
+                   help="Output format (default: text)")
+    p.add_argument("--strict", action="store_true",
+                   help="Also exit 1 when a quotation's source cannot be resolved to a file")
+    p.add_argument("--visible-to", metavar="TAG,TAG",
+                   help="Only check nodes whose access_tags are a subset of these tags")
+
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")
 
@@ -4438,6 +4504,7 @@ def main():
         "check-stale": cmd_check_stale,
         "check-sources": cmd_check_sources,
         "review-source": cmd_review_source,
+        "check-quotes": cmd_check_quotes,
         "check-integrity": cmd_check_integrity,
         "backfill-hashes": cmd_backfill_hashes,
         "pin-sources": cmd_pin_sources,
