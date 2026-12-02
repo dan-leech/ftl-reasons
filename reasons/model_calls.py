@@ -33,8 +33,11 @@ each thread of execution has its own; code that starts worker threads runs
 them through ``in_context`` so they see the record of the call that started
 them. The level is read from the store at every check, so a level set
 during a run, by another process or thread, stops the rest of the run; once
-a record has been refused, it stays refused without another read. A call
-made with no store in use consults the environment alone.
+a record has been refused, it stays refused without another read. A store
+that was a file when its record was made refuses at a later call when that
+file is gone, replaced by another file, or no longer a store (fail closed);
+a file written over in place cannot be told from it, and its level is the
+one obeyed. A call made with no store in use consults the environment alone.
 
 This module imports nothing heavy, so the CLI can load it for every command.
 """
@@ -188,17 +191,32 @@ def _read_level(conn):
     return stricter_level(own, legacy) if legacy is not None else own
 
 
-def _read_sqlite_level(db_path):
+def _read_sqlite_level(db_path, as_store=False):
     # A store that does not exist yet has no level; it is not created here.
-    # The read is one connection, SELECTs only, closed at once.
+    # The read is one connection, SELECTs only, closed at once. With
+    # as_store, a path that holds no file, or a file with no network_meta
+    # table, raises instead: the store a run started on is gone.
     path = os.fspath(db_path)
     if not os.path.isfile(path):
+        if as_store:
+            raise FileNotFoundError(f"the store {path} is no longer there")
         return None
     conn = sqlite3.connect(path)
     try:
+        if as_store and "network_meta" not in _tables(conn):
+            raise LookupError(f"{path} is no longer a reasons store")
         return _read_level(conn)
     finally:
         conn.close()
+
+
+def _file_identity(path):
+    """The (device, inode) of the file at path, or None when there is none."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if os.path.isfile(path) else None
 
 
 def read_store_key(store):
@@ -237,6 +255,10 @@ def update_sqlite_level(db_path, update):
         conn.execute(
             f"CREATE TABLE IF NOT EXISTS {REFUSAL_TABLE} ("
             "id INTEGER PRIMARY KEY CHECK (id = 1), level TEXT NOT NULL)")
+        # IMMEDIATE takes the write lock before the level is read, so a
+        # second writer waits (busy timeout) instead of reading the same
+        # level; under a deferred BEGIN that writer's commit would make
+        # this write fail with a busy-snapshot error.
         conn.execute("BEGIN IMMEDIATE")
         try:
             new = update(_read_level(conn))
@@ -314,12 +336,28 @@ def refusal(store=None, kind=LANGUAGE_MODEL):
 # The record of the store in use, and the refusals it has met.
 
 class _Record:
-    __slots__ = ("store", "outer", "refused")
+    __slots__ = ("store", "outer", "refused", "file")
 
     def __init__(self, store, outer):
         self.store = store
         self.outer = outer
         self.refused = {}  # kind -> the level that refused it
+        # The SQLite file the store was when the record was made, or None
+        # (PostgreSQL, or a store a command is about to create). A later
+        # model call refuses when that file is no longer at the path.
+        self.file = (None if isinstance(store, PgStore)
+                     else _file_identity(os.fspath(store)))
+
+    def read(self):
+        """The level now; raises when the store's file is gone or replaced."""
+        if self.file is None:
+            return read_store_key(self.store)
+        path = os.fspath(self.store)
+        if _file_identity(path) != self.file:
+            raise FileNotFoundError(
+                f"the store {path} is no longer the file it was when the "
+                f"command started (moved, removed or replaced)")
+        return _read_sqlite_level(path, as_store=True)
 
 
 _record = contextvars.ContextVar("reasons_store_in_use", default=None)
@@ -372,7 +410,7 @@ def check_model_calls(kind=LANGUAGE_MODEL) -> None:
     if kind in record.refused:
         raise store_refusal(record.store, record.refused[kind], kind)
     try:
-        value = read_store_key(record.store)
+        value = record.read()
     except Exception as e:  # noqa: BLE001 - any failure to read refuses
         name = describe_store(record.store)
         raise ModelCallsRefused(

@@ -204,7 +204,7 @@ In SQLite the level lives in a table of its own, `model_call_refusal`, written a
 
 `export` writes the level into its metadata. `import-json`, `merge`, and `import-agent` or `sync-agent` from a JSON export raise the store's level to the stricter of its own and the file's (`refuse` over `refuse-language-models` over none; an unknown value counts as `refuse`), before any node of the file is written, and exit with code 4 under the same condition. A markdown beliefs file carries no level. `init --force` makes a new store, without the level.
 
-Limits: a version of `reasons` older than this feature ignores the key. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
+Limits: a version of `reasons` older than this feature ignores the level. A store file moved, removed or replaced by another file during a run refuses the rest of the run; a file copied over it in place cannot be told from it, and the level of the file now at the path is the one obeyed. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
 
 ## Tests
 
