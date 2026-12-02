@@ -429,3 +429,184 @@ def check_sources(
     result["went_out"] = sorted(n for n in after if before[n] == "IN" and after[n] == "OUT")
     result["went_in"] = sorted(n for n in after if before[n] == "OUT" and after[n] == "IN")
     return result
+
+
+def awaiting_review(network: Network) -> list[dict]:
+    """Nodes broken by check_sources and not reviewed since, in node id order."""
+    return [
+        {"node_id": nid, "truth_value": node.truth_value,
+         "broken_at": node.metadata["source_break"]["broken_at"],
+         "reason": node.metadata["source_break"]["reason"]}
+        for nid, node in sorted(network.nodes.items())
+        if (node.metadata or {}).get("source_break", {}).get("status") == AWAITING
+    ]
+
+
+# --- Review ---
+
+
+def old_pinned_text(reader: _Reader, path: Path, sha: str, line_start: int,
+                    line_end: int, lines_hash: str) -> tuple[str | None, str]:
+    """The pinned text as it stood at sha, and why it is None when it is.
+
+    Looked for at the pinned numbers first, then anywhere in the file at
+    sha, since a pin taken over uncommitted edits numbers a newer file.
+    """
+    if not sha:
+        return None, "the pin has no commit"
+    root = reader.root(path.parent)
+    if root is None:
+        return None, "the source is not in a git repository"
+    blob = reader.blobs(root, [f"{sha}:{_rel(root, path)}"])[f"{sha}:{_rel(root, path)}"]
+    lines = _text_lines(blob) if blob is not None else None
+    if lines is None:
+        return None, f"the pinned commit {sha[:12]} cannot be read"
+    width = line_end - line_start + 1
+    starts = reader.index_of(lines, width).get(lines_hash, [])
+    if not starts:
+        return None, f"the pinned text is not in the file at {sha[:12]}"
+    start = line_start if line_start in starts else starts[0]
+    return b"\n".join(lines[start - 1:start - 1 + width]).decode("utf-8"), ""
+
+
+def why_not_restored(node, record: dict | None) -> str | None:
+    """Why accepting a review would not restore the node; None when it would."""
+    meta = node.metadata or {}
+    if record is None:
+        return "it was not retracted by check-sources"
+    if record.get("status") != AWAITING:
+        return f"its break was already {record.get('status', '').replace('_', ' ')}"
+    if node.truth_value == "IN" and not meta.get("_retracted"):
+        return "it is IN"
+    if not meta.get("_retracted") or meta.get("retract_token") != record.get("break_id"):
+        reason = meta.get("retract_reason") or "no reason given"
+        return f"it was retracted again after the break ({reason})"
+    return None
+
+
+def review_source(
+    network: Network,
+    node_id: str,
+    repos: dict[str, Path] | None = None,
+    db_dir: Path | None = None,
+    lines: tuple[int, int] | None = None,
+    accept: bool = False,
+    keep_out: bool = False,
+    reviewer: str = "",
+    note: str = "",
+) -> dict:
+    """Show a node's ground as pinned and as it stands; with accept or keep_out, act.
+
+    Without a flag nothing is written: the result shows the evidence, the
+    old text (from git at the pinned commit), the new text at the lines a
+    re-pin would take (``lines``, or the pinned numbers when the old text
+    could be read), the pin, and whether accepting would restore the node.
+
+    accept: re-pin to those lines at HEAD and restore the node when
+    check_sources retracted it and nothing retracted it since (its
+    retraction token is still the break id); otherwise say why not. Refused
+    (ValueError) when the source is not found, or when there are no lines to
+    pin (the old text unreadable and no ``lines``).
+
+    keep_out: the person found that the node no longer holds; it is
+    retracted (again, if OUT) with a reason saying so, and its record is no
+    longer awaiting review.
+
+    Returns {"node_id", "status" ("preview", "reviewed", "kept_out"),
+             "evidence", "old_text", "old_text_why", "new_text", "pin",
+             "would_restore", "not_restored_why", "restored", "changed",
+             "uncommitted"}.
+    """
+    if accept and keep_out:
+        raise ValueError("give either accept or keep_out, not both")
+    if node_id not in network.nodes:
+        raise KeyError(f"Node '{node_id}' not found")
+    if repos is None and network.repos:
+        repos = {k: Path(v) for k, v in network.repos.items()}
+    node = network.nodes[node_id]
+    meta = node.metadata
+    record = meta.get("source_break")
+    reader = _Reader()
+    state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"))
+                          if node.source else ("unresolved", None, "the node has no source"))
+    if state != "found":
+        path = None
+    pinned = parse_pinned_lines(meta.get("pinned_lines"))
+    lines_hash = meta.get("pinned_lines_hash") if pinned else None
+
+    old_text, old_why = None, ""
+    if pinned and lines_hash and path is not None:
+        old_text, old_why = old_pinned_text(reader, path, meta.get("pinned_sha", ""),
+                                            *pinned, lines_hash)
+    target = lines or (pinned if old_text is not None else None)
+    current = reader.lines(path) if path is not None else None
+    new_text = None
+    if target and current is not None and target[1] <= len(current):
+        new_text = b"\n".join(current[target[0] - 1:target[1]]).decode("utf-8")
+    root = reader.root(path.parent) if path is not None else None
+    pin = None
+    if new_text is not None:
+        pin = {"node_id": node_id, "pinned_lines": f"{target[0]}-{target[1]}",
+               "pinned_lines_hash": _window_hash(current, *target),
+               "pinned_sha": reader.head(root)}
+    why_not = why_not_restored(node, record)
+    result = {"node_id": node_id, "status": "preview",
+              "evidence": list(record["evidence"]) if record else [],
+              "old_text": old_text, "old_text_why": old_why, "new_text": new_text,
+              "pin": pin, "would_restore": why_not is None, "not_restored_why": why_not,
+              "restored": False, "changed": [], "uncommitted": False}
+    who = reviewer or "unknown"
+    now = _now()
+
+    if keep_out:
+        reason = f"source reviewed by {who}: the node no longer holds"
+        if note:
+            reason += f" ({note})"
+        result["changed"] = network.retract(node_id, reason=reason)
+        _close(meta, record, KEPT_OUT, who, now, note)
+        network.record_event("review-source", node_id, f"kept out by {who}")
+        result.update({"status": KEPT_OUT, "would_restore": False,
+                       "not_restored_why": "kept out"})
+        return result
+    if not accept:
+        return result
+
+    if path is None:
+        raise ValueError(f"source of {node_id!r} ({node.source or 'none'}) is not found "
+                         f"({where}); re-source the node, or review with --keep-out")
+    if pinned and pin is None:
+        why = old_why or "no old text"
+        if target:
+            raise ValueError(f"lines {target[0]}-{target[1]} are outside {node.source}; "
+                             "give the lines to pin with --lines START END")
+        raise ValueError(f"the old text cannot be shown ({why}); read the file and give "
+                         "the lines to pin with --lines START END")
+    if pin is not None:
+        meta["pinned_lines"] = pin["pinned_lines"]
+        meta["pinned_lines_hash"] = pin["pinned_lines_hash"]
+        meta["pinned_sha"] = pin["pinned_sha"]
+        meta.pop("pinned_sha_unverified", None)
+        rel = _rel(root, path) if root is not None else None
+        head = reader.blobs(root, [f"HEAD:{rel}"])[f"HEAD:{rel}"] if root is not None else None
+        result["uncommitted"] = head != reader.data(path)
+    node.source_hash = hashlib.sha256(reader.data(path)).hexdigest()
+    if why_not is None:
+        if meta.get("retract_reason") == record["reason"]:
+            meta.pop("retract_reason", None)
+        result["changed"] = network.restore(node_id, record["break_id"])
+        result["restored"] = True
+    _close(meta, record, REVIEWED, who, now, note)
+    node.reviewed_at = now
+    network.record_event("review-source", node_id, f"reviewed by {who}")
+    result["status"] = REVIEWED
+    return result
+
+
+def _close(meta: dict, record: dict | None, status: str, reviewer: str,
+           now: str, note: str) -> None:
+    """Mark the node's break record reviewed (or kept out), by whom and when."""
+    record = dict(record) if record else {"evidence": []}
+    record.update({"status": status, "reviewed_by": reviewer, "reviewed_at": now})
+    if note:
+        record["note"] = note
+    meta["source_break"] = record

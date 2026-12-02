@@ -2867,6 +2867,60 @@ def check_sources(
                       repo=repo, retract=retract)
 
 
+def review_source(
+    node_id: str,
+    accept: bool = False,
+    keep_out: bool = False,
+    lines: tuple[int, int] | None = None,
+    reviewer: str = "",
+    note: str = "",
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Show what a node rests on, as pinned and as it stands; act only when asked.
+
+    Without accept or keep_out nothing is written. accept re-pins the node
+    (to ``lines``, or to its pinned numbers when the old text can be read)
+    at the file's current commit and restores it when check-sources
+    --retract retracted it and nothing retracted it since; otherwise
+    "not_restored_why" says why. keep_out records that the node no longer
+    holds and retracts it with that reason. See source_break.review_source.
+
+    Returns: {"node_id", "status", "evidence", "old_text", "old_text_why",
+              "new_text", "pin", "would_restore", "not_restored_why",
+              "restored", "uncommitted", "went_in", "went_out"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("review_source is not supported with PostgreSQL")
+    from .source_break import review_source as _review
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=accept or keep_out) as net:
+        before = {nid: n.truth_value for nid, n in net.nodes.items()}
+        result = _review(net, node_id, repos=_repo_paths(repos, net), db_dir=db_dir,
+                         lines=lines, accept=accept, keep_out=keep_out,
+                         reviewer=reviewer, note=note)
+        result.pop("changed")
+        after = {nid: n.truth_value for nid, n in net.nodes.items()}
+        result["went_in"] = sorted(n for n in after if before[n] == "OUT" and after[n] == "IN")
+        result["went_out"] = sorted(n for n in after if before[n] == "IN" and after[n] == "OUT")
+        return result
+
+
+def awaiting_review(db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> list[dict]:
+    """Nodes retracted by check-sources --retract and not reviewed since, by id.
+
+    Returns: list of {"node_id", "truth_value", "broken_at", "reason"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("awaiting_review is not supported with PostgreSQL")
+    from .source_break import awaiting_review as _awaiting
+
+    with _with_network(db_path) as net:
+        return _awaiting(net)
+
+
 def check_integrity(db_path: str = DEFAULT_DB) -> dict:
     """Verify Merkle hashes for all nodes and justifications.
 

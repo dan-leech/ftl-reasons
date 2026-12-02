@@ -1257,6 +1257,91 @@ def cmd_check_sources(args):
         sys.exit(1)
 
 
+def _print_text(label, text):
+    print(f"  {label}")
+    if text is None:
+        return
+    for line in text.split("\n"):
+        print(f"    | {line}")
+
+
+def cmd_review_source(args):
+    _require_sqlite(args, "review-source")
+    if args.pending:
+        pending = api.awaiting_review(db_path=args.db)
+        if not pending:
+            print("Nothing awaits review.")
+            return
+        print(f"Awaiting review ({len(pending)}):")
+        for item in pending:
+            print(f"  {item['node_id']} [{item['truth_value']}] since {item['broken_at']}")
+            print(f"      {item['reason']}")
+        return
+    if not args.node_id:
+        print("Error: give a node id, or --pending", file=sys.stderr)
+        sys.exit(1)
+    if args.lines and (args.lines[0] < 1 or args.lines[1] < args.lines[0]):
+        print("Error: --lines START END with 1 <= START <= END", file=sys.stderr)
+        sys.exit(1)
+    import getpass
+    try:
+        reviewer = args.by or getpass.getuser()
+    except Exception:
+        reviewer = "unknown"
+    try:
+        result = api.review_source(
+            args.node_id, accept=args.accept, keep_out=args.keep_out,
+            lines=tuple(args.lines) if args.lines else None,
+            reviewer=reviewer, note=args.note or "", db_path=args.db)
+    except (KeyError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    from .source_break import describe
+    status = result["status"]
+    if status == "preview":
+        print(f"PREVIEW  {result['node_id']}  (nothing changed)")
+    elif status == "kept_out":
+        print(f"KEPT OUT  {result['node_id']}  by {reviewer}")
+    else:
+        print(f"REVIEWED  {result['node_id']}  by {reviewer}")
+    for e in result["evidence"]:
+        print(f"  evidence: {describe(e)}")
+    if result["old_text"] is not None:
+        _print_text("old text (as pinned):", result["old_text"])
+    elif result["old_text_why"]:
+        print(f"  old text: not available ({result['old_text_why']})")
+    if result["new_text"] is not None:
+        _print_text(f"new text (lines {result['pin']['pinned_lines']} now):",
+                    result["new_text"])
+    if status == "kept_out":
+        print(f"  {result['node_id']} is kept OUT: it no longer holds.")
+        _print_cascade(result)
+        return
+    if status == "preview":
+        if result["pin"]:
+            print(f"  pin on --accept: {_pin_command(result['pin'])}")
+        else:
+            print("  no lines to pin: read the file and give --accept --lines START END")
+        if result["would_restore"]:
+            print(f"  --accept re-pins and restores {result['node_id']}; "
+                  "--keep-out if it no longer holds")
+        else:
+            print(f"  --accept re-pins only; it would not restore: "
+                  f"{result['not_restored_why']}")
+        return
+    if result["restored"]:
+        print(f"Restored {result['node_id']}")
+        _print_cascade(result)
+    elif result["not_restored_why"]:
+        print(f"Not restored: {result['not_restored_why']}.")
+    if result["pin"]:
+        print(f"  new pin: {_pin_command(result['pin'])}")
+        if result["uncommitted"]:
+            print("  NOTE: the file differs from the commit the pin names; that commit "
+                  "does not hold this text. Commit, then review again for a pin to keep.")
+
+
 def cmd_check_integrity(args):
     _require_sqlite(args, "check-integrity")
     result = api.check_integrity(db_path=args.db)
@@ -3819,6 +3904,33 @@ def main():
     p.add_argument("--format", choices=["text", "json"], default="text",
                    help="Output format (default: text)")
 
+    # review-source
+    p = sub.add_parser(
+        "review-source",
+        help="Show a node's pinned text, old and new; --accept re-pins and restores",
+        description="Show what a node rests on: the evidence of its break, the old text "
+                    "of its pinned lines (from git at the pinned commit) and the text "
+                    "there now, and the pin --accept would take. Changes nothing unless "
+                    "--accept (re-pin at the file's current commit, and restore the node "
+                    "if check-sources --retract retracted it and nothing retracted it "
+                    "since) or --keep-out (the node no longer holds). The new pin is "
+                    "printed as a pin-lines command, to keep with the data a store is "
+                    "built from.")
+    p.add_argument("node_id", nargs="?", help="Node to review")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--accept", action="store_true",
+                       help="Re-pin to the text shown and restore the node if this check "
+                            "retracted it")
+    group.add_argument("--keep-out", action="store_true",
+                       help="Re-read, and the node no longer holds: retract it with that "
+                            "reason; it no longer awaits review")
+    p.add_argument("--lines", nargs=2, type=int, metavar=("START", "END"),
+                   help="Pin these lines instead of the pinned numbers")
+    p.add_argument("--by", metavar="NAME", help="Who reviewed (default: the login name)")
+    p.add_argument("--note", help="A note kept with the review")
+    p.add_argument("--pending", action="store_true",
+                   help="List the nodes check-sources retracted that await review")
+
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")
 
@@ -4298,6 +4410,7 @@ def main():
         "hash-sources": cmd_hash_sources,
         "check-stale": cmd_check_stale,
         "check-sources": cmd_check_sources,
+        "review-source": cmd_review_source,
         "check-integrity": cmd_check_integrity,
         "backfill-hashes": cmd_backfill_hashes,
         "pin-sources": cmd_pin_sources,

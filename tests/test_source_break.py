@@ -434,3 +434,433 @@ class TestUnresolved:
         assert _broken_ids(result) == ["strict"]
         out, _, _ = run_cli("check-sources", "--repo", "docs", db_path=registered)
         assert "local" not in out
+
+
+# --- Review: shown first, acted on only when asked ---
+
+
+LENIENT = "The parser accepts lenient mode input."
+
+
+def _broken_strict(repo, db, commit=True):
+    _strict_network(db)
+    _edit(repo, 3, LENIENT)
+    if commit:
+        _commit(repo, "lenient")
+    api.check_sources(retract=True, db_path=db)
+
+
+class TestReview:
+
+    def test_review_by_default_shows_and_changes_nothing(self, repo, db):
+        _broken_strict(repo, db)
+        before = api.export_network(db_path=db)["nodes"]
+        result = api.review_source("strict", reviewer="alice", db_path=db)
+        assert result["status"] == "preview" and result["restored"] is False
+        assert result["would_restore"] is True
+        assert result["old_text"] == ("The parser accepts only strict mode input.\n"
+                                      "Unknown keys are rejected with an error.")
+        assert result["new_text"] == LENIENT + "\nUnknown keys are rejected with an error."
+        assert api.export_network(db_path=db)["nodes"] == before
+        out, _, code = run_cli("review-source", "strict", db_path=db)
+        assert code == 0
+        assert "only strict mode input" in out and "lenient mode input" in out
+        assert "--accept" in out
+        assert api.export_network(db_path=db)["nodes"] == before
+
+    def test_accept_restores_the_node_and_its_dependents(self, repo, db):
+        _broken_strict(repo, db)
+        sha = _git(repo, "rev-parse", "HEAD")
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is True
+        assert result["went_in"] == ["deploy-ok", "parser-safe", "strict"]
+        node = api.show_node("strict", db_path=db)
+        meta = node["metadata"]
+        assert meta["pinned_lines_hash"] == hash_lines(repo / "guide.md", 3, 4)
+        assert meta["pinned_sha"] == sha == result["pin"]["pinned_sha"]
+        assert result["uncommitted"] is False
+        assert "retract_reason" not in meta and "retract_token" not in meta
+        record = meta["source_break"]
+        assert (record["status"], record["reviewed_by"]) == ("reviewed", "alice")
+        assert record["reviewed_at"] == node["reviewed_at"]
+        assert api.check_sources(db_path=db)["broken"] == []
+
+    def test_accept_and_keep_out_together_are_refused(self, repo, db):
+        _broken_strict(repo, db)
+        with pytest.raises(ValueError, match="either"):
+            api.review_source("strict", accept=True, keep_out=True, db_path=db)
+        _, err, code = run_cli("review-source", "strict", "--accept", "--keep-out",
+                               db_path=db)
+        assert code == 2 or code == 1
+
+    def test_accept_restores_only_what_this_feature_broke(self, repo, db):
+        _strict_network(db)
+        api.retract_node("cache", reason="cache claim withdrawn", db_path=db)
+        _edit(repo, 3, LENIENT)
+        api.check_sources(retract=True, db_path=db)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["went_in"] == ["parser-safe", "strict"]
+        assert (_tv(db, "cache"), _tv(db, "deploy-ok")) == ("OUT", "OUT")
+        assert _meta(db, "cache")["retract_reason"] == "cache claim withdrawn"
+
+    def test_a_node_retracted_by_hand_beforehand_is_not_reasserted(self, repo, db):
+        _strict_network(db)
+        api.retract_node("strict", reason="withdrawn by the author", db_path=db)
+        _edit(repo, 3, LENIENT)
+        api.check_sources(retract=True, db_path=db)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is False
+        assert "not retracted by check-sources" in result["not_restored_why"]
+        assert _tv(db, "strict") == "OUT"
+        meta = _meta(db, "strict")
+        assert meta["retract_reason"] == "withdrawn by the author"
+        assert meta["pinned_lines_hash"] == hash_lines(repo / "guide.md", 3, 4)
+
+    def test_a_hand_retraction_in_the_same_second_after_the_break_holds(self, repo, db):
+        _broken_strict(repo, db)
+        api.retract_node("strict", reason="wrong in any case", db_path=db)
+        out, _, _ = run_cli("review-source", "strict", db_path=db)
+        assert "would not restore: it was retracted again after the break" in out
+        out, _, _ = run_cli("review-source", "strict", "--accept", "--by", "alice",
+                            db_path=db)
+        assert "Not restored: it was retracted again after the break " \
+               "(wrong in any case)." in out
+        assert (_tv(db, "strict"), _meta(db, "strict")["retract_reason"]) == \
+            ("OUT", "wrong in any case")
+
+    def test_keep_out(self, repo, db):
+        _broken_strict(repo, db)
+        result = api.review_source("strict", keep_out=True, reviewer="alice",
+                                   note="lenient mode is the default now", db_path=db)
+        assert result["restored"] is False and result["status"] == "kept_out"
+        assert (_tv(db, "strict"), _tv(db, "parser-safe")) == ("OUT", "OUT")
+        meta = _meta(db, "strict")
+        assert meta["source_break"]["status"] == "kept_out"
+        assert "no longer holds" in meta["retract_reason"]
+        assert "lenient mode is the default now" in meta["retract_reason"]
+        assert "retract_token" not in meta
+        assert api.awaiting_review(db_path=db) == []
+        assert api.check_sources(retract=True, db_path=db)["broken"] == []
+
+    def test_keep_out_on_an_in_node_retracts_it(self, repo, db):
+        _strict_network(db)
+        result = api.review_source("strict", keep_out=True, reviewer="alice", db_path=db)
+        assert result["went_out"] == ["deploy-ok", "parser-safe", "strict"]
+
+    def test_a_second_change_after_review_breaks_again(self, repo, db):
+        _broken_strict(repo, db)
+        api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        _edit(repo, 4, "Unknown keys are ignored.")
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["strict"]
+        record = _meta(db, "strict")["source_break"]
+        assert record["status"] == "awaiting_review" and "reviewed_by" not in record
+        assert _tv(db, "deploy-ok") == "OUT"
+
+    def test_accept_is_refused_for_a_gone_file(self, repo, db):
+        _strict_network(db)
+        _git(repo, "rm", "-q", "guide.md")
+        api.check_sources(retract=True, db_path=db)
+        with pytest.raises(ValueError, match="not found"):
+            api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        api.review_source("strict", keep_out=True, reviewer="alice", db_path=db)
+        assert [r["node_id"] for r in api.awaiting_review(db_path=db)] == ["cache"]
+
+    def test_without_the_old_text_accept_asks_for_lines(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        api.pin_lines("strict", 3, 4, lines_hash=hash_lines(repo / "guide.md", 3, 4),
+                      sha="deadbeef" * 5, db_path=db)
+        _insert(repo, 1, "Title")
+        _commit(repo)
+        api.check_sources(retract=True, db_path=db)
+        preview = api.review_source("strict", db_path=db)
+        assert preview["old_text"] is None and preview["pin"] is None
+        with pytest.raises(ValueError, match="--lines"):
+            api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert _meta(db, "strict")["pinned_lines"] == "3-4"
+        result = api.review_source("strict", accept=True, lines=(4, 5), reviewer="alice",
+                                   db_path=db)
+        assert result["restored"] is True
+        assert _meta(db, "strict")["pinned_lines"] == "4-5"
+
+    def test_old_text_is_found_when_the_pin_numbers_a_newer_file(self, repo, db):
+        # Pinned while an insertion above was not committed: the numbers count
+        # the working file, the pinned commit holds the text two lines higher.
+        _insert(repo, 1, "Title")
+        _insert(repo, 1, "Preface")
+        _premise(db, "strict", "The parser is strict", 5, 6)
+        assert _meta(db, "strict")["pinned_sha"] == _git(repo, "rev-parse", "HEAD")
+        _edit(repo, 5, LENIENT)
+        _commit(repo)
+        api.check_sources(retract=True, db_path=db)
+        preview = api.review_source("strict", db_path=db)
+        assert preview["old_text"] == ("The parser accepts only strict mode input.\n"
+                                       "Unknown keys are rejected with an error.")
+
+    def test_accept_re_pins_to_given_lines(self, repo, db):
+        _broken_strict(repo, db)
+        api.review_source("strict", accept=True, lines=(4, 4), reviewer="alice", db_path=db)
+        meta = _meta(db, "strict")
+        assert meta["pinned_lines"] == "4-4"
+        assert meta["pinned_lines_hash"] == hash_lines(repo / "guide.md", 4, 4)
+        assert _tv(db, "strict") == "IN"
+
+    def test_accept_says_when_the_new_pin_is_not_committed(self, repo, db):
+        _broken_strict(repo, db, commit=False)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["uncommitted"] is True
+
+    def test_awaiting_review_lists_only_the_unreviewed(self, repo, db):
+        _strict_network(db)
+        _edit(repo, 3, LENIENT)
+        _edit(repo, 7, "The cache is flushed on idle.")
+        api.check_sources(retract=True, db_path=db)
+        assert [r["node_id"] for r in api.awaiting_review(db_path=db)] == ["cache", "strict"]
+        api.review_source("cache", accept=True, reviewer="alice", db_path=db)
+        assert [r["node_id"] for r in api.awaiting_review(db_path=db)] == ["strict"]
+
+    def test_cli_accept_prints_the_cascade_and_the_pin(self, repo, db):
+        _broken_strict(repo, db)
+        out, err, code = run_cli("review-source", "strict", "--accept", "--by", "alice",
+                                 db_path=db)
+        assert code == 0, err
+        h = hash_lines(repo / "guide.md", 3, 4)
+        assert f"reasons pin-lines strict 3 4 --lines-hash {h}" in out
+        assert "Restored strict" in out and "[+] parser-safe" in out
+
+    def test_cli_pending_and_keep_out(self, repo, db):
+        _broken_strict(repo, db)
+        out, _, code = run_cli("review-source", "--pending", db_path=db)
+        assert code == 0 and "strict" in out
+        out, _, code = run_cli("review-source", "strict", "--keep-out", "--by", "alice",
+                               db_path=db)
+        assert code == 0 and "kept OUT" in out
+        out, _, _ = run_cli("review-source", "--pending", db_path=db)
+        assert "strict" not in out
+
+    def test_cli_review_refuses_pg(self, repo, db):
+        _, err, code = run_cli("--pg", "postgresql://localhost/none", "review-source", "x")
+        assert code == 1 and "not supported with --pg" in err
+
+    def test_listing_order_does_not_depend_on_the_hash_seed(self, repo, db):
+        _write(repo / "many.md", [f"line {i}" for i in range(1, 15)])
+        _commit(repo)
+        for i in range(12):
+            _premise(db, f"n{i:02d}", f"Claim {i}", i + 1, i + 1, source="many.md")
+        _strict_network(db)
+        _write(repo / "many.md", [f"edited {i}" for i in range(1, 15)])
+        _edit(repo, 3, "Gone too.")
+
+        def run(seed, *args):
+            proc = subprocess.run(
+                [sys.executable, "-c", "from reasons.cli import main; main()",
+                 "--db", db, *args],
+                capture_output=True, text=True, cwd=repo,
+                env={**os.environ, "PYTHONHASHSEED": seed})
+            return proc.stdout
+
+        reports = [run(seed, "check-sources", "--format", "json") for seed in ("0", "1", "2")]
+        assert reports[0] and reports[0] == reports[1] == reports[2]
+        run("0", "check-sources", "--retract")
+        pendings = [run(seed, "review-source", "--pending") for seed in ("0", "1", "2")]
+        assert pendings[0] and pendings[0] == pendings[1] == pendings[2]
+        names = [line.split()[0] for line in pendings[0].splitlines()
+                 if line.startswith("  ") and not line.startswith("   ")]
+        assert names == sorted(names) and len(names) == 13
+
+
+# --- Export and import keep the pins and the break ---
+
+
+class TestRoundTrip:
+
+    def test_export_import_keeps_the_pin_and_the_break(self, repo, db, tmp_path_factory):
+        _broken_strict(repo, db)
+        path = tmp_path_factory.mktemp("copy") / "network.json"
+        path.write_text(json.dumps(api.export_network(db_path=db)))
+        db2 = str(repo / "copy.db")
+        api.init_db(db_path=db2)
+        api.import_json(str(path), db_path=db2)
+        a, b = api.show_node("strict", db_path=db), api.show_node("strict", db_path=db2)
+        for key in ("pinned_lines", "pinned_lines_hash", "pinned_sha", "source_break",
+                    "retract_reason", "retract_token"):
+            assert a["metadata"][key] == b["metadata"][key]
+        assert b["truth_value"] == "OUT"
+        assert [r["node_id"] for r in api.awaiting_review(db_path=db2)] == ["strict"]
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db2)
+        assert result["restored"] is True
+        assert _tv(db2, "parser-safe") == "IN"
+
+
+# --- A store rebuilt from data at every build ---
+
+
+class TestRebuiltStore:
+
+    def _build(self, repo, name, pin_args):
+        """Build a fresh store from data, as a build would: add, then pin from data."""
+        db = str(repo / name)
+        api.init_db(db_path=db)
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        api.add_node("parser-safe", "Bad input cannot reach the core", sl="strict",
+                     db_path=db)
+        out, err, code = run_cli(*pin_args, db_path=db)
+        assert code == 0, err
+        return db
+
+    @staticmethod
+    def _pin_args(out):
+        line = [x for x in out.splitlines() if "reasons pin-lines" in x][0]
+        return line.split("reasons ", 1)[1].split()
+
+    def test_a_pin_from_data_breaks_at_a_later_commit(self, repo):
+        # Commit A: the claim is written and pinned; the pin is kept in the data.
+        sha_a = _git(repo, "rev-parse", "HEAD")
+        db_a = str(repo / "a.db")
+        api.init_db(db_path=db_a)
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db_a)
+        out, _, _ = run_cli("pin-lines", "strict", "3", "4", db_path=db_a)
+        pin_args = self._pin_args(out)
+        assert pin_args[-1] == sha_a
+
+        # Commit B: the cited lines change. A fresh build with the pin from A.
+        _edit(repo, 3, LENIENT)
+        sha_b = _commit(repo, "lenient")
+        db_b = self._build(repo, "b.db", pin_args)
+        out, _, code = run_cli("check-sources", "--retract", db_path=db_b)
+        assert code == 0
+        assert (_tv(db_b, "strict"), _tv(db_b, "parser-safe")) == ("OUT", "OUT")
+        record = _meta(db_b, "strict")["source_break"]
+        assert record["evidence"][0]["kind"] == "pinned_text_changed"
+        assert record["commit_seen"] == sha_b
+
+        # Review shows, then accepts, and prints the new pin to paste into the data.
+        out, _, _ = run_cli("review-source", "strict", db_path=db_b)
+        assert _tv(db_b, "strict") == "OUT"
+        out, err, code = run_cli("review-source", "strict", "--accept", "--by", "alice",
+                                 db_path=db_b)
+        assert code == 0, err
+        assert (_tv(db_b, "strict"), _tv(db_b, "parser-safe")) == ("IN", "IN")
+        new_args = self._pin_args(out)
+        assert new_args[-1] == sha_b
+
+        # Commit C: lines move. A build with the pin from B re-pins and prints it.
+        _insert(repo, 1, "Title")
+        sha_c = _commit(repo, "title")
+        db_c = self._build(repo, "c.db", new_args)
+        out, _, code = run_cli("check-sources", "--retract", db_path=db_c)
+        assert code == 0 and _tv(db_c, "parser-safe") == "IN"
+        moved_args = self._pin_args(out)
+        assert moved_args[2:4] == ["4", "5"] and moved_args[-1] == sha_c
+
+        # The next build, with the moved pin, is fresh.
+        db_d = self._build(repo, "d.db", moved_args)
+        result = api.check_sources(retract=True, db_path=db_d)
+        assert result["broken"] == result["moved"] == []
+
+
+# --- Property: random edits and reviews against a short oracle ---
+
+
+def _labels_from_definition(db):
+    """Labels recomputed from the definition: a premise is IN unless retracted;
+    a derived node is IN when one of its justifications holds (to a fixpoint)."""
+    nodes = api.export_network(db_path=db)["nodes"]
+    labels = {nid: "OUT" if n["truth_value"] == "OUT" and not n["justifications"] else "IN"
+              for nid, n in nodes.items()}
+    for _ in range(len(nodes) + 1):
+        new = dict(labels)
+        for nid, n in nodes.items():
+            if n["justifications"]:
+                new[nid] = "IN" if any(
+                    all(labels.get(a) == "IN" for a in j["antecedents"])
+                    and all(labels.get(o) != "IN" for o in j["outlist"])
+                    for j in n["justifications"]) else "OUT"
+        if new == labels:
+            break
+        labels = new
+    return labels
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_random_edits_and_reviews_match_the_oracle(tmp_path, seed):
+    rng = random.Random(seed)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    words = [f"word {i}" for i in range(10)]
+    lines = [rng.choice(words) for _ in range(8)]
+    _write(tmp_path / "s.md", lines)
+    _commit(tmp_path)
+    db = str(tmp_path / "reasons.db")
+    api.init_db(db_path=db)
+
+    # Oracle, apart from the implementation: each premise has the text it was
+    # pinned to, its line, the file at its pinned commit, and a state: "in",
+    # "broken" (by check-sources) or "out" (by a person, never restored).
+    # The text moved when it stood once in the pinned file and stands once now.
+    pin, state, pending = {}, {}, set()
+    for i in range(3):
+        k = rng.randrange(len(lines)) + 1
+        api.add_node(f"p{i}", f"Premise {i}", source="s.md", db_path=db)
+        api.pin_lines(f"p{i}", k, k, db_path=db)
+        pin[f"p{i}"] = (lines[k - 1], k, list(lines))
+        state[f"p{i}"] = "in"
+    api.add_node("d", "Both", sl="p0,p1", db_path=db)
+    api.add_node("e", "All", sl="d,p2", db_path=db)
+
+    for _ in range(25):
+        op = rng.choice(["edit", "edit", "edit", "review", "preview", "keep_out", "retract"])
+        p = f"p{rng.randrange(3)}"
+        if op == "edit":
+            kind = rng.choice(["replace", "insert", "delete"])
+            k = rng.randrange(len(lines))
+            if kind == "replace":
+                lines[k] = rng.choice(words)
+            elif kind == "insert":
+                lines.insert(k, rng.choice(words))
+            elif len(lines) > 1:
+                del lines[k]
+            _write(tmp_path / "s.md", lines)
+            _commit(tmp_path)
+            api.check_sources(retract=True, db_path=db)
+            for q in state:
+                text, k, old = pin[q]
+                if state[q] != "in" or (k <= len(lines) and lines[k - 1] == text):
+                    continue
+                if lines.count(text) == 1 and old.count(text) == 1:
+                    pin[q] = (text, lines.index(text) + 1, list(lines))
+                else:
+                    state[q] = "broken"
+                    pending.add(q)
+        elif op == "review":
+            k = rng.randrange(len(lines)) + 1
+            api.review_source(p, accept=True, lines=(k, k), reviewer="r", db_path=db)
+            pin[p] = (lines[k - 1], k, list(lines))
+            if state[p] == "broken":
+                state[p] = "in"
+            pending.discard(p)
+        elif op == "preview":
+            before = api.export_network(db_path=db)["nodes"]
+            api.review_source(p, reviewer="r", db_path=db)
+            assert api.export_network(db_path=db)["nodes"] == before
+        elif op == "keep_out":
+            api.review_source(p, keep_out=True, reviewer="r", db_path=db)
+            state[p] = "out"
+            pending.discard(p)
+        else:
+            api.retract_node(p, reason="by hand", db_path=db)
+            state[p] = "out"
+
+        expected = {q: "IN" if s == "in" else "OUT" for q, s in state.items()}
+        expected["d"] = "IN" if expected["p0"] == expected["p1"] == "IN" else "OUT"
+        expected["e"] = "IN" if expected["d"] == expected["p2"] == "IN" else "OUT"
+        actual = {nid: n["truth_value"]
+                  for nid, n in api.export_network(db_path=db)["nodes"].items()}
+        assert actual == expected, (seed, op, p, lines)
+        assert actual == _labels_from_definition(db)
+        assert [r["node_id"] for r in api.awaiting_review(db_path=db)] == sorted(pending)
+        for q in state:
+            if state[q] == "in":
+                assert _meta(db, q)["pinned_lines"] == f"{pin[q][1]}-{pin[q][1]}", (seed, q)
