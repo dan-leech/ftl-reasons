@@ -327,3 +327,29 @@ class TestTrustByQuotation:
         result = api.check_sources(retract=True, db_path=str(elsewhere / "reasons.db"))
         assert result["broken"] == [] and result["went_out"] == []
         assert [u["node_id"] for u in result["unresolved"]] == ["cache"]
+
+    def test_an_absent_file_under_a_root_trusted_by_a_quotation_is_unresolved(
+            self, repo, db, tmp_path_factory):
+        # The root is outside git, so nothing records that b.md was removed;
+        # the quotation found in a.md is all that makes the root trusted.
+        root = tmp_path_factory.mktemp("notes")
+        _write(root / "a.md", ["Alpha: the cache is flushed on every write.", "end"])
+        _write(root / "b.md", ["Beta: reads never flush the cache at all.", "end"])
+        api.add_repo("notes", str(root), db_path=db)
+        api.add_node("a", "It says «the cache is flushed on every write.»",
+                     source="notes/a.md", db_path=db)
+        api.add_node("b", "It says «reads never flush the cache at all.»",
+                     source="notes/b.md", db_path=db)
+        api.pin_lines("b", 1, 1, db_path=db)
+        run_cli("record-quotes", "a", db_path=db)
+        run_cli("record-quotes", "b", db_path=db)
+        assert not api.show_node("a", db_path=db)["source_hash"]
+        assert "pinned_lines" not in _meta(db, "a")
+        (root / "b.md").unlink()
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 4 and "b.md is absent from" in out
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == ["b"]
+        assert result["checked"] == 2
+        assert (_tv(db, "a"), _tv(db, "b")) == ("IN", "IN")

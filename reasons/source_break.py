@@ -750,9 +750,12 @@ def record_quotes(network: Network, node_id: str, quotations: list[dict],
                                   if q["status"] == MISSING and q["quote"] not in seen)}
 
 
-def _why_unresolved(node, repos, db_dir, trusted) -> str:
-    state, _, why = locate_source(node.source, repos, db_dir,
-                                  (node.metadata or {}).get("agent"), trusted)
+def _why_unresolved(node, repos, db_dir, trusted, reader) -> str:
+    # Asked as judge_nodes asked, so that the reader answers for an absent
+    # file from what git already said.
+    meta = node.metadata or {}
+    state, _, why = locate_source(node.source, repos, db_dir, meta.get("agent"), trusted,
+                                  reader, meta.get("pinned_sha", ""))
     return why or f"{node.source} is not found"
 
 
@@ -801,7 +804,8 @@ def check_sources(
                 # Never read, and not found under a trusted root: its quotations
                 # are not judged either.
                 verdict.update({"status": "unresolved", "why": _why_unresolved(
-                    node, repos, db_dir, trusted_roots(network, repos, db_dir, reader))})
+                    node, repos, db_dir, trusted_roots(network, repos, db_dir, reader),
+                    reader)})
             elif verdict["status"] == "none":
                 verdict["status"] = "fresh"
             apply_quotations(verdict, network.nodes[nid], quotations[nid], retract)
