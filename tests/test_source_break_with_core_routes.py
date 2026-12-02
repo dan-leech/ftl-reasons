@@ -2,14 +2,108 @@
 
 check-sources --retract retracts through Network.retract and review-source
 --accept restores through Network.restore. The core fixes rewrote how a
-retraction is written (the mark with its time), cleared and settled. These
-tests hold the two together: a restore leaves what an assert leaves.
+retraction is written (the mark with its time), cleared and settled, how
+export records it and how import-json and merge read it. These tests hold
+the two together: a restore leaves what an assert leaves, and a break
+comes back from an export retracted and still restorable.
 """
+
+import json
+import subprocess
 
 import pytest
 
-from reasons import Justification
+from reasons import Justification, api, model_calls
 from reasons.network import Network
+from tests.test_cli import run_cli
+from tests.test_source_break import GUIDE, _commit, _edit, _git, _premise, _tv, _write
+
+REFUSAL_MESSAGE = "model calls are refused"
+QUOTED = "The guide says «The cache is flushed on every write.»"
+LENIENT = "The parser accepts lenient mode input."
+GROUND_KEYS = ("pinned_lines", "pinned_lines_hash", "pinned_sha", "quotations_seen")
+VERDICTS = ("broken", "moved", "drifted", "unresolved", "file_changed", "unverified")
+
+
+@pytest.fixture(autouse=True)
+def no_switch_in_env(monkeypatch):
+    monkeypatch.delenv(model_calls.NO_MODEL_ENV, raising=False)
+    monkeypatch.delenv("REASONS_PG_CONNINFO", raising=False)
+
+
+def _identity(repo):
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+
+
+@pytest.fixture
+def origin(tmp_path):
+    """A git repository with guide.md committed, and no store yet; stores
+    and exports written into a checkout are not part of its history."""
+    repo = tmp_path / "origin"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _identity(repo)
+    _write(repo / ".gitignore", ["*.db*", "*.json"])
+    _write(repo / "guide.md", GUIDE)
+    _commit(repo, "init")
+    return repo
+
+
+def clone_of(origin, name):
+    """Another checkout of the same history: a receiving store's own repository."""
+    path = origin.parent / name
+    subprocess.run(["git", "clone", "-q", str(origin), str(path)],
+                   capture_output=True, check=True)
+    _identity(path)
+    return path
+
+
+def store_in(repo, name="reasons.db"):
+    db = str(repo / name)
+    api.init_db(db_path=db)
+    return db
+
+
+def grounded_store(repo):
+    """strict (pinned to 3-4) and cache (pinned to 7, its quotation recorded)."""
+    db = store_in(repo)
+    _premise(db, "strict", "The parser is strict", 3, 4)
+    _premise(db, "cache", QUOTED, 7, 7)
+    api.record_quotes("cache", db_path=db)
+    return db
+
+
+def export_of(db, path):
+    path.write_text(json.dumps(api.export_network(db_path=db)))
+    return str(path)
+
+
+def ground(db, node_id):
+    """What a node rests on, as the store holds it."""
+    node = api.export_network(db_path=db)["nodes"][node_id]
+    held = {"source": node["source"], "source_hash": node["source_hash"]}
+    held.update({key: node["metadata"].get(key) for key in GROUND_KEYS})
+    return held
+
+
+def judged(db):
+    """The verdict lists of check-sources, by node id, and the count judged."""
+    result = api.check_sources(db_path=db)
+    verdicts = {kind: [v["node_id"] for v in result[kind]] for kind in VERDICTS}
+    verdicts["checked"] = result["checked"]
+    return verdicts
+
+
+def retraction(db):
+    """(value, mark, time) of every node, read from an export."""
+    nodes = api.export_network(db_path=db)["nodes"]
+    return {nid: (nd["truth_value"], nd["retracted"], nd["retracted_at"])
+            for nid, nd in sorted(nodes.items())}
+
+
+FRESH = {"broken": [], "moved": [], "drifted": [], "unresolved": [],
+         "file_changed": [], "unverified": [], "checked": 2}
 
 
 # --- A restore leaves what an assert leaves ---
@@ -108,3 +202,62 @@ class TestRestoreTakesTheRouteOfAssert:
         before = _snapshot(net)
         assert net.restore("p", "t2") == []
         assert _snapshot(net) == before
+
+
+# --- A break travels ---
+
+
+def broken_store(repo):
+    """strict (pinned to 3-4) <- parser-safe; line 3 changed and committed;
+    check-sources --retract run from the command line."""
+    db = store_in(repo)
+    _premise(db, "strict", "The parser is strict", 3, 4)
+    _premise(db, "cache", "Writes flush the cache", 7, 7)
+    api.add_node("parser-safe", "Bad input cannot reach the core", sl="strict", db_path=db)
+    _edit(repo, 3, LENIENT)
+    _commit(repo, "lenient")
+    out, err, code = run_cli("check-sources", "--retract", db_path=db)
+    assert code == 3, err
+    assert "Retracted strict" in out
+    return db
+
+
+class TestBreakTravels:
+
+    @pytest.mark.parametrize("route", ["import-json", "merge"])
+    def test_a_break_comes_back_retracted_and_restorable(self, route, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = broken_store(origin)
+        _git(theirs, "pull", "-q")
+        target = store_in(theirs)
+        exported = export_of(db, tmp_path / "export.json")
+        if route == "import-json":
+            api.import_json(exported, db_path=target)
+        else:
+            api.merge_networks(exported, strategy="theirs", db_path=target)
+        assert retraction(target) == retraction(db)
+        assert retraction(target)["strict"][:2] == ("OUT", True)
+        for key in ("source_break", "retract_token", "retract_reason"):
+            assert api.show_node("strict", db_path=target)["metadata"][key] == \
+                api.show_node("strict", db_path=db)["metadata"][key]
+        assert [r["node_id"] for r in api.awaiting_review(db_path=target)] == ["strict"]
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=target)
+        assert result["restored"] is True
+        assert retraction(target)["strict"] == ("IN", False, "")
+        assert _tv(target, "parser-safe") == "IN"
+
+    def test_a_merge_over_a_node_of_ours_keeps_the_break_restorable(self, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = broken_store(origin)
+        _git(theirs, "pull", "-q")
+        target = store_in(theirs)
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=target)
+        api.add_node("parser-safe", "Bad input cannot reach the core", sl="strict",
+                     db_path=target)
+        api.merge_networks(export_of(db, tmp_path / "export.json"), strategy="theirs",
+                           db_path=target)
+        assert retraction(target)["strict"] == retraction(db)["strict"]
+        assert _tv(target, "parser-safe") == "OUT"
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=target)
+        assert result["restored"] is True
+        assert _tv(target, "parser-safe") == "IN"

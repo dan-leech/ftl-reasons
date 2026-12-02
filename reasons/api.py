@@ -5018,11 +5018,13 @@ def _merge_add_node(net, nid, ndata):
         # against the text its target has then (merge_networks).
         stamp=False,
     )
-    # The retraction follows theirs, the mark with its time; the value is
-    # settled with every other node taken from theirs (_settle_taken).
+    # The retraction follows theirs, the mark with its time and the token
+    # theirs holds for it (as _restore_retraction keeps it on import); the
+    # value is settled with every other node taken from theirs
+    # (_settle_taken).
     retracted = _exported_retraction(ndata)
     if retracted:
-        net.retract(nid)
+        net.retract(nid, token=(ndata.get("metadata") or {}).get("retract_token", ""))
     node.reviewed_at = ndata.get("reviewed_at", "")
     node.verified_at = ndata.get("verified_at", "")
     node.retracted_at = (ndata.get("retracted_at") or node.retracted_at) if retracted else ""
