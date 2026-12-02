@@ -1686,8 +1686,9 @@ class TestProposalLifecycle:
                                    db_path=db_path)
         assert "1 proposal(s)" in props_out
 
-    def test_propose_update_store(self, db_path):
+    def test_propose_update_store(self, db_path, tmp_path):
         import json
+        report_path = str(tmp_path / "proposed-updates.md")
         mock_response = json.dumps([{
             "id": "a",
             "action": "retract",
@@ -1701,15 +1702,17 @@ class TestProposalLifecycle:
                    return_value=mock_response):
             out, err, code = run_cli("propose-update", "a",
                                       "--store", "--proposer", "test-llm",
-                                      "--no-report", db_path=db_path)
+                                      "--no-report", "--output", report_path,
+                                      db_path=db_path)
         assert code == 0
         assert "Stored 1 proposal(s)" in out
         assert "prop-a-retract-1" in out
         props_out, _, _ = run_cli("proposals", db_path=db_path)
         assert "1 proposal(s)" in props_out
 
-    def test_propose_update_no_store(self, db_path):
+    def test_propose_update_no_store(self, db_path, tmp_path):
         import json
+        report_path = str(tmp_path / "proposed-updates.md")
         mock_response = json.dumps([{
             "id": "a",
             "action": "retract",
@@ -1722,7 +1725,8 @@ class TestProposalLifecycle:
         with patch("reasons.propose_update.invoke_model",
                    return_value=mock_response):
             out, err, code = run_cli("propose-update", "a",
-                                      "--no-report", db_path=db_path)
+                                      "--no-report", "--output", report_path,
+                                      db_path=db_path)
         assert code == 0
         assert "Stored" not in out
         props_out, _, _ = run_cli("proposals", db_path=db_path)
