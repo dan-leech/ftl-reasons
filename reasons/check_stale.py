@@ -34,14 +34,18 @@ def _split_lines(data: bytes) -> list[bytes]:
 
 
 def _text_lines(data: bytes) -> list[bytes] | None:
-    """The lines of data, or None when it is binary (holds a NUL) or not UTF-8."""
+    """The lines of data, or None when it is binary (holds a NUL) or not UTF-8.
+
+    A CRLF line ending is read as LF, so that a checkout that converts line
+    endings (core.autocrlf) does not change the hash of any line.
+    """
     if b"\0" in data:
         return None
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return _split_lines(data)
+    return [line[:-1] if line.endswith(b"\r") else line for line in _split_lines(data)]
 
 
 def _hash_slice(lines: list[bytes], line_start: int, line_end: int) -> str:
@@ -62,8 +66,9 @@ def count_lines(path: Path) -> int:
 def hash_lines(path: Path, line_start: int, line_end: int) -> str | None:
     """SHA-256 of the text of lines line_start..line_end (1-based, inclusive).
 
-    Line terminators are left out, so appending to a file that ends
-    without a newline does not change the hash of its last line.
+    Line terminators are left out (CRLF read as LF), so appending to a
+    file that ends without a newline does not change the hash of its last
+    line, and neither does converting line endings.
     Returns None when the range runs past the end of the file or the
     file is binary or not UTF-8; such a pin has no lines hash and is
     checked against the whole file.
