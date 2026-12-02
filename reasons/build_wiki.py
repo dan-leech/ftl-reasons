@@ -50,11 +50,117 @@ def _page_name(label):
     return safe or "other"
 
 
-def _format_node(node_id, node_detail, node_to_page, all_details=None):
-    """Render one node as markdown with cross-reference links."""
+def _link(nid, node_to_page):
+    page = node_to_page.get(nid)
+    return f"[{nid}]({page}#{nid})" if page else nid
+
+
+def _links(ids, node_to_page, hidden=None):
+    """Link the visible IDs; name no hidden ID, only count them."""
+    hidden = hidden or set()
+    shown = [_link(i, node_to_page) for i in ids if i not in hidden]
+    n_hidden = sum(1 for i in ids if i in hidden)
+    if n_hidden:
+        shown.append(f"{n_hidden} hidden node{'s' if n_hidden > 1 else ''}")
+    return ", ".join(shown)
+
+
+def _source_text(ref, url="", pinned_lines=""):
+    text = f"[{ref}]({url})" if url else ref
+    if pinned_lines:
+        text += f" (lines {pinned_lines})"
+    return text
+
+
+def _format_sources(node_detail):
+    """Source lines: the node's source, then sources added with add-source."""
+    entries = []
+    metadata = node_detail.get("metadata") or {}
+    source = node_detail.get("source") or ""
+    if source:
+        entries.append(_source_text(source, node_detail.get("source_url") or "",
+                                    metadata.get("pinned_lines") or ""))
+    for row in node_detail.get("sources") or []:
+        ref = row.get("source_ref") or ""
+        if not ref or ref == source:
+            continue
+        entries.append(_source_text(ref, row.get("source_url") or "",
+                                    row.get("pinned_lines") or ""))
+    lines = []
+    if entries:
+        lines.append(f"**Source:** {entries[0]}")
+    if len(entries) > 1:
+        lines.append(f"**Also sourced from:** {'; '.join(entries[1:])}")
+    return lines
+
+
+def _used_by(node_id, nodes, hidden=None):
+    """Nodes whose justifications name node_id, as antecedent or in an outlist.
+
+    nodes maps IDs to network nodes. Returns {"antecedent": [ids],
+    "outlist": [ids]}, sorted, with hidden nodes left out.
+    """
+    hidden = hidden or set()
+    roles = {"antecedent": set(), "outlist": set()}
+    node = nodes.get(node_id)
+    for dep_id in (node.dependents if node is not None else ()):
+        if dep_id in hidden or dep_id not in nodes:
+            continue
+        for j in nodes[dep_id].justifications:
+            if node_id in j.antecedents:
+                roles["antecedent"].add(dep_id)
+            if node_id in j.outlist:
+                roles["outlist"].add(dep_id)
+    return {role: sorted(ids) for role, ids in roles.items()}
+
+
+def _out_reason(node_detail, truth, node_to_page, hidden=None):
+    """One line on why an OUT node is OUT, from the truth values of the network.
+
+    truth maps every node ID of the network to "IN" or "OUT". Returns None
+    for a node that is not OUT.
+    """
+    if node_detail.get("truth_value") != "OUT":
+        return None
+    metadata = node_detail.get("metadata") or {}
+    reason = metadata.get("retract_reason")
+    justifications = node_detail.get("justifications", [])
+    if not justifications:
+        text = "retracted premise"
+        return f"{text} ({reason})" if reason else text
+    if metadata.get("_retracted"):
+        text = "retracted directly"
+        return f"{text} ({reason})" if reason else text
+    parts = []
+    for idx, j in enumerate(justifications, 1):
+        out_ants = [a for a in j.get("antecedents", []) if truth.get(a) != "IN"]
+        in_outs = [o for o in j.get("outlist", []) if truth.get(o) == "IN"]
+        failures = []
+        if out_ants:
+            failures.append(f"antecedent OUT: {_links(out_ants, node_to_page, hidden)}")
+        if in_outs:
+            failures.append(f"unless-node IN: {_links(in_outs, node_to_page, hidden)}")
+        if not failures:
+            failures.append("holds now (run `reasons propagate`)")
+        label = f"justification {idx}" if len(justifications) > 1 else "justification"
+        parts.append(f"{label}: {'; '.join(failures)}")
+    return ". ".join(parts)
+
+
+def _format_node(node_id, node_detail, node_to_page, all_details=None,
+                 truth=None, hidden=None):
+    """Render one node as markdown with cross-reference links.
+
+    truth (every node's truth value) adds a "Why OUT" line to OUT nodes;
+    hidden IDs are never named, only counted.
+    """
     lines = []
     lines.append(f"### {node_id}")
     lines.append(f"**Status:** {node_detail['truth_value']}")
+    if truth is not None:
+        reason = _out_reason(node_detail, truth, node_to_page, hidden)
+        if reason:
+            lines.append(f"**Why OUT:** {reason}")
     lines.append("")
 
     # Render duplicate-of or superseded-by relationships
@@ -105,6 +211,8 @@ def _format_node(node_id, node_detail, node_to_page, all_details=None):
     lines.append(node_detail["text"])
     lines.append("")
 
+    lines.extend(_format_sources(node_detail))
+
     justifications = node_detail.get("justifications", [])
     si = node_detail.get("supporting_justification")
     if si is not None and 0 <= si < len(justifications):
@@ -124,27 +232,34 @@ def _format_node(node_id, node_detail, node_to_page, all_details=None):
                 antecedents.add(a)
 
     if antecedents:
-        links = []
-        for a in sorted(antecedents):
-            page = node_to_page.get(a)
-            if page:
-                links.append(f"[{a}]({page}#{a})")
-            else:
-                links.append(a)
         label = "**Depends on (active):**" if other_antecedents else "**Depends on:**"
-        lines.append(f"{label} {', '.join(links)}")
+        lines.append(f"{label} {_links(sorted(antecedents), node_to_page, hidden)}")
     if other_antecedents:
-        links = []
-        for a in sorted(other_antecedents):
-            page = node_to_page.get(a)
-            if page:
-                links.append(f"[{a}]({page}#{a})")
-            else:
-                links.append(a)
-        lines.append(f"**Depends on (other):** {', '.join(links)}")
+        lines.append(f"**Depends on (other):** {_links(sorted(other_antecedents), node_to_page, hidden)}")
+
+    if len(justifications) == 1:
+        outlist = justifications[0].get("outlist", [])
+        if outlist:
+            lines.append(f"**Unless:** {_links(outlist, node_to_page, hidden)}")
+    elif len(justifications) > 1:
+        for idx, j in enumerate(justifications, 1):
+            parts = []
+            if j.get("antecedents"):
+                parts.append(f"depends on {_links(j['antecedents'], node_to_page, hidden)}")
+            if j.get("outlist"):
+                parts.append(f"unless {_links(j['outlist'], node_to_page, hidden)}")
+            active = " (active)" if si == idx - 1 else ""
+            lines.append(f"**Justification {idx}{active}:** {'; '.join(parts) or 'no antecedents'}")
+
+    used_by = node_detail.get("used_by")
+    if used_by is not None:
+        if used_by.get("antecedent"):
+            lines.append(f"**Used by (as antecedent):** {_links(used_by['antecedent'], node_to_page)}")
+        if used_by.get("outlist"):
+            lines.append(f"**Used by (in outlist):** {_links(used_by['outlist'], node_to_page)}")
 
     dependents = node_detail.get("dependents", [])
-    if dependents:
+    if dependents and used_by is None:
         links = []
         for d in sorted(dependents):
             page = node_to_page.get(d)
@@ -244,16 +359,18 @@ _RESERVED_SLUGS = {"index"}
 
 
 def build_wiki(node_details, groups, output_dir, model="", timeout=300,
-               parallel=0):
+               parallel=0, truth=None, hidden=None):
     """Write index.md and per-group pages to output_dir.
 
     Args:
-        node_details: {node_id: show_node dict}
+        node_details: {node_id: show_node dict}, optionally with "used_by"
         groups: {group_label: [node_id, ...]}
         output_dir: directory to write markdown files into
         model: LLM model for page generation (empty = no LLM)
         timeout: LLM timeout in seconds
         parallel: number of concurrent LLM workers (0 = sequential)
+        truth: {node_id: truth value} of the whole network, for "Why OUT"
+        hidden: node IDs the reader may not see; never named on a page
     """
     os.makedirs(output_dir, exist_ok=True)
 
@@ -275,12 +392,14 @@ def build_wiki(node_details, groups, output_dir, model="", timeout=300,
             node_to_page[nid] = page_file
 
     index_lines = ["# Belief Wiki", ""]
-    index_lines.append("| Topic | Beliefs |")
-    index_lines.append("|-------|---------|")
+    index_lines.append("| Topic | Beliefs | IN | OUT |")
+    index_lines.append("|-------|---------|----|-----|")
     for label in sorted(groups, key=lambda l: (-len(groups[l]), l)):
         page_file = label_to_file[label]
         count = len(groups[label])
-        index_lines.append(f"| [{label}]({page_file}) | {count} |")
+        values = [(node_details.get(nid) or {}).get("truth_value") for nid in groups[label]]
+        index_lines.append(f"| [{label}]({page_file}) | {count} | "
+                           f"{values.count('IN')} | {values.count('OUT')} |")
     index_lines.append("")
 
     total = sum(len(nids) for nids in groups.values())
@@ -339,7 +458,9 @@ def build_wiki(node_details, groups, output_dir, model="", timeout=300,
             for nid in sorted(nids):
                 detail = node_details.get(nid)
                 if detail:
-                    page_lines.append(_format_node(nid, detail, node_to_page, all_details=node_details))
+                    page_lines.append(_format_node(nid, detail, node_to_page,
+                                                   all_details=node_details,
+                                                   truth=truth, hidden=hidden))
         page_text = "\n".join(page_lines)
         page_text = _linkify(page_text, page_file, node_to_page,
                              node_details.keys())

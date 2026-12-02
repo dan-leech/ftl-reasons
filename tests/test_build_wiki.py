@@ -523,3 +523,201 @@ class TestBuildWikiLlm:
         for name in ["alpha.md", "beta.md"]:
             page = open(os.path.join(output_dir, name)).read()
             assert "Parallel content" in page
+
+
+class TestProvenanceFormat:
+
+    def test_source_with_url_and_pinned_lines(self):
+        detail = {
+            "text": "T", "truth_value": "IN", "justifications": [], "dependents": [],
+            "source": "docs/cache.md", "source_url": "https://example.org/cache.md",
+            "metadata": {"pinned_lines": "3-8"},
+            "sources": [
+                {"source_ref": "docs/cache.md", "source_url": "", "pinned_lines": "3-8"},
+                {"source_ref": "docs/extra.md", "source_url": "", "pinned_lines": "10-12"},
+                {"source_ref": "docs/plain.md", "source_url": "", "pinned_lines": ""},
+            ],
+        }
+        result = _format_node("n", detail, {})
+        assert "**Source:** [docs/cache.md](https://example.org/cache.md) (lines 3-8)" in result
+        assert "**Also sourced from:** docs/extra.md (lines 10-12); docs/plain.md" in result
+
+    def test_no_source_lines_without_sources(self):
+        detail = {"text": "T", "truth_value": "IN", "justifications": [], "dependents": []}
+        result = _format_node("n", detail, {})
+        assert "**Source:**" not in result
+        assert "**Also sourced from:**" not in result
+
+    def test_source_added_only_with_add_source(self):
+        detail = {"text": "T", "truth_value": "IN", "justifications": [], "dependents": [],
+                  "source": "", "sources": [{"source_ref": "docs/only.md"}]}
+        assert "**Source:** docs/only.md" in _format_node("n", detail, {})
+
+    def test_unless_single_justification(self):
+        detail = {"text": "T", "truth_value": "IN", "dependents": [],
+                  "justifications": [{"antecedents": ["a"], "outlist": ["x", "y"]}]}
+        result = _format_node("n", detail, {"x": "other.md"})
+        assert "**Depends on:** a" in result
+        assert "**Unless:** [x](other.md#x), y" in result
+        assert "**Justification 1" not in result
+
+    def test_each_justification_on_its_own_line(self):
+        detail = {"text": "T", "truth_value": "IN", "dependents": [], "supporting_justification": 1,
+                  "justifications": [{"antecedents": ["a"], "outlist": ["x"]},
+                                     {"antecedents": ["b", "c"], "outlist": []}]}
+        result = _format_node("n", detail, {})
+        assert "**Justification 1:** depends on a; unless x" in result
+        assert "**Justification 2 (active):** depends on b, c" in result
+        assert "**Unless:**" not in result
+
+    def test_used_by_says_which(self):
+        detail = {"text": "T", "truth_value": "IN", "justifications": [], "dependents": ["d", "e"],
+                  "used_by": {"antecedent": ["d"], "outlist": ["e"]}}
+        result = _format_node("n", detail, {"d": "p.md", "e": "q.md"})
+        assert "**Used by (as antecedent):** [d](p.md#d)" in result
+        assert "**Used by (in outlist):** [e](q.md#e)" in result
+        assert "**Supports:**" not in result
+
+    def test_why_out_retracted_premise(self):
+        detail = {"text": "T", "truth_value": "OUT", "justifications": [], "dependents": [],
+                  "metadata": {"_retracted": True, "retract_reason": "source rewritten"}}
+        result = _format_node("n", detail, {}, truth={"n": "OUT"})
+        assert "**Why OUT:** retracted premise (source rewritten)" in result
+
+    def test_why_out_per_justification(self):
+        detail = {"text": "T", "truth_value": "OUT", "dependents": [], "metadata": {},
+                  "justifications": [{"antecedents": ["a", "b"], "outlist": ["x"]},
+                                     {"antecedents": ["c"], "outlist": ["y"]}]}
+        truth = {"a": "OUT", "b": "IN", "x": "IN", "c": "IN", "y": "IN", "n": "OUT"}
+        result = _format_node("n", detail, {"a": "p.md"}, truth=truth)
+        assert ("**Why OUT:** justification 1: antecedent OUT: [a](p.md#a); unless-node IN: x. "
+                "justification 2: unless-node IN: y") in result
+
+    def test_no_why_out_for_in_node(self):
+        detail = {"text": "T", "truth_value": "IN", "justifications": [], "dependents": []}
+        assert "Why OUT" not in _format_node("n", detail, {}, truth={"n": "IN"})
+
+    def test_hidden_ids_counted_not_named(self):
+        detail = {"text": "T", "truth_value": "OUT", "dependents": [], "metadata": {},
+                  "justifications": [{"antecedents": ["secret-a"], "outlist": ["secret-x"]}]}
+        truth = {"secret-a": "OUT", "secret-x": "IN", "n": "OUT"}
+        result = _format_node("n", detail, {}, truth=truth, hidden={"secret-a", "secret-x"})
+        assert "secret" not in result
+        assert "**Depends on:** 1 hidden node" in result
+        assert "**Unless:** 1 hidden node" in result
+
+    def test_index_counts_in_and_out(self, tmp_path):
+        output_dir = str(tmp_path / "wiki")
+        details = {
+            "node-a": {"text": "A", "truth_value": "IN", "justifications": [], "dependents": []},
+            "node-b": {"text": "B", "truth_value": "OUT", "justifications": [], "dependents": []},
+            "node-c": {"text": "C", "truth_value": "OUT", "justifications": [], "dependents": []},
+        }
+        build_wiki(details, {"alpha": ["node-a", "node-b", "node-c"]}, output_dir)
+        index = open(os.path.join(output_dir, "index.md")).read()
+        assert "| Topic | Beliefs | IN | OUT |" in index
+        assert "| [alpha](alpha.md) | 3 | 1 | 2 |" in index
+
+
+@pytest.fixture
+def provenance_db(tmp_path):
+    db_path = str(tmp_path / "prov.db")
+    api.add_node("cache-flush-rule", "The cache is flushed on write",
+                 source="docs/cache.md", source_url="https://example.org/cache.md", db_path=db_path)
+    api.set_metadata("cache-flush-rule", "pinned_lines", "3-8", db_path=db_path)
+    api.add_source("cache-flush-rule", "docs/other.md", db_path=db_path)
+    api.add_node("cache-stale-risk", "Stale reads are possible", db_path=db_path)
+    api.add_node("parser-strict-mode", "The parser is strict", sl="cache-flush-rule",
+                 unless="cache-stale-risk", db_path=db_path)
+    api.add_justification("parser-strict-mode", sl="cache-stale-risk", db_path=db_path)
+    api.add_node("parser-hidden-note", "A restricted note", sl="cache-flush-rule",
+                 access_tags=["restricted"], db_path=db_path)
+    api.add_node("parser-lenient-mode", "The parser is lenient", sl="cache-flush-rule",
+                 db_path=db_path)
+    return db_path
+
+
+def _pages(output_dir):
+    return {f: open(os.path.join(output_dir, f)).read() for f in os.listdir(output_dir)}
+
+
+class TestProvenanceApi:
+
+    def test_source_lines_on_page(self, provenance_db, tmp_path):
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=provenance_db)
+        page = _pages(out)["cache.md"]
+        assert "**Source:** [docs/cache.md](https://example.org/cache.md) (lines 3-8)" in page
+        assert "**Also sourced from:** docs/other.md" in page
+
+    def test_multi_justification_node_and_cross_page_links(self, provenance_db, tmp_path):
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=provenance_db)
+        pages = _pages(out)
+        page = pages["parser.md"]
+        assert ("**Justification 1:** depends on [cache-flush-rule](cache.md#cache-flush-rule); "
+                "unless [cache-stale-risk](cache.md#cache-stale-risk)") in page
+        assert "**Justification 2 (active):** depends on [cache-stale-risk](cache.md#cache-stale-risk)" in page
+        # every link on every page names a page that exists and a node on it
+        import re
+        for name, text in pages.items():
+            for target, anchor in re.findall(r"\]\(([\w.-]+\.md)#([\w:.-]+)\)", text):
+                assert target in pages, (name, target)
+                assert f"### {anchor}\n" in pages[target], (name, anchor)
+
+    def test_used_by_names_roles(self, provenance_db, tmp_path):
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=provenance_db)
+        page = _pages(out)["cache.md"]
+        stale = page[page.index("### cache-stale-risk"):]
+        assert "**Used by (as antecedent):** [parser-strict-mode](parser.md#parser-strict-mode)" in stale
+        assert "**Used by (in outlist):** [parser-strict-mode](parser.md#parser-strict-mode)" in stale
+
+    def test_why_out_premise_and_derived(self, provenance_db, tmp_path):
+        api.retract_node("cache-flush-rule", reason="source rewritten", db_path=provenance_db)
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=provenance_db)
+        pages = _pages(out)
+        assert "**Why OUT:** retracted premise (source rewritten)" in pages["cache.md"]
+        lenient = pages["parser.md"][pages["parser.md"].index("### parser-lenient-mode"):]
+        assert ("**Why OUT:** justification: antecedent OUT: "
+                "[cache-flush-rule](cache.md#cache-flush-rule)") in lenient
+        strict = pages["parser.md"][pages["parser.md"].index("### parser-strict-mode"):]
+        assert "**Status:** IN" in strict.split("###")[1]
+        assert "| [cache](cache.md) | 2 | 1 | 1 |" in pages["index.md"]
+
+    def test_why_out_unless_node_in(self, tmp_path):
+        db_path = str(tmp_path / "u.db")
+        api.add_node("rule-a", "A holds", db_path=db_path)
+        api.add_node("rule-exception", "An exception holds", db_path=db_path)
+        api.add_node("rule-b", "B holds unless the exception", sl="rule-a",
+                     unless="rule-exception", db_path=db_path)
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=db_path)
+        page = _pages(out)["rule.md"]
+        assert "**Why OUT:** justification: unless-node IN: [rule-exception](rule.md#rule-exception)" in page
+        assert "**Unless:** [rule-exception](rule.md#rule-exception)" in page
+
+    def test_visible_to_does_not_name_hidden_dependent(self, provenance_db, tmp_path):
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, visible_to=[], db_path=provenance_db)
+        text = "".join(_pages(out).values())
+        assert "parser-hidden-note" not in text
+        assert "restricted note" not in text
+        page = _pages(out)["cache.md"]
+        assert ("**Used by (as antecedent):** [parser-lenient-mode](parser.md#parser-lenient-mode), "
+                "[parser-strict-mode](parser.md#parser-strict-mode)") in page
+
+    def test_without_visible_to_dependent_is_named(self, provenance_db, tmp_path):
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, db_path=provenance_db)
+        assert "parser-hidden-note" in _pages(out)["cache.md"]
+
+    def test_status_filter_keeps_out_dependents_in_used_by(self, provenance_db, tmp_path):
+        api.retract_node("parser-lenient-mode", db_path=provenance_db)
+        out = str(tmp_path / "w")
+        api.build_wiki(output_dir=out, status="IN", db_path=provenance_db)
+        page = _pages(out)["cache.md"]
+        # an OUT dependent is not on any page, so it is named without a link
+        assert "parser-lenient-mode" in page
+        assert "[parser-lenient-mode](" not in page

@@ -3984,8 +3984,18 @@ def build_wiki(
         topics_result = topics(limit=max_topics, db_path=db_path)
         groups = _assign_topics(node_ids, topics_result["topics"])
 
+    from .build_wiki import _used_by
+    with _with_network(db_path) as net:
+        truth = {nid: node.truth_value for nid, node in net.nodes.items()}
+        hidden = set() if visible_to is None else {
+            nid for nid, node in net.nodes.items() if not _is_visible(node, visible_to)
+        }
+        for nid, detail in node_details.items():
+            detail["used_by"] = _used_by(nid, net.nodes, hidden)
+
     return _build_wiki(node_details, groups, output_dir,
-                       model=model, timeout=timeout, parallel=parallel)
+                       model=model, timeout=timeout, parallel=parallel,
+                       truth=truth, hidden=hidden)
 
 
 def list_gated(
