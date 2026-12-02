@@ -145,12 +145,17 @@ class Network:
         self._log("add", id, node.truth_value)
         return node
 
-    def retract(self, node_id: str, reason: str = "") -> list[str]:
+    def retract(self, node_id: str, reason: str = "", token: str = "") -> list[str]:
         """Mark a node OUT and propagate the retraction cascade.
 
         Args:
             node_id: Node to retract
-            reason: Why this node is being retracted (stored in metadata)
+            reason: Why this node is being retracted (stored in metadata,
+                also when the node is already OUT)
+            token: Names this retraction, so that restore() can undo it and
+                only it (stored as metadata ``retract_token``). Every
+                retraction replaces the token, so a later one, made in the
+                same second too, keeps restore() from undoing it.
 
         Returns list of all node IDs whose truth value changed.
         """
@@ -159,10 +164,16 @@ class Network:
 
         node = self.nodes[node_id]
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if token:
+            node.metadata["retract_token"] = token
+        else:
+            node.metadata.pop("retract_token", None)
         if node.truth_value == "OUT":
             node.metadata["_retracted"] = True
             node.retracted_at = now
             node.updated_at = now
+            if reason:
+                node.metadata["retract_reason"] = reason
             return []
 
         node.truth_value = "OUT"
@@ -192,6 +203,7 @@ class Network:
 
         node.truth_value = "IN"
         node.metadata.pop("_retracted", None)
+        node.metadata.pop("retract_token", None)
         node.retracted_at = ""
         node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         changed = [node_id]
@@ -200,6 +212,36 @@ class Network:
         # Propagate to dependents
         changed.extend(self._propagate(node_id))
         return changed
+
+    def restore(self, node_id: str, token: str) -> list[str]:
+        """Undo the retraction made with token, and only that one.
+
+        Does nothing (returns []) unless the node is retracted and its
+        latest retraction carries token (see retract). Otherwise the
+        retraction is lifted: a premise is IN again, a derived node takes
+        the value its justifications give; dependents follow by the
+        cascade. Returns the node IDs whose truth value changed.
+        """
+        if node_id not in self.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        node = self.nodes[node_id]
+        if (not token or not node.metadata.get("_retracted")
+                or node.metadata.get("retract_token") != token):
+            return []
+        node.metadata.pop("_retracted", None)
+        node.metadata.pop("retract_token", None)
+        node.retracted_at = ""
+        node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        new_value = self._compute_truth(node) if node.justifications else "IN"
+        self._log("restore", node_id, new_value)
+        if new_value == node.truth_value:
+            return []
+        node.truth_value = new_value
+        return [node_id] + self._propagate(node_id)
+
+    def record_event(self, action: str, target: str, value: str) -> None:
+        """Append an event to the propagation log (shown by `reasons log`)."""
+        self._log(action, target, value)
 
     def _inherit_access_tags(self, node: "Node") -> None:
         """Merge access_tags from all justification antecedents into this node."""

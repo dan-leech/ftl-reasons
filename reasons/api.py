@@ -2252,7 +2252,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                     target_tv = ndata.get("truth_value", "IN")
                     if node.truth_value != target_tv:
                         if target_tv == "OUT":
-                            net.retract(nid)
+                            net.retract(nid, token=ndata.get("metadata", {}).get(
+                                "retract_token", ""))
                         else:
                             net.assert_node(nid)
                     # Restore exact timestamps AFTER retract/assert to avoid overwrite
@@ -2297,7 +2298,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                     target_tv = ndata.get("truth_value", "IN")
                     if node.truth_value != target_tv:
                         if target_tv == "OUT":
-                            net.retract(nid)
+                            net.retract(nid, token=ndata.get("metadata", {}).get(
+                                "retract_token", ""))
                         else:
                             net.assert_node(nid)
                     node.reviewed_at = ndata.get("reviewed_at", "")
