@@ -225,6 +225,9 @@ it stays OUT until someone re-reads it with `review-source`.
   (retracted, with `--retract`). 4: nothing broken, something not judged (a
   source unresolved, or a pin drifted). 1 is an error and 2 a usage error, as for every command. A build
   that retracts and goes on can run `reasons check-sources --retract || [ $? -eq 3 ]`.
+  The command calls no model and writes no `model_calls` level, so its 3
+  never means a refused model call and its 4 never a level kept from the main
+  database file (see Refusing model calls); it runs whatever the level is.
 - **Quotations.** A quotation in a node's text (`«…»`, `“…”`, `"…"`) breaks
   the node only when it was recorded as found and is no longer found in the
   node's sources. `check-sources --retract`, `review-source --accept` and
@@ -301,9 +304,11 @@ reasons check-sources --retract  # lines 3-4 changed since 1f2e3d: parser-strict
 
 A quotation record travels the same way: `reasons record-quotes ID --was-seen --quote "..."`
 in the build script, as `record-quotes` and `review-source --accept` print it.
-After a review or a move, paste the new pin and record into the data. Pins and break
-records travel with `export` and `import-json`. These commands are SQLite
-only.
+After a review or a move, paste the new pin and record into the data. Pins,
+quotation records and break records travel with `export`, `import-json` and
+`merge`, and a break that arrives that way is reviewed and restored as in the
+store that made it; `import-agent` and `sync-agent` carry the pins and the
+quotation records. These commands are SQLite only.
 
 ## Commands
 
@@ -345,7 +350,7 @@ only.
 | `reasons record-quotes ID` | Record which quotations in a node's text stand in its sources now, or as given from data (`--quote TEXT`, repeatable, or `--none`; a quotation not found now needs `--was-seen`); check-sources breaks a node only on a recorded quotation that is gone. Prints the record as a command to keep with data |
 | `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
-| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a level kept in the store itself; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level; a command refused by a switch exits 3, and `refuse`, `allow` and the imports that carry a level (`import-json`, `merge`, `import-agent`, `sync-agent`) exit 4 when the level is written but not yet in the main database file (`check-links` uses 3 for unstamped links) |
+| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a level kept in the store itself; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level; a command refused by a switch exits 3, and `refuse`, `allow` and the imports that carry a level (`import-json`, `merge`, `import-agent`, `sync-agent`) exit 4 when the level is written but not yet in the main database file (`check-links` uses 3 for unstamped links, and `check-sources` 3 for a broken ground and 4 for something not judged; neither calls a model or writes a level) |
 
 ### Refusing model calls
 

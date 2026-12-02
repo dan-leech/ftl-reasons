@@ -20,12 +20,15 @@ from . import model_calls
 # that calls a model otherwise exits 0, 1 (an error) or 2 (argparse usage
 # error), so 3 tells a caller that nothing was sent to a model without
 # parsing stderr. check-links, which calls no model, also exits 3, for
-# unstamped links (EXIT_UNSTAMPED_LINKS).
+# unstamped links (EXIT_UNSTAMPED_LINKS), and so does check-sources, which
+# calls none either, for a broken ground (CHECK_SOURCES_BROKEN).
 EXIT_MODEL_CALLS_REFUSED = 3
 
 # Exit code of `model-calls refuse|allow` when the key was changed but
 # another connection kept it from reaching the main database file, so a
-# copy of that file alone taken now may not show the change.
+# copy of that file alone taken now may not show the change. The imports
+# that carry a level exit with it too. check-sources, which writes no level,
+# exits 4 when something was not judged (CHECK_SOURCES_NOT_JUDGED).
 EXIT_KEY_NOT_IN_MAIN_FILE = 4
 
 
@@ -1370,7 +1373,10 @@ def cmd_check_sources(args):
 
 # Exit codes of check-sources beyond 0 (all judged, nothing broken). They
 # keep clear of 1 (an error) and 2 (a usage error), so that a build can stop
-# on a broken ground alone.
+# on a broken ground alone. In the commands that call a model 3 means a
+# refused call (EXIT_MODEL_CALLS_REFUSED), and in those that write or carry
+# the model_calls level 4 means a level not yet in the main file
+# (EXIT_KEY_NOT_IN_MAIN_FILE); check-sources does neither.
 CHECK_SOURCES_BROKEN = 3
 CHECK_SOURCES_NOT_JUDGED = 4  # nothing broken; something unresolved or drifted
 
