@@ -32,3 +32,7 @@ packages = ["reasons", "reasons_lib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+# Error classes only (syntax errors and pyflakes); no style rules.
+select = ["E9", "F"]
