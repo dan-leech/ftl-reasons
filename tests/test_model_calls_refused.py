@@ -1840,6 +1840,7 @@ class TestStoreGoneDuringARun:
 
         def hook(_name):
             calls.append(getattr(mine, "read_after_move", True))
+            mine.read_after_move = True  # the next call needs a read of its own
             if first.acquire(blocking=False):
                 os.rename(run_store, moved_to)
 
