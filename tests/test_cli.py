@@ -961,7 +961,9 @@ class TestDeduplicate:
         assert code == 0
         assert "No duplicate" in out
 
-    def test_deduplicate_finds_similar(self, db_path):
+    def test_deduplicate_finds_similar(self, db_path, tmp_path, monkeypatch):
+        # The plan goes to proposed-dedup.md in the working directory.
+        monkeypatch.chdir(tmp_path)
         run_cli("init", db_path=db_path)
         run_cli("add", "propagation-is-bfs", "Propagation uses BFS", db_path=db_path)
         run_cli("add", "propagation-uses-bfs", "Propagation is BFS-based", db_path=db_path)
@@ -1087,7 +1089,9 @@ class TestHashSources:
 
 class TestDerive:
 
-    def test_derive_dry_run(self, db_path):
+    def test_derive_dry_run(self, db_path, tmp_path, monkeypatch):
+        # The JSON report goes to reviews/ in the working directory.
+        monkeypatch.chdir(tmp_path)
         run_cli("init", db_path=db_path)
         run_cli("add", "a", "A premise", db_path=db_path)
         run_cli("add", "b", "B premise", db_path=db_path)
