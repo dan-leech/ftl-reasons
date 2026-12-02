@@ -238,6 +238,25 @@ class Network:
             self._log("assert", node_id, new_value)
         return self._settle(node_id, old_value)
 
+    @staticmethod
+    def _mark_retracted(node: Node) -> None:
+        """Set a node's retraction mark with a retraction time.
+
+        The mark and the time are set and cleared together: export and
+        import read a retraction from them, so a mark without a time would
+        not survive a round trip. A time already set is kept. Changes no
+        truth value.
+        """
+        node.metadata["_retracted"] = True
+        if not node.retracted_at:
+            node.retracted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    @staticmethod
+    def _clear_retraction(node: Node) -> None:
+        """Clear a node's retraction mark and its retraction time together."""
+        node.metadata.pop("_retracted", None)
+        node.retracted_at = ""
+
     def _inherit_access_tags(self, node: "Node") -> None:
         """Merge access_tags from all justification antecedents into this node."""
         if not node.justifications:

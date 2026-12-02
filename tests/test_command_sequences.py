@@ -340,3 +340,23 @@ def test_merge_leaves_no_node_disagreeing_with_its_justifications(seed, tmp_path
         assert mark_without_time(db) == [], context
         imported = round_trip(db, str(tmp_path), f"rt_{strategy}")
         assert labels(imported) == labels(db), context
+
+
+# --- export then import keeps every label and every retraction -----------------
+
+# A challenge does not yet evaluate again a node that named the challenge
+# before it existed, so such a node can hold a value an import corrects.
+ROUND_TRIP_KINDS = {k: w for k, w in ALL_KINDS.items() if k not in ("challenge", "defend")}
+
+
+@pytest.mark.parametrize("seed", range(N_SEEDS))
+def test_round_trip_keeps_labels_and_retractions(seed, tmp_path):
+    seq = Sequence(str(tmp_path / "s"), random.Random(seed), ROUND_TRIP_KINDS)
+    for i in range(N_OPS):
+        seq.step()
+        context = describe(seed, seq.ops)
+        assert mark_without_time(seq.db) == [], context
+        if i % 4 == 3 or i == N_OPS - 1:
+            imported = round_trip(seq.db, str(tmp_path), f"rt{i}")
+            assert labels(imported) == labels(seq.db), context
+            assert retraction_state(imported) == retraction_state(seq.db), context
