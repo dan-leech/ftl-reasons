@@ -353,11 +353,20 @@ class _Record:
         if self.file is None:
             return read_store_key(self.store)
         path = os.fspath(self.store)
+        moved = FileNotFoundError(
+            f"the store {path} is no longer the file it was when the "
+            f"command started (moved, removed or replaced)")
         if _file_identity(path) != self.file:
-            raise FileNotFoundError(
-                f"the store {path} is no longer the file it was when the "
-                f"command started (moved, removed or replaced)")
-        return _read_sqlite_level(path, as_store=True)
+            raise moved
+        try:
+            return _read_sqlite_level(path, as_store=True)
+        except Exception:
+            # Another worker of the run can move the file between the check
+            # above and the read; the read then fails with an I/O error.
+            # Name the move, as the check would have; either way it refuses.
+            if _file_identity(path) != self.file:
+                raise moved from None
+            raise
 
 
 _record = contextvars.ContextVar("reasons_store_in_use", default=None)
