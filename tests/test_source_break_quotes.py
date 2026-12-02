@@ -353,3 +353,43 @@ class TestTrustByQuotation:
         assert [u["node_id"] for u in result["unresolved"]] == ["b"]
         assert result["checked"] == 2
         assert (_tv(db, "a"), _tv(db, "b")) == ("IN", "IN")
+
+    def test_a_file_put_again_at_a_removed_path_is_unresolved_under_a_quotation_trusted_root(
+            self, repo, db):
+        # A commit removed f.md; the node's file was written there afterwards
+        # and never committed. Only the quotation found in other.md makes the
+        # store's directory trusted.
+        _write(repo / "f.md", ["old content"])
+        _commit(repo, "a file")
+        _git(repo, "rm", "-q", "f.md")
+        _commit(repo, "removed long ago")
+        _second_quoted_file(repo, db)
+        _write(repo / "f.md", ["Line one of the new file.", "line two"])
+        api.add_node("n", "It says «Line one of the new file.»", source="f.md", db_path=db)
+        api.pin_lines("n", 1, 1, lines_hash=hash_lines(repo / "f.md", 1, 1), db_path=db)
+        run_cli("record-quotes", "n", db_path=db)
+        assert _meta(db, "n")["quotations_seen"] == ["Line one of the new file."]
+        assert "pinned_sha" not in _meta(db, "n")
+        assert not api.show_node("other", db_path=db)["source_hash"]
+        (repo / "f.md").unlink()
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 4 and "f.md is absent from" in out
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == ["n"]
+        assert (_tv(db, "n"), _tv(db, "other")) == ("IN", "IN")
+
+    def test_a_node_never_read_whose_quoted_file_a_commit_removed_is_unresolved(
+            self, repo, db):
+        # Nothing of the file was recorded for the node but its quotation, so
+        # no removed file can be shown to be the node's.
+        _second_quoted_file(repo, db)
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        run_cli("record-quotes", "cache", db_path=db)
+        assert not api.show_node("cache", db_path=db)["source_hash"]
+        _git(repo, "rm", "-q", "guide.md")
+        _commit(repo, "remove the guide")
+        out, err, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 4, err
+        assert "guide.md is absent from" in out
+        assert (_tv(db, "cache"), _tv(db, "other")) == ("IN", "IN")
