@@ -695,6 +695,22 @@ class TestAbsentFile:
         (repo / "draft.md").unlink()
         _assert_absent_are_unresolved(db, ["draft"], ["draft", "other"])
 
+    def test_a_path_history_held_only_as_a_directory_is_unresolved_when_absent(
+            self, repo, db):
+        # History holds docs/a.md and the removal of docs/: commits touched
+        # what was under that name, but none ever held a file named docs.
+        (repo / "docs").mkdir()
+        _write(repo / "docs" / "a.md", ["a page"])
+        _commit(repo, "a directory of docs")
+        _git(repo, "rm", "-q", "-r", "docs")
+        _commit(repo, "remove the directory")
+        _keep_root_trusted(repo, db)
+        _write(repo / "docs", ["one file of docs, never committed"])
+        _premise(db, "docs", "claim on docs", source="docs")
+        assert "pinned_sha" not in _meta(db, "docs")
+        (repo / "docs").unlink()
+        _assert_absent_are_unresolved(db, ["docs"], ["docs", "other"])
+
 
 class TestRootOutsideGit:
     """A registered root that holds its files but is no git repository is judged."""

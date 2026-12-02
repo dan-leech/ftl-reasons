@@ -193,8 +193,8 @@ it stays OUT until someone re-reads it with `review-source`.
   recorded: its pinned text stands somewhere in it, or its whole-file hash is
   unchanged, or the root's git repository holds the pinned commit with the
   pinned text. Under a trusted root a file that is not there is gone only
-  where git records its removal: its path is in the tree of the pinned commit
-  (without a pinned commit, of some ancestor of HEAD), that commit is an
+  where git records its removal: its path is a file in the tree of the pinned
+  commit (without a pinned commit, of some ancestor of HEAD), that commit is an
   ancestor of HEAD, and the path is not in HEAD's tree. Absence alone (a root
   outside git, a file deleted but not in a commit, a path the history reachable
   from HEAD never held) is UNRESOLVED, never broken. Under any other

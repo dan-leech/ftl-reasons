@@ -336,14 +336,17 @@ class _Reader:
 
         rel is a file in the tree of commit sha, sha is an ancestor of HEAD,
         and rel is not in HEAD's tree: the file was removed, or renamed
-        away, by a commit since. Without sha (no pinned commit), a commit
-        reachable from HEAD that touched rel stands for sha. A file deleted
-        in the working tree alone is still in HEAD's tree, so its removal
-        is not recorded; nor is that of a path the history never held, or
-        held only in a commit HEAD does not descend from. False when git
-        cannot be asked. Asked once per path and commit: one cat-file
-        process, then at most one history query (one per commit with sha,
-        one per path without).
+        away, by a commit since. Without sha (no pinned commit), the newest
+        commit reachable from HEAD that touched rel stands for sha: it or
+        one of its parents must hold a file at exactly rel (commits that
+        touched only files under a directory of that name record nothing
+        of it). A file deleted in the working tree alone is still in HEAD's
+        tree, so its removal is not recorded; nor is that of a path the
+        history never held, or held only in a commit HEAD does not descend
+        from. False when git cannot be asked. Asked once per path and
+        commit: one cat-file process, then with sha at most one ancestry
+        query (one per commit), without sha one log query and one more
+        cat-file process.
         """
         key = (root, rel, sha)
         if key not in self._removed:
@@ -351,20 +354,30 @@ class _Reader:
         return self._removed[key]
 
     def _removal_recorded(self, root: Path, rel: str, sha: str) -> bool:
-        requests = [f"HEAD:{rel}", f"{sha}:{rel}"] if sha else [f"HEAD:{rel}"]
-        out = self._batch(root, "--batch-check", requests)
-        held = [re.fullmatch(rb"[0-9a-f]+ (\w+) \d+", line) for line in (out or b"").splitlines()]
-        if len(held) != len(requests) or held[0] is not None:
+        held = self._kinds(root, [f"HEAD:{rel}", f"{sha}:{rel}"] if sha else [f"HEAD:{rel}"])
+        if not held or held[0] is not None:
             return False
         if not sha:
-            return bool(self._git(root, "--literal-pathspecs", "log", "--full-history", "-1",
-                                  "--format=%H", "HEAD", "--", rel))
-        if held[1] is None or held[1].group(1) != b"blob":
+            touched = self._git(root, "--literal-pathspecs", "log", "--full-history", "-1",
+                                "--format=%H %P", "HEAD", "--", rel)
+            commits = (touched or b"").decode().split()
+            return bool(commits) and b"blob" in self._kinds(
+                root, [f"{commit}:{rel}" for commit in commits])
+        if held[1] != b"blob":
             return False
         if (root, sha) not in self._ancestors:
             self._ancestors[(root, sha)] = self._git(
                 root, "merge-base", "--is-ancestor", sha, "HEAD") is not None
         return self._ancestors[(root, sha)]
+
+    def _kinds(self, root: Path, requests: list[str]) -> list[bytes | None]:
+        """The kind of object (b"blob", b"tree", ...) at each "rev:path", None where
+        there is none; [] when git cannot be asked. One cat-file process."""
+        lines = (self._batch(root, "--batch-check", requests) or b"").splitlines()
+        if len(lines) != len(requests):
+            return []
+        held = [re.fullmatch(rb"[0-9a-f]+ (\w+) \d+", line) for line in lines]
+        return [match.group(1) if match else None for match in held]
 
     @staticmethod
     def _git(root: Path, *command: str) -> bytes | None:
