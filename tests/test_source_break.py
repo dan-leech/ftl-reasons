@@ -311,6 +311,7 @@ class TestJudgeAndBreak:
         _strict_network(db)
         _keep_root_trusted(repo, db)
         _git(repo, "rm", "-q", "guide.md")
+        _commit(repo, "remove guide.md")
         result = api.check_sources(retract=True, db_path=db)
         assert _broken_ids(result) == ["cache", "strict"]
         assert _tv(db, "deploy-ok") == "OUT"
@@ -510,6 +511,7 @@ class TestRoots:
         for name in "abcde":
             _premise(db, name, f"claim {name}", 1, 1, source=f"{name}.md")
         _git(repo, "rm", "-q", "e.md")
+        _commit(repo, "remove e.md")
         result = api.check_sources(retract=True, db_path=db)
         assert _broken_ids(result) == ["e"] and result["unresolved"] == []
         assert _evidence(db, "e")[0]["kind"] == "source_gone"
@@ -521,12 +523,177 @@ class TestRoots:
         _commit(repo)
         _premise(db, "other", "claim on other.md", 1, 1, source="other.md")
         _git(repo, "rm", "-q", "other.md")
+        _commit(repo, "remove other.md")
         elsewhere = tmp_path_factory.mktemp("elsewhere")
         _write(elsewhere / "other.md", ["a line of its own"])
         monkeypatch.chdir(elsewhere)
         result = api.check_sources(retract=True, db_path=db)
         assert _broken_ids(result) == ["other"]
         assert _evidence(db, "other")[0]["kind"] == "source_gone"
+
+    def test_a_store_in_an_unrelated_git_repository_is_not_trusted_by_its_pinned_commits(
+            self, repo, db, tmp_path_factory):
+        # The pins carry commits of the store's own repository. Another
+        # repository does not hold them, so the one file of a cited name
+        # there, with other content, vouches for nothing.
+        _five_cited_files(repo, db, 2)
+        assert all(_meta(db, f"n{i}")["pinned_sha"] for i in range(5))
+        other = tmp_path_factory.mktemp("unrelated")
+        _git(other, "init", "-q")
+        _git(other, "config", "user.email", "test@example.com")
+        _git(other, "config", "user.name", "Test")
+        _write(other / "f0.md", ["another project", "unrelated"])
+        _commit(other, "init")
+        copy = _store_copied_to(repo, other)
+        out, _, code = run_cli("check-sources", "--retract", db_path=copy)
+        assert code == 4 and "agrees with the store" in out
+        result = api.check_sources(retract=True, db_path=copy)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == [f"n{i}" for i in range(5)]
+        assert [_tv(copy, f"n{i}") for i in range(5)] == ["IN"] * 5
+
+
+# --- A file that is not there: gone only where git records its removal ---
+
+
+def _five_lines(i):
+    return [f"title {i}", f"the distinct claim number {i}", "}", "", "end"]
+
+
+def _five_cited_files(repo, db, line):
+    """f0.md to f4.md committed in repo, with a node on each pinned to one line."""
+    for i in range(5):
+        _write(repo / f"f{i}.md", _five_lines(i))
+    _commit(repo, "five files")
+    for i in range(5):
+        _premise(db, f"n{i}", f"claim {i}", line, line, source=f"f{i}.md")
+
+
+def _store_copied_to(repo, directory):
+    """The store of repo copied into directory; the copy's path."""
+    copy = directory / "reasons.db"
+    copy.write_bytes((repo / "reasons.db").read_bytes())
+    return str(copy)
+
+
+def _assert_absent_are_unresolved(db, absent, nodes):
+    """check-sources --retract exits 4, the nodes on absent files are unresolved
+    as absent, and every node is still IN."""
+    out, _, code = run_cli("check-sources", "--retract", db_path=db)
+    assert code == 4
+    assert "is absent from" in out
+    assert "no commit reachable from HEAD records its removal" in out
+    result = api.check_sources(retract=True, db_path=db)
+    assert result["broken"] == [] and result["went_out"] == []
+    assert [u["node_id"] for u in result["unresolved"]] == absent
+    assert all("is absent from" in u["why"] for u in result["unresolved"])
+    assert [_tv(db, nid) for nid in nodes] == ["IN"] * len(nodes)
+    return result
+
+
+class TestAbsentFile:
+    """Absence alone breaks nothing, however the root came to be trusted."""
+
+    FIVE = [f"n{i}" for i in range(5)]
+
+    @pytest.mark.parametrize("shared, line", [("}", 3), ("", 4), ("end", 5)],
+                             ids=["brace", "blank", "end"])
+    def test_a_root_trusted_by_one_shared_line_retracts_nothing(
+            self, repo, db, tmp_path_factory, shared, line):
+        _five_cited_files(repo, db, line)
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "f0.md", ["unrelated", shared, "more"])
+        copy = _store_copied_to(repo, elsewhere)
+        result = _assert_absent_are_unresolved(copy, self.FIVE[1:], self.FIVE)
+        assert [d["node_id"] for d in result["drifted"]] == ["n0"]
+
+    def test_a_root_trusted_by_a_copy_of_one_cited_file_retracts_nothing(
+            self, repo, db, tmp_path_factory):
+        _five_cited_files(repo, db, 2)
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "f0.md", _five_lines(0))
+        copy = _store_copied_to(repo, elsewhere)
+        _assert_absent_are_unresolved(copy, self.FIVE[1:], self.FIVE)
+
+    def test_a_root_trusted_by_an_empty_file_retracts_nothing(
+            self, repo, db, tmp_path_factory):
+        _write(repo / "__init__.py", [])
+        _write(repo / "a.py", ["a = 1"])
+        _write(repo / "b.py", ["b = 2"])
+        _commit(repo, "a package")
+        for nid, name in (("ni", "__init__.py"), ("na", "a.py"), ("nb", "b.py")):
+            _premise(db, nid, f"claim on {name}", source=name)
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "__init__.py", [])
+        copy = _store_copied_to(repo, elsewhere)
+        _assert_absent_are_unresolved(copy, ["na", "nb"], ["ni", "na", "nb"])
+
+    def test_a_store_copied_into_an_older_checkout_retracts_nothing(
+            self, repo, db, tmp_path_factory):
+        # f1.md to f4.md were added after the commit checked out: they were
+        # never removed, and HEAD does not descend from their pinned commit.
+        _write(repo / "f0.md", _five_lines(0))
+        _commit(repo, "the first file")
+        _five_cited_files(repo, db, 2)
+        old = tmp_path_factory.mktemp("older") / "checkout"
+        _git(repo, "clone", "-q", str(repo), str(old))
+        _git(old, "checkout", "-q", "HEAD~1")
+        assert not (old / "f1.md").exists()
+        copy = _store_copied_to(repo, old)
+        _assert_absent_are_unresolved(copy, self.FIVE[1:], self.FIVE)
+
+    def test_a_store_moved_to_another_directory_of_its_repository_retracts_nothing(
+            self, repo, db):
+        # The pinned commits are ancestors of HEAD, but they never held the
+        # files under this directory.
+        _five_cited_files(repo, db, 2)
+        (repo / "sub").mkdir()
+        _write(repo / "sub" / "f0.md", _five_lines(0))
+        copy = _store_copied_to(repo, repo / "sub")
+        _assert_absent_are_unresolved(copy, self.FIVE[1:], self.FIVE)
+
+    def test_a_file_removed_by_a_commit_after_the_pinned_commit_is_gone(self, repo, db):
+        _five_cited_files(repo, db, 2)
+        _write(repo / "later.md", ["a later commit"])
+        _commit(repo, "something else")
+        _git(repo, "rm", "-q", "f3.md")
+        _git(repo, "mv", "f4.md", "renamed.md")
+        _commit(repo, "remove one file, rename another")
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3
+        assert "f3.md is gone" in out and "f4.md is gone" in out
+        assert "Retracted n3" in out and "Retracted n4" in out
+        assert [_tv(db, nid) for nid in self.FIVE] == ["IN", "IN", "IN", "OUT", "OUT"]
+        assert [e["kind"] for e in _evidence(db, "n3")] == ["source_gone"]
+
+    def test_a_file_without_a_pinned_commit_removed_by_a_commit_is_gone(self, repo, db):
+        _write(repo / "notes.md", ["a note"])
+        _commit(repo, "notes")
+        _premise(db, "loose", "claim on the notes", source="notes.md")
+        _keep_root_trusted(repo, db)
+        assert "pinned_sha" not in _meta(db, "loose")
+        _git(repo, "rm", "-q", "notes.md")
+        _commit(repo, "remove the notes")
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["loose"] and result["unresolved"] == []
+        assert _evidence(db, "loose")[0]["kind"] == "source_gone"
+        assert _tv(db, "loose") == "OUT"
+
+    def test_a_file_deleted_in_the_working_tree_alone_is_unresolved(self, repo, db):
+        _strict_network(db)
+        _keep_root_trusted(repo, db)
+        nodes = ["strict", "cache", "parser-safe", "deploy-ok", "other"]
+        (repo / "guide.md").unlink()
+        _assert_absent_are_unresolved(db, ["cache", "strict"], nodes)
+        _git(repo, "rm", "-q", "--cached", "guide.md")  # staged, still in no commit
+        _assert_absent_are_unresolved(db, ["cache", "strict"], nodes)
+
+    def test_a_file_never_committed_is_unresolved_when_absent(self, repo, db):
+        _keep_root_trusted(repo, db)
+        _write(repo / "draft.md", ["a draft"])
+        _premise(db, "draft", "claim on the draft", source="draft.md")
+        (repo / "draft.md").unlink()
+        _assert_absent_are_unresolved(db, ["draft"], ["draft", "other"])
 
 
 class TestRootOutsideGit:
@@ -594,6 +761,12 @@ class TestRootOutsideGit:
         assert result["broken"] == [] and result["went_out"] == []
         assert sorted(u["node_id"] for u in result["unresolved"]) == ["loose", "other", "rule"]
         assert "agrees with the store" in result["unresolved"][0]["why"]
+
+    def test_an_absent_file_outside_git_is_unresolved(self, notes):
+        root, db = notes
+        (root / "o.md").unlink()
+        result = _assert_absent_are_unresolved(db, ["other"], ["rule", "loose", "dep", "other"])
+        assert result["checked"] == 3
 
     def test_a_drifted_text_found_twice_is_changed(self, notes):
         root, db = notes
@@ -796,6 +969,7 @@ class TestReview:
         _strict_network(db)
         _keep_root_trusted(repo, db)
         _git(repo, "rm", "-q", "guide.md")
+        _commit(repo, "remove guide.md")
         api.check_sources(retract=True, db_path=db)
         with pytest.raises(ValueError, match="not found"):
             api.review_source("strict", accept=True, reviewer="alice", db_path=db)

@@ -4040,7 +4040,9 @@ def main():
         help="Judge what nodes rest on in their source files; --retract breaks the broken",
         description="Judge the ground of IN nodes. A node breaks when the text of its "
                     "pinned lines is not at its lines and has not moved, or when its source "
-                    "file is gone from a trusted root. MOVED: git's line mapping from the "
+                    "file is gone from a trusted root: not there, and removed by a commit "
+                    "since the pinned commit (a file merely absent is UNRESOLVED). "
+                    "MOVED: git's line mapping from the "
                     "pinned commit to the working tree leaves the pinned lines unchanged at "
                     "other numbers; --retract re-pins them at HEAD when the file is as "
                     "committed. DRIFTED: the pinned commit cannot be read and the text "
