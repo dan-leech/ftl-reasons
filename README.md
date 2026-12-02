@@ -184,16 +184,25 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
-| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a `model_calls` key in its metadata, kept by every copy of the file), allow them again, or show both switches |
+| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a `model_calls` key in its own metadata; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level |
 
 ### Refusing model calls
 
-Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when either switch is set. They print the reason on stderr and exit with code 3; nothing is sent. Modes that call no model (`--dry-run`, `--no-llm`, `ask --no-synth`, `contradictions --accept`, reports and wikis without `--model`) keep working. The Python API raises `ModelCallsRefused` instead.
+Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when a switch refuses them. They print the reason on stderr and exit with code 3; nothing is sent. A command reads the key once, when it starts: a key set during a run by another process takes effect at the next command, and one set in the same process (through the API) ends the run with code 3. The Python API raises `ModelCallsRefused`, which derives from `BaseException` so that no `except Exception` handler swallows it.
+
+Modes that call no model keep working: `derive --dry-run` and `verify --dry-run`, `list-negative --no-llm`, `ask --no-synth` (without `--dual`), `contradictions --accept`, and `report`, `report-gated`, `build-wiki` without `--model`. The `--dry-run` of `review-beliefs`, `review-premises`, `repair`, `repair-premises`, `repair-smuggled` and the dry run of `classify-defeaters` (its default without `--apply`) do call a model (they only skip writing), so they are refused.
 
 | Switch | Effect |
 |--------|--------|
-| `REASONS_NO_MODEL` | Set to anything other than empty or `0`: refuses model calls in this environment, for every store |
-| `reasons model-calls refuse` | Refuses model calls on this store (SQLite or PostgreSQL domain) until `reasons model-calls allow` |
+| `REASONS_NO_MODEL` | Set to anything other than empty or `0`: refuses every model call in this environment, embeddings included, for every store |
+| `reasons model-calls refuse` | Sets the store's key to `refuse`: every model call on this store is refused, embeddings included, until `reasons model-calls allow` |
+| `reasons model-calls refuse --except-embeddings` | Sets the key to `refuse-language-models`: language-model calls are refused, embedding calls go to their configured endpoint |
+
+Any other value of the key refuses every model call; `status` prints it and says it is not a known level. Only a missing key allows.
+
+The key is written by one statement of its own, so a write by another process that loaded the store earlier does not undo it, and is then checkpointed into the main database file. A copy of the main `.db` file carries the key once the command has reported it written; a copy taken with its `-wal` and `-shm` files beside it always does. When another connection holds the store and keeps the key from reaching the main file, `model-calls refuse` or `allow` says so on stderr and exits with code 4. `export` writes the level into its metadata, and `import-json` sets it on a store that has no key of its own (a store's own key is kept). `init --force` makes a new store, without the key.
+
+Limits: a version of `reasons` older than this feature ignores the key. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
 
 ## Tests
 
