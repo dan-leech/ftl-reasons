@@ -2818,6 +2818,55 @@ def check_stale(
         }
 
 
+def _repo_paths(repos: dict[str, str] | None, net) -> dict[str, Path] | None:
+    repo_paths = repos
+    if repo_paths is None and net.repos:
+        repo_paths = net.repos
+    if repo_paths:
+        repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+    return repo_paths
+
+
+def check_sources(
+    node_id: str | None = None,
+    repo: str | None = None,
+    retract: bool = False,
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Judge what IN nodes rest on in their source files; with retract, break the broken.
+
+    A node's ground is broken when the text of its pinned lines no longer
+    stands there and has not moved, or when its source file, once read, is
+    gone from a root that exists. Text that moved (unique in the file at the
+    pinned commit and now) is listed under "moved" and, with retract and a
+    file as committed, re-pinned at HEAD ("repinned"). A source whose root
+    cannot be resolved is listed under "unresolved" and never broken. A node
+    with only a whole-file hash is listed under "file_changed", never broken.
+
+    With retract, each broken node is retracted with metadata
+    ``source_break`` (evidence, commit seen, break id) and a retraction
+    token; dependents fall or rise by the normal cascade ("went_out",
+    "went_in"). Without it nothing is written.
+
+    Returns: {"broken", "moved", "unresolved", "file_changed": list[dict],
+              "checked": int, "repinned": list[dict], "went_out": list[str],
+              "went_in": list[str]}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("check_sources is not supported with PostgreSQL")
+    from .source_break import check_sources as _check
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=retract) as net:
+        if node_id is not None and node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        return _check(net, repos=_repo_paths(repos, net), db_dir=db_dir,
+                      node_ids=[node_id] if node_id is not None else None,
+                      repo=repo, retract=retract)
+
+
 def check_integrity(db_path: str = DEFAULT_DB) -> dict:
     """Verify Merkle hashes for all nodes and justifications.
 

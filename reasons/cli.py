@@ -1194,6 +1194,69 @@ def cmd_check_stale(args):
         sys.exit(1)
 
 
+def cmd_check_sources(args):
+    _require_sqlite(args, "check-sources")
+    try:
+        result = api.check_sources(node_id=args.node, repo=args.repo,
+                                   retract=args.retract, db_path=args.db)
+    except KeyError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.format == "json":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        from .source_break import describe
+        repinned = {p["node_id"]: p for p in result["repinned"]}
+        for v in result["broken"]:
+            print(f"  BROKEN  {v['node_id']}")
+            for e in v["evidence"]:
+                print(f"          {describe(e)}")
+        for v in result["moved"]:
+            if v["node_id"] in repinned:
+                done = f"re-pinned at {v['head'][:12]}"
+            elif not v["committed"]:
+                done = "not re-pinned: the file differs from HEAD"
+            else:
+                done = "text unchanged; --retract re-pins"
+            print(f"  MOVED   {v['node_id']}  {v['source']} lines "
+                  f"{v['old_lines']} -> {v['new_lines']} ({done})")
+            if v["node_id"] in repinned:
+                print(f"          new pin: {_pin_command(repinned[v['node_id']])}")
+        by_why = {}
+        for v in result["unresolved"]:
+            by_why.setdefault(v["why"], []).append(v["node_id"])
+        for why, ids in sorted(by_why.items()):
+            shown = ", ".join(ids[:5]) + (f", ... ({len(ids)} in all)" if len(ids) > 5 else "")
+            print(f"  UNRESOLVED  {why}: {shown}")
+        for v in result["file_changed"]:
+            print(f"  CHANGED {v['node_id']}  {v['source']} (whole file; no pinned lines "
+                  "to judge, not broken)")
+        if args.retract:
+            broken = {v["node_id"] for v in result["broken"]}
+            for nid in sorted(broken):
+                print(f"Retracted {nid}")
+            for nid in result["went_out"]:
+                if nid not in broken:
+                    print(f"  [-] {nid}")
+            for nid in result["went_in"]:
+                print(f"  [+] {nid}")
+        kinds = [e["kind"] for v in result["broken"] for e in v["evidence"][:1]]
+        print(f"{result['checked']} checked: {len(result['broken'])} broken "
+              f"({kinds.count('pinned_text_changed')} pinned text changed, "
+              f"{kinds.count('source_gone')} gone), {len(result['moved'])} moved, "
+              f"{len(result['unresolved'])} unresolved, {len(result['file_changed'])} "
+              "changed (whole file)")
+        if result["unresolved"]:
+            print("Unresolved sources are never broken: register their repository "
+                  "(reasons add-repo NAME PATH), or narrow the check with --repo.")
+        if result["broken"] and not args.retract:
+            print("Run 'reasons check-sources --retract' to retract the broken; "
+                  "'reasons review-source ID' shows one and brings it back.")
+    if result["unresolved"] or (result["broken"] and not args.retract):
+        sys.exit(1)
+
+
 def cmd_check_integrity(args):
     _require_sqlite(args, "check-integrity")
     result = api.check_integrity(db_path=args.db)
@@ -3733,6 +3796,29 @@ def main():
     p.add_argument("--git", action="store_true",
                    help="Use git commit SHA for faster staleness detection")
 
+    # check-sources
+    p = sub.add_parser(
+        "check-sources",
+        help="Judge what nodes rest on in their source files; --retract breaks the broken",
+        description="Judge the ground of IN nodes. The text of its pinned lines changed "
+                    "(not standing there, and not moved), or its source file gone from "
+                    "a root that exists, breaks a node. Text moved when it stood once in "
+                    "the file at the pinned commit and stands once now, at other lines; "
+                    "--retract re-pins it at HEAD when the file is as committed. A source "
+                    "whose repository is not registered, or whose registered path is "
+                    "missing or not a git repository, is UNRESOLVED and never broken. A "
+                    "node without pinned lines is reported when its whole file "
+                    "changed, never broken. Report only unless --retract. Exits 1 on an "
+                    "unresolved source, and on a broken one without --retract.")
+    p.add_argument("--retract", action="store_true",
+                   help="Retract each node whose ground is broken, recording the evidence; "
+                        "dependents follow by the cascade")
+    p.add_argument("--node", metavar="ID", help="Judge only this node")
+    p.add_argument("--repo", metavar="NAME",
+                   help="Judge only nodes whose source is in this registered repository")
+    p.add_argument("--format", choices=["text", "json"], default="text",
+                   help="Output format (default: text)")
+
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")
 
@@ -4211,6 +4297,7 @@ def main():
         "export-card": cmd_export_card,
         "hash-sources": cmd_hash_sources,
         "check-stale": cmd_check_stale,
+        "check-sources": cmd_check_sources,
         "check-integrity": cmd_check_integrity,
         "backfill-hashes": cmd_backfill_hashes,
         "pin-sources": cmd_pin_sources,
