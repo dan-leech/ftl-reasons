@@ -1332,3 +1332,564 @@ class TestNamespaceAddJustification:
         pg_api.assert_node("ns1:b")
         result = pg_api.add_justification("b", sl="a", namespace="ns1")
         assert result["new_truth_value"] == "IN"
+
+
+class TestPropagationFollowsTheDefinition:
+    """A node with no justification is IN unless retracted; a derived node
+    is IN where some justification has all antecedents IN and every outlist
+    node OUT. The same minimal cases as in tests/test_network.py."""
+
+    def test_node_changed_earlier_in_a_pass_is_evaluated_again(self, pg_api):
+        """x is reached from p before a is restored (a is two hops from p)."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("q", "Q")
+        pg_api.add_node("b", "B", sl="p")
+        pg_api.add_node("a", "A", sl="b")
+        pg_api.add_node("x", "X", sl="a")
+        pg_api.add_justification("x", sl="q", unless="p")
+        pg_api.retract_node("p")
+        pg_api.assert_node("p")
+        assert pg_api.show_node("a")["truth_value"] == "IN"
+        assert pg_api.show_node("x")["truth_value"] == "IN"
+
+    def test_justification_added_to_a_retracted_node_ends_the_retraction(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("d")
+        pg_api.add_justification("d", sl="p")
+        pg_api.retract_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+
+    def test_assert_leaves_a_derived_node_to_its_justifications(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("p")
+        pg_api.assert_node("d")
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+        pg_api.propagate()
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+
+
+class TestRetractedNodeUnderJustificationEdits:
+    """A retracted node is OUT until a new reason or an assert ends the
+    retraction; editing its justifications never leaves it IN and marked."""
+
+    def test_added_justification_ends_the_retraction(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("d")
+        result = pg_api.add_justification("d", sl="p")
+        assert result["new_truth_value"] == "IN"
+        node = pg_api.show_node("d")
+        assert "_retracted" not in node["metadata"]
+        assert node["retracted_at"] == ""
+        pg_api.retract_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+        pg_api.assert_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "IN"
+
+    def test_removed_justification_keeps_the_retraction(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("q", "Q")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.add_justification("d", sl="q")
+        pg_api.retract_node("d")
+        result = pg_api.remove_justification("d", 0)
+        assert result["new_truth_value"] == "OUT"
+        node = pg_api.show_node("d")
+        assert node["truth_value"] == "OUT"
+        assert node["metadata"].get("_retracted") is True
+        pg_api.assert_node("d")
+        assert pg_api.show_node("d")["truth_value"] == "IN"
+
+    def test_supersede_keeps_a_retracted_premise_out(self, pg_api):
+        pg_api.add_node("old", "Old")
+        pg_api.add_node("new", "New")
+        pg_api.retract_node("new")
+        pg_api.retract_node("old")
+        pg_api.supersede("old", "new")
+        assert pg_api.show_node("old")["truth_value"] == "OUT"
+
+    def test_convert_to_premise_ends_the_retraction(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("d")
+        result = pg_api.convert_to_premise("d")
+        assert result["truth_value"] == "IN"
+        node = pg_api.show_node("d")
+        assert node["truth_value"] == "IN"
+        assert "_retracted" not in node["metadata"]
+
+    def test_marked_node_stored_in_is_read_as_not_retracted(self, pg_api):
+        """A node stored IN with the retraction mark (left by an earlier
+        version) is read as not retracted, as the SQLite store loads it: it
+        keeps its value and follows its justifications from then on."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.add_node("e", "E", sl="d")
+        with pg_api.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE rms_nodes SET metadata = metadata || '{\"_retracted\": true}', "
+                "retracted_at = now() WHERE id = 'd' AND domain_id = %s",
+                (pg_api.domain_id,),
+            )
+        pg_api.conn.commit()
+        assert pg_api.propagate()["changed"] == []
+        node = pg_api.show_node("d")
+        assert node["truth_value"] == "IN"
+        assert "_retracted" not in node["metadata"]
+        pg_api.retract_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+        assert pg_api.show_node("e")["truth_value"] == "OUT"
+
+
+class TestAssertDerivedNode:
+    """assert ends a retraction; a derived node then follows its
+    justifications instead of being forced IN."""
+
+    def test_assert_derived_node_with_failing_justification_stays_out(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("p")
+        result = pg_api.assert_node("d")
+        assert result["changed"] == []
+        assert result["truth_value"] == "OUT"
+        assert pg_api.show_node("d")["truth_value"] == "OUT"
+        assert pg_api.propagate()["changed"] == []
+        pg_api.assert_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "IN"
+
+    def test_assert_retracted_derived_node_clears_the_retraction(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.retract_node("p")
+        pg_api.retract_node("d")
+        pg_api.assert_node("d")
+        node = pg_api.show_node("d")
+        assert "_retracted" not in node["metadata"]
+        assert node["retracted_at"] == ""
+        assert node["truth_value"] == "OUT"
+        pg_api.assert_node("p")
+        assert pg_api.show_node("d")["truth_value"] == "IN"
+
+    def test_what_if_assert_simulates_the_same_assert(self, pg_api):
+        """d: p, e: d. Retract p: asserting d leaves it OUT, so the
+        simulation restores nothing."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("d", "D", sl="p")
+        pg_api.add_node("e", "E", sl="d")
+        pg_api.retract_node("p")
+        result = pg_api.what_if_assert("d")
+        assert result["restored"] == []
+        assert result["total_affected"] == 0
+
+
+class TestRefusals:
+    """The refusals of the in-memory network's commands."""
+
+    def test_add_node_refuses_its_own_outlist(self, pg_api):
+        pg_api.add_node("p", "P")
+        with pytest.raises(ValueError, match="own justification"):
+            pg_api.add_node("a", "A", sl="p", unless="a")
+
+    def test_add_justification_refuses_its_own_outlist(self, pg_api):
+        pg_api.add_node("p", "P")
+        pg_api.add_node("a", "A", sl="p")
+        with pytest.raises(ValueError, match="own justification"):
+            pg_api.add_justification("a", sl="p", unless="a")
+        pg_api.conn.rollback()
+        assert len(pg_api.show_node("a")["justifications"]) == 1
+
+    def test_supersede_refuses_a_node_superseding_itself(self, pg_api):
+        pg_api.add_node("a", "A")
+        with pytest.raises(ValueError, match="itself"):
+            pg_api.supersede("a", "a")
+
+
+class TestCyclesThroughAnOutlist:
+    """A cycle through an outlist keeps a consistent labelling where one
+    exists; one with none is left OUT, marked and reported."""
+
+    def _cycle(self, pg_api, b_unless_a):
+        """p; a: (p unless b); b: (p unless a) or b: (a)."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("a", "A", sl="p")
+        if b_unless_a:
+            pg_api.add_node("b", "B", sl="p", unless="a")
+        else:
+            pg_api.add_node("b", "B", sl="a")
+        pg_api.add_justification("a", sl="p", unless="b")
+        return pg_api.remove_justification("a", 0)
+
+    def test_even_cycle_keeps_a_consistent_labelling(self, pg_api):
+        result = self._cycle(pg_api, b_unless_a=True)
+        assert "unsettled" not in result
+        values = lambda: (pg_api.show_node("a")["truth_value"],  # noqa: E731
+                          pg_api.show_node("b")["truth_value"])
+        assert values() == ("IN", "OUT")
+        pg_api.retract_node("a")
+        assert values() == ("OUT", "IN")
+        result = pg_api.assert_node("a")
+        assert values() == ("OUT", "IN")
+        assert "unsettled" not in result
+
+    def test_odd_cycle_is_left_out_and_reported(self, pg_api):
+        result = self._cycle(pg_api, b_unless_a=False)
+        assert result["unsettled"] == [["a", "b"]]
+        for nid in ("a", "b"):
+            node = pg_api.show_node(nid)
+            assert node["truth_value"] == "OUT"
+            assert node["metadata"].get("_unsettled") is True
+        assert any(e["action"] == "warn" and "no consistent value for a, b" in e["value"]
+                   for e in pg_api.get_log()["entries"])
+        result = pg_api.convert_to_premise("b")
+        assert "unsettled" not in result
+        assert pg_api.show_node("a")["truth_value"] == "OUT"
+        assert pg_api.show_node("b")["truth_value"] == "IN"
+        assert "_unsettled" not in pg_api.show_node("a")["metadata"]
+
+    def test_challenge_defend_cycle_reaches_its_one_labelling(self, pg_api):
+        pg_api.add_node("n0", "t")
+        pg_api.challenge("n0", "why", challenge_id="c1")
+        pg_api.add_node("n2", "t")
+        pg_api.defend("n0", "c1", "because", defense_id="d7")
+        result = pg_api.add_justification("d7", sl="n2,n0,c1")
+        values = {n: pg_api.show_node(n)["truth_value"] for n in ("n0", "c1", "d7")}
+        assert values == {"n0": "OUT", "c1": "IN", "d7": "OUT"}
+        assert "unsettled" not in result
+        assert pg_api.propagate()["changed"] == []
+
+
+class TestImportJsonRoundTrip:
+    """Export and import into another domain keep retractions and a
+    consistent labelling of a cycle, as the SQLite import does."""
+
+    @pytest.fixture
+    def round_trip(self, pg_api):
+        import uuid
+
+        from reasons.pg import PgApi
+
+        domains = []
+
+        def run():
+            data = pg_api.export_network()
+            back = PgApi(pg_api.conn, str(uuid.uuid4()))
+            domains.append(back.domain_id)
+            back.init_db()
+            result = back.import_json(data)
+            nodes = {n["id"]: n for n in back.list_nodes()["nodes"]}
+            return result, {n: back.show_node(n) for n in nodes}
+
+        yield run
+        pg_api.conn.rollback()
+        with pg_api.conn.cursor() as cur:
+            for domain_id in domains:
+                for table in ("rms_propagation_log", "rms_justifications",
+                              "rms_nogoods", "rms_network_meta", "rms_nodes"):
+                    cur.execute(f"DELETE FROM {table} WHERE domain_id = %s", (domain_id,))
+        pg_api.conn.commit()
+
+    def test_retracted_node_on_a_cycle_stays_retracted(self, pg_api, round_trip):
+        """b: (p) or (a); a: (b); retract a."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("b", "B", sl="p")
+        pg_api.add_node("a", "A", sl="b")
+        pg_api.add_justification("b", sl="a")
+        pg_api.retract_node("a")
+        _, back = round_trip()
+        assert back["a"]["truth_value"] == "OUT"
+        assert back["a"]["metadata"].get("_retracted") is True
+        assert back["b"]["truth_value"] == "IN"
+
+    def test_retracted_node_whose_justifications_fail_stays_retracted(self, pg_api, round_trip):
+        """d: (p unless q); retract d. Import adds d OUT by its
+        justification; it must still be retracted, or retracting q would
+        bring it IN."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("q", "Q")
+        pg_api.add_node("d", "D", sl="p", unless="q")
+        pg_api.retract_node("d")
+        _, back = round_trip()
+        assert back["d"]["metadata"].get("_retracted") is True
+        assert back["d"]["truth_value"] == "OUT"
+
+    def test_cycle_that_supports_itself(self, pg_api, round_trip):
+        """a: (p) or (b); b: (a); p retracted: a and b hold each other IN."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("a", "A", sl="p")
+        pg_api.add_node("b", "B", sl="a")
+        pg_api.add_justification("a", sl="b")
+        pg_api.retract_node("p")
+        _, back = round_trip()
+        assert {n: x["truth_value"] for n, x in back.items()} == {"p": "OUT", "a": "IN", "b": "IN"}
+        assert "_retracted" not in back["a"]["metadata"]
+
+    def test_even_cycle_through_outlists_keeps_its_choice(self, pg_api, round_trip):
+        """x: (p unless y); y: (p unless x); the export holds x IN, y OUT."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("x", "X", sl="p")
+        pg_api.add_node("y", "Y", sl="p", unless="x")
+        pg_api.add_justification("x", sl="p", unless="y")
+        pg_api.remove_justification("x", 0)
+        _, back = round_trip()
+        assert {n: x["truth_value"] for n, x in back.items()} == {"p": "IN", "x": "IN", "y": "OUT"}
+        assert not any(x["metadata"].get("_retracted") for x in back.values())
+
+    def test_store_with_a_node_in_its_own_outlist_round_trips(self, pg_api, round_trip):
+        """A store may hold a node in its own outlist (written by an older
+        version, which accepted it). Its export must import, not raise."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("a", "A")
+        with pg_api.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO rms_justifications (node_id, domain_id, type, antecedents, outlist, label) "
+                "VALUES ('a', %s, 'SL', '[\"p\"]', '[\"a\"]', '')", (pg_api.domain_id,))
+        pg_api.conn.commit()
+        result, back = round_trip()
+        assert result["nodes_imported"] == 2
+        assert back["a"]["justifications"]
+
+
+class TestSetMetadata:
+
+    def test_set_metadata_keeps_the_other_keys(self, pg_api):
+        pg_api.add_node("a", "A", access_tags=["billing"])
+        assert pg_api.set_metadata("a", "owner", "ops") == {"node_id": "a", "key": "owner"}
+        metadata = pg_api.show_node("a")["metadata"]
+        assert metadata["owner"] == "ops"
+        assert metadata["access_tags"] == ["billing"]
+
+    def test_set_metadata_not_found(self, pg_api):
+        with pytest.raises(KeyError):
+            pg_api.set_metadata("ghost", "owner", "ops")
+
+
+class TestConcurrentWriters:
+    """A second connection to the same domain acts while an operation has
+    read the nodes it propagates through and not yet written them."""
+
+    # Both connections give up a lock wait after this long, so a test that
+    # fails on a lock fails with LockNotAvailable instead of hanging.
+    LOCK_TIMEOUT = "5s"
+
+    @classmethod
+    def _during_write(cls, pg_api, action):
+        """Run action on another connection while pg_api's next operation
+        is about to write back what it propagated. Waits until action has
+        finished or is blocked on a lock, then lets the operation write.
+        Returns the patched write and a dict that receives the thread
+        ("thread", to be joined after the operation) and the exception
+        action raised ("error")."""
+        import os
+        import threading
+        import time
+
+        import psycopg
+
+        import reasons.pg as pg
+
+        original = pg._StoredNodes.write
+        state = {}
+
+        def act(other):
+            try:
+                action(other)
+            except Exception as exc:  # the test asserts that there is none
+                state["error"] = exc
+            finally:
+                other.close()
+
+        def write(store):
+            if "thread" not in state and store.cur.connection is pg_api.conn:
+                other = pg.PgApi(os.environ["DATABASE_URL"], pg_api.domain_id)
+                other.conn.execute(f"SET lock_timeout = '{cls.LOCK_TIMEOUT}'")
+                other.conn.commit()
+                pid = other.conn.info.backend_pid
+                thread = threading.Thread(target=act, args=(other,))
+                state["thread"] = thread
+                thread.start()
+                with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as watch:
+                    for _ in range(500):
+                        thread.join(0.01)
+                        if not thread.is_alive():
+                            break
+                        waiting = watch.execute(
+                            "SELECT 1 FROM pg_stat_activity WHERE pid = %s "
+                            "AND wait_event_type = 'Lock'", (pid,)).fetchone()
+                        if waiting:
+                            time.sleep(0.05)
+                            break
+            return original(store)
+
+        return write, state
+
+    def _run(self, pg_api, monkeypatch, action, operation):
+        import reasons.pg as pg
+
+        pg_api.conn.execute(f"SET lock_timeout = '{self.LOCK_TIMEOUT}'")
+        pg_api.conn.commit()
+        write, state = self._during_write(pg_api, action)
+        monkeypatch.setattr(pg._StoredNodes, "write", write)
+        try:
+            operation()
+        finally:
+            monkeypatch.undo()
+            if "thread" in state:
+                state["thread"].join(10)
+        assert "thread" in state, "the operation wrote nothing back"
+        assert not state["thread"].is_alive()
+        assert "error" not in state, f"the other connection failed: {state['error']!r}"
+
+    def test_metadata_set_meanwhile_on_a_propagated_node_is_kept(self, pg_api, monkeypatch):
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B", sl="a")
+        self._run(pg_api, monkeypatch,
+                  lambda other: other.set_metadata("b", "note", "kept"),
+                  lambda: pg_api.retract_node("a"))
+        node = pg_api.show_node("b")
+        assert node["truth_value"] == "OUT"
+        assert node["metadata"].get("note") == "kept"
+
+    def test_two_retracts_leave_the_definition(self, pg_api, monkeypatch):
+        """c: (a) or (b). One connection retracts a, the other b."""
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B")
+        pg_api.add_node("c", "C", sl="a")
+        pg_api.add_justification("c", sl="b")
+        self._run(pg_api, monkeypatch,
+                  lambda other: other.retract_node("b"),
+                  lambda: pg_api.retract_node("a"))
+        values = {n: pg_api.show_node(n)["truth_value"] for n in ("a", "b", "c")}
+        assert values == {"a": "OUT", "b": "OUT", "c": "OUT"}
+
+    def test_sync_agent_meanwhile_takes_the_lock_before_it_writes(self, pg_api, monkeypatch):
+        """One connection retracts ag:active, which takes ag:c1 OUT; the
+        other syncs the agent with a new text for c1 and a new c2. If the
+        sync writes c1's row before it waits for the domain's lock, the
+        retract then waits for that row while the sync waits for the
+        lock, and PostgreSQL aborts one of them as a deadlock."""
+        def claim(claim_id, text):
+            return {"id": claim_id, "text": text, "is_out": False, "source": "",
+                    "source_hash": "", "date": "", "metadata": {},
+                    "raw_justifications": []}
+
+        pg_api.sync_agent("ag", [claim("c1", "one")], [])
+        self._run(pg_api, monkeypatch,
+                  lambda other: other.sync_agent(
+                      "ag", [claim("c1", "one changed"), claim("c2", "two")], []),
+                  lambda: pg_api.retract_node("ag:active"))
+        nodes = {n: pg_api.show_node(n) for n in ("ag:active", "ag:c1", "ag:c2")}
+        assert nodes["ag:c1"]["text"] == "one changed"
+        assert {n: x["truth_value"] for n, x in nodes.items()} == {
+            "ag:active": "OUT", "ag:c1": "OUT", "ag:c2": "OUT"}
+
+
+class TestRefusalReleasesTheLock:
+    """A method that refuses after it has taken the domain's lock rolls its
+    transaction back. A PgApi used directly (not through api._pg_dispatch,
+    whose context manager rolls back and closes) must not keep the lock."""
+
+    def test_refused_justification_lets_another_connection_write(self, pg_api):
+        import os
+
+        from reasons.pg import PgApi
+
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B", sl="a")
+        with pytest.raises(ValueError):
+            pg_api.add_justification("b", sl="a", unless="b")
+        other = PgApi(os.environ["DATABASE_URL"], pg_api.domain_id)
+        try:
+            other.conn.execute("SET lock_timeout = '2s'")
+            other.conn.commit()
+            other.retract_node("a")
+        finally:
+            other.conn.rollback()
+            other.close()
+        assert pg_api.show_node("b")["truth_value"] == "OUT"
+
+    @pytest.mark.parametrize("call, error", [
+        (lambda api: api.add_node("a", "A again"), ValueError),
+        (lambda api: api.add_justification("b", sl="a", unless="b"), ValueError),
+        (lambda api: api.retract_node("ghost"), KeyError),
+        (lambda api: api.assert_node("ghost"), KeyError),
+        (lambda api: api.challenge("ghost", "why"), KeyError),
+        (lambda api: api.defend("a", "ghost", "because"), KeyError),
+        (lambda api: api.remove_justification("a", 0), ValueError),
+        (lambda api: api.set_metadata("ghost", "note", "x"), KeyError),
+        (lambda api: api.convert_to_premise("ghost"), KeyError),
+        (lambda api: api.supersede("a", "a"), ValueError),
+        (lambda api: api.summarize("s", "S", ["ghost"]), KeyError),
+        (lambda api: api.add_nogood(["a", "ghost"]), KeyError),
+    ], ids=["add_node", "add_justification", "retract_node", "assert_node",
+            "challenge", "defend", "remove_justification", "set_metadata",
+            "convert_to_premise", "supersede", "summarize", "add_nogood"])
+    def test_refusal_ends_the_transaction(self, pg_api, call, error):
+        import os
+
+        import psycopg
+
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B", sl="a")
+        with pytest.raises(error):
+            call(pg_api)
+        status = pg_api.conn.info.transaction_status
+        with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as other:
+            free = other.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
+                (pg_api.domain_id,)).fetchone()[0]
+        assert (status.name, free) == ("IDLE", True)
+
+
+class TestSchema:
+
+    def test_unsettled_marks_have_a_partial_index(self, pg_api):
+        """Operations look up the nodes marked unsettled; without an index
+        that is a scan of the whole domain. init_db creates it, also in a
+        database made before it existed."""
+        with pg_api.conn.cursor() as cur:
+            cur.execute("DROP INDEX IF EXISTS idx_rms_nodes_unsettled")
+        pg_api.conn.commit()
+        pg_api.init_db()
+        with pg_api.conn.cursor() as cur:
+            cur.execute(
+                "SELECT indexdef FROM pg_indexes WHERE tablename = 'rms_nodes' "
+                "AND indexname = 'idx_rms_nodes_unsettled'")
+            row = cur.fetchone()
+        pg_api.conn.rollback()
+        assert row is not None
+        assert "_unsettled" in row[0]
+
+
+class TestWriteBack:
+
+    def test_propagation_leaves_fields_it_did_not_change(self, pg_api):
+        """retract a changes b's value only; b's updated_at keeps its
+        stored precision."""
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B", sl="a")
+        with pg_api.conn.cursor() as cur:
+            cur.execute(
+                "UPDATE rms_nodes SET updated_at = '2024-05-05T10:11:12.345678+00:00' "
+                "WHERE id = 'b' AND domain_id = %s", (pg_api.domain_id,))
+            pg_api.conn.commit()
+            pg_api.retract_node("a")
+            cur.execute("SELECT truth_value, updated_at FROM rms_nodes "
+                        "WHERE id = 'b' AND domain_id = %s", (pg_api.domain_id,))
+            value, updated_at = cur.fetchone()
+        pg_api.conn.rollback()
+        assert value == "OUT"
+        assert updated_at.microsecond == 345678
+
+
+class TestNogoodCulprit:
+
+    def test_tied_culprits_are_taken_in_id_order(self, pg_api):
+        """Six premises equally entrenched, each holding one node of the
+        nogood: the in-memory network retracts the first by id."""
+        for i in (4, 2, 6, 1, 5, 3):
+            pg_api.add_node(f"p{i}", "P")
+            pg_api.add_node(f"x{i}", "X", sl=f"p{i}")
+        result = pg_api.add_nogood([f"x{i}" for i in range(1, 7)])
+        assert result["backtracked_to"] == "p1"

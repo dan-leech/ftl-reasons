@@ -9,8 +9,12 @@ Requires psycopg v3: pip install 'psycopg[binary]>=3.1'
 import json
 import re
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import combinations
+
+from . import Justification, Node
+from .network import Network
 
 try:
     import psycopg
@@ -83,6 +87,7 @@ CREATE INDEX IF NOT EXISTS idx_rms_log_domain ON rms_propagation_log(domain_id);
 CREATE INDEX IF NOT EXISTS idx_rms_nodes_fts ON rms_nodes USING gin(to_tsvector('english', text));
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_antecedents ON rms_justifications USING gin(antecedents);
 CREATE INDEX IF NOT EXISTS idx_rms_justifications_outlist ON rms_justifications USING gin(outlist);
+CREATE INDEX IF NOT EXISTS idx_rms_nodes_unsettled ON rms_nodes(domain_id) WHERE metadata ? '_unsettled';
 """
 
 
@@ -92,6 +97,245 @@ def _require_psycopg():
             "psycopg is required for PostgreSQL support. "
             "Install it with: pip install 'psycopg[binary]>=3.1'"
         )
+
+
+def _timestamp(value):
+    return value.isoformat(timespec="seconds") if value else ""
+
+
+class _Dependents(set):
+    """A node's dependents, read from the store when first used (only the
+    nodes whose change is propagated need them); iterating them asks the
+    store to read them all with the next node it reads, so a propagation
+    reads in batches."""
+
+    def __init__(self, store, node_id, ids=None):
+        super().__init__(ids or ())
+        self._store = store
+        self._node_id = node_id
+        self._read = ids is not None
+
+    def _ensure(self):
+        if not self._read:
+            self._read = True
+            set.update(self, self._store.dependents_of(self._node_id))
+
+    def __iter__(self):
+        self._ensure()
+        self._store.want(set.__iter__(self))
+        return set.__iter__(self)
+
+    def __len__(self):
+        self._ensure()
+        return set.__len__(self)
+
+    def __bool__(self):
+        return len(self) > 0
+
+    def __contains__(self, node_id):
+        self._ensure()
+        return set.__contains__(self, node_id)
+
+
+class _StoredNodes:
+    """The nodes of one domain as the in-memory network sees them, read
+    from PostgreSQL when the network first asks for one, and the changes
+    the network makes to them, written back by write().
+
+    A node stored IN with the retraction mark, written by an earlier
+    version, is read as not retracted, as the SQLite store loads it.
+    """
+
+    def __init__(self, cur, domain_id):
+        self.cur = cur
+        self.domain_id = domain_id
+        self.loaded: dict[str, Node] = {}
+        self.stored: dict[str, tuple] = {}  # id -> the fields write() may change, as read
+        self.absent: set[str] = set()
+        self.wanted: set[str] = set()
+        self.complete = False
+
+    def want(self, ids):
+        self.wanted.update(i for i in ids if i not in self.loaded)
+
+    def _read(self, ids=None):
+        """Read the given nodes, with every node wanted so far; all nodes
+        where ids is None."""
+        pid = self.domain_id
+        if ids is None:
+            where, params = "", ()
+        else:
+            ids = {i for i in (*ids, *self.wanted)
+                   if i not in self.loaded and i not in self.absent}
+            if not ids:
+                return
+            where, params = " AND id = ANY(%s)", (list(ids),)
+        self.wanted.clear()
+        self.cur.execute(
+            "SELECT id, text, truth_value, metadata, retracted_at, updated_at, "
+            "source, source_hash FROM rms_nodes WHERE domain_id = %s" + where, (pid, *params))
+        rows = self.cur.fetchall()
+        new = {}
+        for nid, text, tv, meta, retracted_at, updated_at, source, source_hash in rows:
+            if nid in self.loaded:
+                continue
+            if isinstance(meta, str):
+                meta = json.loads(meta)
+            meta = meta or {}
+            node = Node(id=nid, text=text, truth_value=tv, metadata=meta,
+                        source=source or "", source_hash=source_hash or "",
+                        retracted_at=_timestamp(retracted_at),
+                        updated_at=_timestamp(updated_at))
+            self.stored[nid] = (tv, json.loads(json.dumps(meta)),
+                                node.retracted_at, node.updated_at)
+            if node.truth_value == "IN" and node.metadata.pop("_retracted", None):
+                node.retracted_at = ""
+            new[nid] = node
+        if ids is not None:
+            self.absent.update(ids - new.keys())
+        if not new:
+            return
+        names = list(new)
+        self.cur.execute(
+            "SELECT node_id, type, antecedents, outlist, label FROM rms_justifications "
+            "WHERE domain_id = %s" + ("" if ids is None else " AND node_id = ANY(%s)")
+            + " ORDER BY id", (pid,) if ids is None else (pid, names))
+        justification_rows = self.cur.fetchall()
+        dependents = {nid: set() for nid in new}
+        for nid, jtype, ants, outs, label in justification_rows:
+            if isinstance(ants, str):
+                ants = json.loads(ants)
+            if isinstance(outs, str):
+                outs = json.loads(outs)
+            if nid in new:
+                new[nid].justifications.append(
+                    Justification(type=jtype, antecedents=list(ants), outlist=list(outs),
+                                  label=label or ""))
+                self.want((*ants, *outs))
+            if ids is None:
+                for ref in (*ants, *outs):
+                    if ref in dependents:
+                        dependents[ref].add(nid)
+        for nid, node in new.items():
+            node.dependents = _Dependents(self, nid, dependents[nid] if ids is None else None)
+            self.loaded[nid] = node
+        if ids is None:
+            self.complete = True
+            self.wanted.clear()
+
+    def dependents_of(self, node_id):
+        """The nodes whose justifications name node_id."""
+        self.cur.execute(
+            "SELECT DISTINCT node_id FROM rms_justifications "
+            "WHERE domain_id = %s AND (antecedents ? %s OR outlist ? %s)",
+            (self.domain_id, node_id, node_id))
+        return {row[0] for row in self.cur.fetchall()}
+
+    def __getitem__(self, node_id):
+        if node_id not in self.loaded:
+            self._read([node_id])
+        return self.loaded[node_id]
+
+    def __contains__(self, node_id):
+        if node_id not in self.loaded and node_id not in self.absent:
+            self._read([node_id])
+        return node_id in self.loaded
+
+    def get(self, node_id, default=None):
+        return self[node_id] if node_id in self else default
+
+    def _all(self):
+        if not self.complete:
+            self._read()
+        return self.loaded
+
+    def __iter__(self):
+        return iter(self._all())
+
+    def __len__(self):
+        return len(self._all())
+
+    def items(self):
+        return self._all().items()
+
+    def values(self):
+        return self._all().values()
+
+    def keys(self):
+        return self._all().keys()
+
+    def write(self):
+        """Write back what the network changed in each node: its value, the
+        metadata keys it set or removed (each by itself, never the object
+        read earlier, so keys set by other writers are kept) and the
+        timestamps it set."""
+        for nid, node in self.loaded.items():
+            value, metadata, retracted_at, updated_at = self.stored[nid]
+            sets, params = [], []
+            if node.truth_value != value:
+                sets.append("truth_value = %s")
+                params.append(node.truth_value)
+            patch = {k: v for k, v in node.metadata.items()
+                     if k not in metadata or metadata[k] != v}
+            removed = [k for k in metadata if k not in node.metadata]
+            if patch or removed:
+                sets.append("metadata = (COALESCE(metadata, '{}'::jsonb) || %s::jsonb) - %s::text[]")
+                params += [json.dumps(patch), removed]
+            if node.retracted_at != retracted_at:
+                sets.append("retracted_at = %s")
+                params.append(node.retracted_at or None)
+            if node.updated_at != updated_at:
+                sets.append("updated_at = %s")
+                params.append(node.updated_at or None)
+            if sets:
+                self.cur.execute(
+                    f"UPDATE rms_nodes SET {', '.join(sets)} WHERE id = %s AND domain_id = %s",
+                    (*params, nid, self.domain_id),
+                )
+                self.stored[nid] = (node.truth_value, json.loads(json.dumps(node.metadata)),
+                                    node.retracted_at, node.updated_at)
+
+
+class _StoredNetwork(Network):
+    """The in-memory network's propagation and labelling, run on the nodes
+    of a domain as _StoredNodes reads them. PgApi edits justifications and
+    nodes in SQL, then lets this network set values exactly as the
+    in-memory network does after the same edit, and writes the result back
+    with write()."""
+
+    def __init__(self, cur, domain_id):
+        super().__init__()
+        self.nodes = _StoredNodes(cur, domain_id)
+        self._cur = cur
+        self._domain_id = domain_id
+
+    def _unsettled_marks(self):
+        if self._unsettled_ids is None:
+            self._cur.execute(
+                "SELECT id FROM rms_nodes WHERE domain_id = %s AND metadata ? '_unsettled'",
+                (self._domain_id,))
+            self._unsettled_ids = {row[0] for row in self._cur.fetchall()}
+        return self._unsettled_ids
+
+    def write(self):
+        """Write back the nodes changed and the log entries made."""
+        self.nodes.write()
+        for entry in self.log:
+            self._cur.execute(
+                "INSERT INTO rms_propagation_log (domain_id, timestamp, action, target, value) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (self._domain_id, entry["timestamp"], entry["action"], entry["target"],
+                 entry["value"]),
+            )
+        self.log = []
+
+    def went(self, changed):
+        """{"changed", "went_out", "went_in"} for a change list."""
+        return {
+            "changed": list(changed),
+            "went_out": [n for n in changed if self.nodes[n].truth_value == "OUT"],
+            "went_in": [n for n in changed if self.nodes[n].truth_value == "IN"],
+        }
 
 
 class PgApi:
@@ -121,6 +365,48 @@ class PgApi:
         if exc_type is not None:
             self.conn.rollback()
         self.close()
+
+    def _lock(self, cur):
+        """Serialise the operations that change this domain: a transaction
+        lock, released at commit or rollback. An operation reads the nodes
+        it propagates through before it writes them; another writer in
+        between would leave values the definition refutes."""
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.domain_id,))
+
+    @contextmanager
+    def _locked(self):
+        """A cursor whose first statement takes the domain's lock. Every
+        method that writes a domain's rows opens each of its transactions
+        with it: a row written before the lock is a row a holder of the
+        lock may wait for while this transaction waits for the lock, which
+        PostgreSQL ends by aborting one of the two as a deadlock.
+
+        An exception raised inside rolls the transaction back, releasing
+        the lock, and propagates: a method that refuses after it took the
+        lock must not leave the connection in a transaction that holds it
+        (a PgApi made on a caller's connection rolls that back as well)."""
+        try:
+            with self.conn.cursor() as cur:
+                self._lock(cur)
+                yield cur
+        except BaseException:
+            if not self.conn.closed:
+                self.conn.rollback()
+            raise
+
+    def _network(self, cur, lock=True):
+        """The in-memory network's propagation over this domain (see
+        _StoredNetwork), under the domain's lock unless only read; call
+        write() on it before committing."""
+        if lock:
+            self._lock(cur)
+        return _StoredNetwork(cur, self.domain_id)
+
+    @staticmethod
+    def _refuse_own_outlist(node_id, justifications):
+        for j in justifications:
+            Network._refuse_own_outlist(node_id, Justification(
+                type=j["type"], antecedents=j["antecedents"], outlist=j["outlist"]))
 
     # ── Schema ──────────────────────────────────────────────────
 
@@ -169,7 +455,8 @@ class PgApi:
         """Insert a node with pre-parsed justification dicts.
 
         Does NOT commit, validate refs, or inherit access tags.
-        Caller is responsible for transaction management.
+        Caller is responsible for transaction management, and opens the
+        transaction with _locked() so the insert is made under the lock.
         """
         pid = self.domain_id
         now_ts = datetime.now(timezone.utc)
@@ -198,18 +485,18 @@ class PgApi:
                      j.get("label", "")),
                 )
 
-        if justifications:
-            truth = self._compute_truth(cur, node_id)
-        else:
-            truth = "IN"
-
-        cur.execute(
-            "UPDATE rms_nodes SET truth_value = %s WHERE id = %s AND domain_id = %s",
-            (truth, node_id, pid),
-        )
-
-        self._log(cur, "add", node_id, truth)
-        return truth
+        # As Network.add_node: a justification naming the node in its own
+        # outlist is read back (imports) with a warning, and labelled.
+        net = self._network(cur)
+        node = net.nodes[node_id]
+        node.truth_value = net._compute_truth(node) if node.justifications else "IN"
+        net._log("add", node_id, node.truth_value)
+        if any(node_id in j.outlist for j in node.justifications):
+            net._log("warn", node_id, "node is in the outlist of its own justification")
+        if node.dependents:
+            net._propagate(node_id, relabel=bool(net._unsettled_marks()))
+        net.write()
+        return node.truth_value
 
     def add_node(self, node_id, text, sl="", cp="", unless="", label="",
                  source="", source_url="", access_tags=None,
@@ -226,7 +513,7 @@ class PgApi:
                 node_id = f"{namespace}:{node_id}"
             self.ensure_namespace(namespace)
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT 1 FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (node_id, pid),
@@ -259,6 +546,7 @@ class PgApi:
                         if active_id not in j["antecedents"]:
                             j["antecedents"].append(active_id)
 
+            self._refuse_own_outlist(node_id, justifications)
             if justifications:
                 self._validate_refs(cur, justifications)
 
@@ -293,7 +581,7 @@ class PgApi:
         if namespace and ":" not in node_id:
             node_id = f"{namespace}:{node_id}"
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT truth_value FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (node_id, pid),
@@ -318,6 +606,7 @@ class PgApi:
                         for o in j["outlist"]
                     ]
 
+            self._refuse_own_outlist(node_id, justifications)
             self._validate_refs(cur, justifications)
 
             for j in justifications:
@@ -330,123 +619,64 @@ class PgApi:
 
             self._inherit_access_tags(cur, node_id, justifications)
 
-            new_value = self._compute_truth(cur, node_id)
-            changed = []
-
-            if old_value != new_value:
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = %s WHERE id = %s AND domain_id = %s",
-                    (new_value, node_id, pid),
-                )
-                changed.append(node_id)
-                went_out, went_in = self._propagate(cur, node_id)
-                changed.extend(went_out)
-                changed.extend(went_in)
-
-            self._log(cur, "add-justification", node_id, new_value)
+            # As Network.add_justification: a new reason to believe a
+            # retracted node ends its retraction.
+            net = self._network(cur)
+            node = net.nodes[node_id]
+            old_value = node.truth_value
+            if node.metadata.pop("_retracted", None):
+                node.retracted_at = ""
+            node.truth_value = net._evaluate(node)
+            net._log("add-justification", node_id, node.truth_value)
+            changed = net._settle(node_id, old_value)
+            net.write()
 
         self.conn.commit()
-        return {
+        return net._with_unsettled({
             "node_id": node_id,
             "old_truth_value": old_value,
-            "new_truth_value": new_value,
+            "new_truth_value": node.truth_value,
             "changed": changed,
-        }
+        })
 
     def retract_node(self, node_id, reason=""):
-        pid = self.domain_id
-
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT truth_value, metadata FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                (node_id, pid),
-            )
-            row = cur.fetchone()
-            if not row:
+        with self._locked() as cur:
+            net = self._network(cur)
+            if node_id not in net.nodes:
                 raise KeyError(f"Node '{node_id}' not found")
-
-            old_value, metadata = row[0], row[1]
-            if isinstance(metadata, str):
-                metadata = json.loads(metadata)
-
-            metadata["_retracted"] = True
-            if reason:
-                metadata["retract_reason"] = reason
-
-            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-            if old_value == "OUT":
-                cur.execute(
-                    "UPDATE rms_nodes SET metadata = %s, retracted_at = %s, updated_at = %s "
-                    "WHERE id = %s AND domain_id = %s",
-                    (json.dumps(metadata), now, now, node_id, pid),
-                )
-                self.conn.commit()
-                return {"changed": [], "went_out": [], "went_in": []}
-
-            cur.execute(
-                "UPDATE rms_nodes SET truth_value = 'OUT', metadata = %s, "
-                "retracted_at = %s, updated_at = %s "
-                "WHERE id = %s AND domain_id = %s",
-                (json.dumps(metadata), now, now, node_id, pid),
-            )
-            self._log(cur, "retract", node_id, reason or "OUT")
-
-            went_out, went_in = self._propagate(cur, node_id)
-
+            changed = net.retract(node_id, reason)
+            net.write()
         self.conn.commit()
-        all_changed = [node_id] + went_out + went_in
-        return {"changed": all_changed, "went_out": [node_id] + went_out, "went_in": went_in}
+        return net._with_unsettled(net.went(changed))
 
     def assert_node(self, node_id):
-        pid = self.domain_id
+        """End a node's retraction and propagate restoration.
 
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT truth_value, metadata FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                (node_id, pid),
-            )
-            row = cur.fetchone()
-            if not row:
+        A premise becomes IN. A derived node takes the value its
+        justifications give: IN where one of them is valid, OUT otherwise,
+        and then it comes IN by itself once one becomes valid.
+        """
+        with self._locked() as cur:
+            net = self._network(cur)
+            if node_id not in net.nodes:
                 raise KeyError(f"Node '{node_id}' not found")
-
-            old_value, metadata = row[0], row[1]
-            if isinstance(metadata, str):
-                metadata = json.loads(metadata)
-
-            if old_value == "IN":
-                return {"changed": [], "went_out": [], "went_in": []}
-
-            metadata.pop("_retracted", None)
-            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            cur.execute(
-                "UPDATE rms_nodes SET truth_value = 'IN', metadata = %s, "
-                "retracted_at = NULL, updated_at = %s "
-                "WHERE id = %s AND domain_id = %s",
-                (json.dumps(metadata), now, node_id, pid),
-            )
-            self._log(cur, "assert", node_id, "IN")
-
-            went_out, went_in = self._propagate(cur, node_id)
-
+            changed = net.assert_node(node_id)
+            net.write()
         self.conn.commit()
-        all_changed = [node_id] + went_out + went_in
-        return {"changed": all_changed, "went_out": went_out, "went_in": [node_id] + went_in}
+        result = net.went(changed)
+        result["truth_value"] = net.nodes[node_id].truth_value
+        return net._with_unsettled(result)
 
     # ── What-if simulation ──────────────────────────────────────
 
     def what_if_retract(self, node_id):
         pid = self.domain_id
         try:
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    "SELECT truth_value FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                    (node_id, pid),
-                )
-                row = cur.fetchone()
-                if not row:
+            with self._locked() as cur:
+                net = self._network(cur)
+                if node_id not in net.nodes:
                     raise KeyError(f"Node '{node_id}' not found")
-                if row[0] == "OUT":
+                if net.nodes[node_id].truth_value == "OUT":
                     return {
                         "node_id": node_id, "already_out": True,
                         "retracted": [], "restored": [], "total_affected": 0,
@@ -458,14 +688,8 @@ class PgApi:
                 )
                 before = {r[0]: r[1] for r in cur.fetchall()}
 
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = 'OUT' "
-                    "WHERE id = %s AND domain_id = %s",
-                    (node_id, pid),
-                )
-                went_out, went_in = self._propagate(cur, node_id)
-
-                changed = went_out + went_in
+                changed = [n for n in net.retract(node_id) if n != node_id]
+                net.write()
                 retracted, restored = self._collect_what_if_results(
                     cur, changed, before, node_id,
                 )
@@ -483,15 +707,11 @@ class PgApi:
     def what_if_assert(self, node_id):
         pid = self.domain_id
         try:
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    "SELECT truth_value FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                    (node_id, pid),
-                )
-                row = cur.fetchone()
-                if not row:
+            with self._locked() as cur:
+                net = self._network(cur)
+                if node_id not in net.nodes:
                     raise KeyError(f"Node '{node_id}' not found")
-                if row[0] == "IN":
+                if net.nodes[node_id].truth_value == "IN":
                     return {
                         "node_id": node_id, "already_in": True,
                         "retracted": [], "restored": [], "total_affected": 0,
@@ -503,14 +723,8 @@ class PgApi:
                 )
                 before = {r[0]: r[1] for r in cur.fetchall()}
 
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = 'IN' "
-                    "WHERE id = %s AND domain_id = %s",
-                    (node_id, pid),
-                )
-                went_out, went_in = self._propagate(cur, node_id)
-
-                changed = went_out + went_in
+                changed = [n for n in net.assert_node(node_id) if n != node_id]
+                net.write()
                 retracted, restored = self._collect_what_if_results(
                     cur, changed, before, node_id,
                 )
@@ -573,7 +787,7 @@ class PgApi:
     # ── Dialectical operations ─────────────────────────────────
 
     def challenge(self, target_id, reason, challenge_id=None):
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             result = self._challenge_internal(cur, target_id, reason, challenge_id)
         self.conn.commit()
         return result
@@ -581,7 +795,7 @@ class PgApi:
     def defend(self, target_id, challenge_id, reason, defense_id=None):
         pid = self.domain_id
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             # Verify target and challenge exist
             cur.execute(
                 "SELECT 1 FROM rms_nodes WHERE id = %s AND domain_id = %s",
@@ -641,6 +855,7 @@ class PgApi:
             "challenge_id": challenge_id,
             "target_id": target_id,
             "changed": result["changed"],
+            **{k: result[k] for k in ("unsettled", "undecided") if k in result},
         }
 
     # ── Read operations ─────────────────────────────────────────
@@ -840,7 +1055,7 @@ class PgApi:
             })
 
         if results:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for item in results:
                     cur.execute(
                         "UPDATE rms_nodes SET source_hash = %s "
@@ -919,7 +1134,7 @@ class PgApi:
                 })
 
         if upgrades_to_commit:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for new_hash, nid in upgrades_to_commit:
                     cur.execute(
                         "UPDATE rms_nodes SET source_hash = %s "
@@ -1438,7 +1653,7 @@ class PgApi:
 
     def remove_justification(self, node_id, index):
         pid = self.domain_id
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT truth_value FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (node_id, pid),
@@ -1483,55 +1698,42 @@ class PgApi:
                 (j_id,),
             )
 
-            new_value = self._compute_truth(cur, node_id)
-            changed = []
-            if old_value != new_value:
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = %s "
-                    "WHERE id = %s AND domain_id = %s",
-                    (new_value, node_id, pid),
-                )
-                changed.append(node_id)
-                went_out, went_in = self._propagate(cur, node_id)
-                changed.extend(went_out)
-                changed.extend(went_in)
-
-            self._log(cur, "remove-justification", node_id, new_value)
+            # As Network.remove_justification: a retracted node stays OUT.
+            net = self._network(cur)
+            node = net.nodes[node_id]
+            old_value = node.truth_value
+            node.truth_value = net._evaluate(node)
+            net._log("remove-justification", node_id, node.truth_value)
+            changed = net._settle(node_id, old_value)
+            net.write()
 
         self.conn.commit()
-        return {
+        return net._with_unsettled({
             "node_id": node_id,
             "old_truth_value": old_value,
-            "new_truth_value": new_value,
+            "new_truth_value": node.truth_value,
             "removed": {"type": jtype, "antecedents": ants, "outlist": outs, "label": label or ""},
             "remaining": len(justs) - 1,
             "changed": changed,
-        }
+        })
 
     def set_metadata(self, node_id, key, value):
         pid = self.domain_id
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT metadata FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                (node_id, pid),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise KeyError(f"Node '{node_id}' not found")
-            meta = json.loads(row[0]) if row[0] else {}
-            meta[key] = value
+        with self._locked() as cur:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             cur.execute(
-                "UPDATE rms_nodes SET metadata = %s, updated_at = %s "
-                "WHERE id = %s AND domain_id = %s",
-                (json.dumps(meta), now, node_id, pid),
+                "UPDATE rms_nodes SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb, "
+                "updated_at = %s WHERE id = %s AND domain_id = %s",
+                (json.dumps({key: value}), now, node_id, pid),
             )
+            if cur.rowcount == 0:
+                raise KeyError(f"Node '{node_id}' not found")
         self.conn.commit()
         return {"node_id": node_id, "key": key}
 
     def convert_to_premise(self, node_id):
         pid = self.domain_id
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT truth_value FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (node_id, pid),
@@ -1554,28 +1756,29 @@ class PgApi:
                 (node_id, pid),
             )
 
-            changed = []
-            if old_value != "IN":
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = 'IN' "
-                    "WHERE id = %s AND domain_id = %s",
-                    (node_id, pid),
-                )
-                changed.append(node_id)
-                self._log(cur, "convert-to-premise", node_id, "IN")
-                went_out, went_in = self._propagate(cur, node_id)
-                changed.extend(went_out)
-                changed.extend(went_in)
+            # As Network.convert_to_premise: a premise is IN, and a
+            # retracted node is no longer retracted.
+            net = self._network(cur)
+            node = net.nodes[node_id]
+            old_value = node.truth_value
+            if node.metadata.pop("_retracted", None):
+                node.retracted_at = ""
+            new_value = net._evaluate(node)
+            if old_value != new_value:
+                node.truth_value = new_value
+                net._log("convert-to-premise", node_id, new_value)
             else:
-                self._log(cur, "convert-to-premise", node_id, "IN (unchanged)")
+                net._log("convert-to-premise", node_id, f"{new_value} (unchanged)")
+            changed = net._settle(node_id, old_value)
+            net.write()
 
         self.conn.commit()
-        return {
+        return net._with_unsettled({
             "node_id": node_id,
             "old_justifications": old_count,
-            "truth_value": "IN",
+            "truth_value": node.truth_value,
             "changed": changed,
-        }
+        })
 
     def get_belief_set(self):
         """Return all node IDs currently IN."""
@@ -1589,54 +1792,23 @@ class PgApi:
             return [row[0] for row in cur.fetchall()]
 
     def propagate(self):
-        """Recompute truth values for all derived nodes to a fixpoint."""
-        pid = self.domain_id
-        all_changed = set()
-        with self.conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) FROM rms_nodes WHERE domain_id = %s",
-                (pid,),
-            )
-            max_iterations = cur.fetchone()[0] + 1
+        """Recompute truth values for all nodes, as Network.recompute_all.
 
-            for _ in range(max_iterations):
-                cur.execute(
-                    "SELECT DISTINCT n.id, n.truth_value, n.metadata "
-                    "FROM rms_nodes n "
-                    "JOIN rms_justifications j "
-                    "  ON j.node_id = n.id AND j.domain_id = n.domain_id "
-                    "WHERE n.domain_id = %s",
-                    (pid,),
-                )
-                rows = cur.fetchall()
-
-                changed_this_pass = []
-                for node_id, old_tv, meta in rows:
-                    if isinstance(meta, str):
-                        meta = json.loads(meta)
-                    if meta.get("_retracted"):
-                        continue
-                    new_tv = self._compute_truth(cur, node_id)
-                    if old_tv != new_tv:
-                        cur.execute(
-                            "UPDATE rms_nodes SET truth_value = %s "
-                            "WHERE id = %s AND domain_id = %s",
-                            (new_tv, node_id, pid),
-                        )
-                        self._log(cur, "recompute", node_id, new_tv)
-                        changed_this_pass.append(node_id)
-
-                if not changed_this_pass:
-                    break
-                all_changed.update(changed_this_pass)
-
+        A retracted node (premise or derived) is OUT until it is asserted;
+        components left without a consistent value are listed under
+        "unsettled" (or "undecided" where the search stopped first).
+        """
+        with self._locked() as cur:
+            net = self._network(cur)
+            changed = net.recompute_all()
+            net.write()
         self.conn.commit()
-        return {"changed": list(all_changed)}
+        return net._with_unsettled({"changed": changed})
 
     def supersede(self, old_id, new_id):
         """Mark old_id as superseded by new_id using the outlist mechanism."""
         pid = self.domain_id
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT truth_value, metadata FROM rms_nodes "
                 "WHERE id = %s AND domain_id = %s",
@@ -1660,6 +1832,8 @@ class PgApi:
             new_meta = row[0]
             if isinstance(new_meta, str):
                 new_meta = json.loads(new_meta)
+            if old_id == new_id:
+                raise ValueError(f"Node '{old_id}' cannot supersede itself")
 
             cur.execute(
                 "SELECT id, outlist FROM rms_justifications "
@@ -1701,33 +1875,28 @@ class PgApi:
                 (json.dumps(new_meta), new_id, pid),
             )
 
-            new_tv = self._compute_truth(cur, old_id)
-            changed = []
+            # As Network.supersede: a retracted node stays OUT.
+            net = self._network(cur)
+            target = net.nodes[old_id]
+            old_tv = target.truth_value
+            new_tv = net._evaluate(target)
             if old_tv != new_tv:
-                cur.execute(
-                    "UPDATE rms_nodes SET truth_value = %s "
-                    "WHERE id = %s AND domain_id = %s",
-                    (new_tv, old_id, pid),
-                )
-                self._log(cur, "supersede", old_id,
-                          f"superseded by {new_id}")
-                changed.append(old_id)
-                went_out, went_in = self._propagate(cur, old_id)
-                changed.extend(went_out)
-                changed.extend(went_in)
+                target.truth_value = new_tv
+                net._log("supersede", old_id, f"superseded by {new_id}")
             else:
-                self._log(cur, "supersede", old_id,
-                          f"superseded by {new_id} (unchanged)")
+                net._log("supersede", old_id, f"superseded by {new_id} (unchanged)")
+            changed = net._settle(old_id, old_tv)
+            net.write()
 
         self.conn.commit()
-        return {"old_id": old_id, "new_id": new_id, "changed": changed}
+        return net._with_unsettled({"old_id": old_id, "new_id": new_id, "changed": changed})
 
     def summarize(self, summary_id, text, over, source=""):
         """Create a summary node that abstracts over a group of nodes."""
         pid = self.domain_id
         now = datetime.now().isoformat(timespec="seconds")
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             if over:
                 cur.execute(
                     "SELECT id FROM rms_nodes "
@@ -1766,13 +1935,11 @@ class PgApi:
 
             self._inherit_access_tags(cur, summary_id, justifications)
 
-            truth = self._compute_truth(cur, summary_id)
-            cur.execute(
-                "UPDATE rms_nodes SET truth_value = %s "
-                "WHERE id = %s AND domain_id = %s",
-                (truth, summary_id, pid),
-            )
-            self._log(cur, "add", summary_id, truth)
+            net = self._network(cur)
+            node = net.nodes[summary_id]
+            node.truth_value = truth = net._compute_truth(node)
+            net._log("add", summary_id, truth)
+            net.write()
 
             for nid in over:
                 cur.execute(
@@ -2036,7 +2203,7 @@ class PgApi:
     def add_nogood(self, node_ids):
         pid = self.domain_id
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             # Verify all nodes exist
             cur.execute(
                 "SELECT id, truth_value FROM rms_nodes WHERE domain_id = %s AND id = ANY(%s)",
@@ -2096,27 +2263,13 @@ class PgApi:
                 dep_counts.sort(key=lambda x: x[1])
                 victim_id = dep_counts[0][0]
 
-            # Retract the victim
-            cur.execute(
-                "SELECT metadata FROM rms_nodes WHERE id = %s AND domain_id = %s",
-                (victim_id, pid),
-            )
-            meta = cur.fetchone()[0]
-            if isinstance(meta, str):
-                meta = json.loads(meta)
-            meta["_retracted"] = True
-            cur.execute(
-                "UPDATE rms_nodes SET truth_value = 'OUT', metadata = %s "
-                "WHERE id = %s AND domain_id = %s",
-                (json.dumps(meta), victim_id, pid),
-            )
-            self._log(cur, "retract", victim_id, f"backtrack for {nogood_id}")
-
-            went_out, went_in = self._propagate(cur, victim_id)
+            net = self._network(cur)
+            changed = net.retract(victim_id)
+            net.write()
 
         self.conn.commit()
-        changed = [victim_id] + went_out + went_in
-        return {"nogood_id": nogood_id, "changed": changed, "backtracked_to": victim_id}
+        return net._with_unsettled(
+            {"nogood_id": nogood_id, "changed": changed, "backtracked_to": victim_id})
 
     def find_culprits(self, node_ids):
         with self.conn.cursor() as cur:
@@ -2170,30 +2323,29 @@ class PgApi:
         active_id = f"{namespace}:active"
         now = datetime.now().isoformat(timespec="seconds")
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT 1 FROM rms_nodes "
                 "WHERE id = %s AND domain_id = %s",
                 (active_id, pid),
             )
-            if cur.fetchone():
-                return {"namespace": namespace,
-                        "active_node": active_id, "created": False}
+            created = not cur.fetchone()
+            if created:
+                metadata = {"agent": namespace, "role": "agent_premise"}
+                cur.execute(
+                    "INSERT INTO rms_nodes "
+                    "(id, domain_id, text, source, date, metadata, truth_value) "
+                    "VALUES (%s, %s, %s, '', %s, %s, 'IN')",
+                    (active_id, pid,
+                     f"Agent '{namespace}' beliefs are trusted",
+                     now, json.dumps(metadata)),
+                )
+                self._log(cur, "add", active_id, "IN")
 
-            metadata = {"agent": namespace, "role": "agent_premise"}
-            cur.execute(
-                "INSERT INTO rms_nodes "
-                "(id, domain_id, text, source, date, metadata, truth_value) "
-                "VALUES (%s, %s, %s, '', %s, %s, 'IN')",
-                (active_id, pid,
-                 f"Agent '{namespace}' beliefs are trusted",
-                 now, json.dumps(metadata)),
-            )
-            self._log(cur, "add", active_id, "IN")
-
+        # Also where nothing was created: the transaction holds the lock.
         self.conn.commit()
         return {"namespace": namespace,
-                "active_node": active_id, "created": True}
+                "active_node": active_id, "created": created}
 
     def list_namespaces(self):
         """List all namespaces with belief counts."""
@@ -2244,7 +2396,7 @@ class PgApi:
 
         imported_meta = data.get("meta")
         if imported_meta and isinstance(imported_meta, dict):
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for key in ("schema_version", "project_name", "created_at"):
                     if key in imported_meta and imported_meta[key]:
                         cur.execute(
@@ -2255,7 +2407,7 @@ class PgApi:
                         )
             self.conn.commit()
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
@@ -2291,6 +2443,7 @@ class PgApi:
                             created_at=ndata.get("created_at", ""),
                             updated_at=ndata.get("updated_at", ""),
                         )
+                        self._restore_retraction(cur, nid, ndata)
                         added.add(nid)
                         nodes_imported += 1
                     else:
@@ -2313,42 +2466,23 @@ class PgApi:
                             created_at=ndata.get("created_at", ""),
                             updated_at=ndata.get("updated_at", ""),
                         )
+                        self._restore_retraction(cur, nid, ndata)
                         added.add(nid)
                         nodes_imported += 1
                     break
                 remaining = next_remaining
 
+            # As the SQLite import: restore the exported labelling of cycles.
+            from .api import _restore_exported_labelling
+            net = self._network(cur)
+            net.nodes.values()  # one read of the domain instead of one per node
+            _restore_exported_labelling(net, data.get("nodes", {}))
+            net.write()
+
         self.conn.commit()
 
-        self.propagate()
-
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             for nid, ndata in data.get("nodes", {}).items():
-                target_tv = ndata.get("truth_value", "IN")
-                cur.execute(
-                    "SELECT truth_value FROM rms_nodes "
-                    "WHERE id = %s AND domain_id = %s",
-                    (nid, pid),
-                )
-                row = cur.fetchone()
-                if row and row[0] != target_tv:
-                    if target_tv == "OUT":
-                        cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'OUT', "
-                            "metadata = metadata || %s "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), nid, pid),
-                        )
-                        self._log(cur, "retract", nid, "OUT")
-                    else:
-                        cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'IN', "
-                            "metadata = metadata - '_retracted' "
-                            "WHERE id = %s AND domain_id = %s",
-                            (nid, pid),
-                        )
-                        self._log(cur, "assert", nid, "IN")
-
                 # Restore exact timestamps AFTER truth-value fixup
                 ts_updates = []
                 ts_params = []
@@ -2386,13 +2520,21 @@ class PgApi:
         self.conn.commit()
         return {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
 
+    def _restore_retraction(self, cur, nid, ndata):
+        """As the SQLite import: retract a node the export records as
+        retracted (api._restore_retraction)."""
+        from .api import _restore_retraction
+        net = self._network(cur)
+        _restore_retraction(net, nid, ndata)
+        net.write()
+
     def import_beliefs(self, beliefs_text, nogoods_text=None):
         """Import beliefs from markdown text."""
         from .import_beliefs import parse_beliefs, parse_nogoods, strip_frontmatter
 
         beliefs_text, frontmatter = strip_frontmatter(beliefs_text)
         if frontmatter:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for key in ("schema_version", "project_name", "created_at"):
                     if key in frontmatter and frontmatter[key]:
                         cur.execute(
@@ -2432,7 +2574,7 @@ class PgApi:
         retracted = 0
         retract_after = []
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
@@ -2481,7 +2623,7 @@ class PgApi:
         self.propagate()
 
         if retract_after:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for nid in retract_after:
                     cur.execute(
                         "UPDATE rms_nodes SET truth_value = 'OUT', "
@@ -2497,7 +2639,7 @@ class PgApi:
         nogoods_imported = 0
         if nogoods_text:
             nogoods = parse_nogoods(nogoods_text)
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 cur.execute(
                     "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
                 )
@@ -2542,7 +2684,7 @@ class PgApi:
         self.ensure_namespace(agent_name)
         created_premise = True
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT 1 FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (inactive_id, pid),
@@ -2567,7 +2709,7 @@ class PgApi:
         skipped = 0
         retract_after = []
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
@@ -2629,7 +2771,7 @@ class PgApi:
 
         retracted = 0
         if retract_after:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for nid in retract_after:
                     cur.execute(
                         "UPDATE rms_nodes SET truth_value = 'OUT', "
@@ -2672,7 +2814,7 @@ class PgApi:
         self.ensure_namespace(agent_name)
         created_premise = True
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT 1 FROM rms_nodes WHERE id = %s AND domain_id = %s",
                 (inactive_id, pid),
@@ -2695,7 +2837,7 @@ class PgApi:
         remote_ids = {f"{prefix}{c['id']}" for c in claims}
         infra_ids = {active_id, inactive_id}
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s AND id LIKE %s",
                 (pid, f"{prefix}%"),
@@ -2710,7 +2852,7 @@ class PgApi:
         retract_after = []
         assert_after = []
 
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
@@ -2890,7 +3032,7 @@ class PgApi:
         beliefs_removed = 0
         removed_ids = local_agent_ids - remote_ids
         if removed_ids:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for node_id in sorted(removed_ids):
                     cur.execute(
                         "SELECT truth_value, metadata FROM rms_nodes "
@@ -2922,7 +3064,7 @@ class PgApi:
             self.conn.commit()
 
         if assert_after:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for node_id in assert_after:
                     cur.execute(
                         "UPDATE rms_nodes SET metadata = metadata - '_retracted' "
@@ -2935,7 +3077,7 @@ class PgApi:
 
         beliefs_retracted = 0
         if retract_after:
-            with self.conn.cursor() as cur:
+            with self._locked() as cur:
                 for node_id in retract_after:
                     cur.execute(
                         "SELECT truth_value FROM rms_nodes "
@@ -2982,7 +3124,7 @@ class PgApi:
         """Import prefixed nogoods for an agent."""
         pid = self.domain_id
         count = 0
-        with self.conn.cursor() as cur:
+        with self._locked() as cur:
             cur.execute(
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
@@ -3009,154 +3151,6 @@ class PgApi:
         return count
 
     # ── Internal: propagation ───────────────────────────────────
-
-    def _propagate(self, cur, changed_id):
-        """BFS propagation of truth value changes through dependents.
-
-        Returns (went_out, went_in) lists.
-        """
-        went_out = []
-        went_in = []
-        queue = deque([changed_id])
-        visited = {changed_id}
-        pid = self.domain_id
-
-        while queue:
-            batch = []
-            while queue:
-                batch.append(queue.popleft())
-
-            # Find all dependents of this batch
-            dep_ids = self._find_dependents(cur, batch) - visited
-
-            if not dep_ids:
-                continue
-
-            # Fetch current state of all dependents
-            cur.execute(
-                "SELECT id, truth_value, metadata FROM rms_nodes "
-                "WHERE domain_id = %s AND id = ANY(%s)",
-                (pid, list(dep_ids)),
-            )
-            dep_states = {}
-            for row in cur.fetchall():
-                nid, tv, meta = row
-                if isinstance(meta, str):
-                    meta = json.loads(meta)
-                dep_states[nid] = (tv, meta)
-
-            # Fetch all justifications for these dependents
-            cur.execute(
-                "SELECT node_id, type, antecedents, outlist FROM rms_justifications "
-                "WHERE domain_id = %s AND node_id = ANY(%s)",
-                (pid, list(dep_ids)),
-            )
-            justs_by_node = {}
-            all_referenced = set()
-            for row in cur.fetchall():
-                nid, jtype, ants, outs = row
-                if isinstance(ants, str):
-                    ants = json.loads(ants)
-                if isinstance(outs, str):
-                    outs = json.loads(outs)
-                justs_by_node.setdefault(nid, []).append((jtype, ants, outs))
-                all_referenced.update(ants)
-                all_referenced.update(outs)
-
-            # Batch-fetch truth values for all referenced nodes
-            truth_cache = {}
-            if all_referenced:
-                cur.execute(
-                    "SELECT id, truth_value FROM rms_nodes "
-                    "WHERE domain_id = %s AND id = ANY(%s)",
-                    (pid, list(all_referenced)),
-                )
-                for row in cur.fetchall():
-                    truth_cache[row[0]] = row[1]
-
-            # Evaluate each dependent
-            for dep_id in dep_ids:
-                if dep_id not in dep_states:
-                    continue
-                old_tv, meta = dep_states[dep_id]
-
-                if meta.get("_retracted"):
-                    continue
-
-                justs = justs_by_node.get(dep_id, [])
-                if not justs:
-                    continue  # premise — keep current
-
-                new_tv = "OUT"
-                for jtype, ants, outs in justs:
-                    inlist_ok = all(
-                        truth_cache.get(a, "OUT") == "IN" for a in ants
-                    )
-                    outlist_ok = all(
-                        truth_cache.get(o, "OUT") == "OUT" for o in outs
-                    )
-                    if inlist_ok and outlist_ok:
-                        new_tv = "IN"
-                        break
-
-                if old_tv != new_tv:
-                    cur.execute(
-                        "UPDATE rms_nodes SET truth_value = %s "
-                        "WHERE id = %s AND domain_id = %s",
-                        (new_tv, dep_id, pid),
-                    )
-                    self._log(cur, "propagate", dep_id, new_tv)
-                    truth_cache[dep_id] = new_tv
-                    visited.add(dep_id)
-                    queue.append(dep_id)
-                    if new_tv == "OUT":
-                        went_out.append(dep_id)
-                    else:
-                        went_in.append(dep_id)
-
-        return went_out, went_in
-
-    def _compute_truth(self, cur, node_id):
-        """Compute truth value from justifications."""
-        pid = self.domain_id
-        cur.execute(
-            "SELECT type, antecedents, outlist FROM rms_justifications "
-            "WHERE node_id = %s AND domain_id = %s",
-            (node_id, pid),
-        )
-        justs = cur.fetchall()
-        if not justs:
-            return "IN"  # premise
-
-        # Collect all referenced nodes
-        all_refs = set()
-        parsed = []
-        for jtype, ants, outs in justs:
-            if isinstance(ants, str):
-                ants = json.loads(ants)
-            if isinstance(outs, str):
-                outs = json.loads(outs)
-            parsed.append((jtype, ants, outs))
-            all_refs.update(ants)
-            all_refs.update(outs)
-
-        # Batch-fetch truth values
-        truth_cache = {}
-        if all_refs:
-            cur.execute(
-                "SELECT id, truth_value FROM rms_nodes "
-                "WHERE domain_id = %s AND id = ANY(%s)",
-                (pid, list(all_refs)),
-            )
-            for row in cur.fetchall():
-                truth_cache[row[0]] = row[1]
-
-        for jtype, ants, outs in parsed:
-            inlist_ok = all(truth_cache.get(a, "OUT") == "IN" for a in ants)
-            outlist_ok = all(truth_cache.get(o, "OUT") == "OUT" for o in outs)
-            if inlist_ok and outlist_ok:
-                return "IN"
-        return "OUT"
 
     def _challenge_internal(self, cur, target_id, reason, challenge_id):
         pid = self.domain_id
@@ -3234,24 +3228,20 @@ class PgApi:
             (json.dumps(target_meta), target_id, pid),
         )
 
-        # Recompute target truth and propagate
-        new_value = self._compute_truth(cur, target_id)
-        changed = []
-
+        # As Network.challenge: evaluate the target and propagate.
+        net = self._network(cur)
+        target = net.nodes[target_id]
+        old_value = target.truth_value
+        new_value = net._evaluate(target)
         if old_value != new_value:
-            cur.execute(
-                "UPDATE rms_nodes SET truth_value = %s WHERE id = %s AND domain_id = %s",
-                (new_value, target_id, pid),
-            )
-            changed.append(target_id)
-            self._log(cur, "challenge", target_id, new_value)
-            went_out, went_in = self._propagate(cur, target_id)
-            changed.extend(went_out)
-            changed.extend(went_in)
+            target.truth_value = new_value
+            net._log("challenge", target_id, new_value)
         else:
-            self._log(cur, "challenge", target_id, f"unchanged ({old_value})")
-
-        return {"challenge_id": challenge_id, "target_id": target_id, "changed": changed}
+            net._log("challenge", target_id, f"unchanged ({old_value})")
+        changed = net._settle(target_id, old_value)
+        net.write()
+        return net._with_unsettled(
+            {"challenge_id": challenge_id, "target_id": target_id, "changed": changed})
 
     def _find_dependents(self, cur, node_ids):
         """Find nodes that have any of node_ids in their antecedents or outlist."""
@@ -3283,90 +3273,9 @@ class PgApi:
     # ── Internal: nogoods + explain ─────────────────────────────
 
     def _find_culprits_internal(self, cur, nogood_node_ids):
-        pid = self.domain_id
-
-        # Get truth values
-        cur.execute(
-            "SELECT id, truth_value FROM rms_nodes WHERE domain_id = %s AND id = ANY(%s)",
-            (pid, nogood_node_ids),
-        )
-        node_tvs = {r[0]: r[1] for r in cur.fetchall()}
-
-        assumptions_by_node = {}
-        all_premises = set()
-
-        for nid in nogood_node_ids:
-            if node_tvs.get(nid) != "IN":
-                continue
-            premises = []
-            visited = set()
-            self._trace_assumptions_recursive(cur, nid, premises, visited)
-            assumptions_by_node[nid] = premises
-            all_premises.update(premises)
-
-        candidates = []
-        for premise_id in all_premises:
-            would_resolve = [
-                nid for nid, assumptions in assumptions_by_node.items()
-                if premise_id in assumptions
-            ]
-            if would_resolve:
-                entrenchment = self._entrenchment(cur, premise_id)
-                deps = self._find_dependents(cur, [premise_id])
-                candidates.append({
-                    "premise": premise_id,
-                    "would_resolve": would_resolve,
-                    "dependent_count": len(deps),
-                    "entrenchment": entrenchment,
-                })
-
-        candidates.sort(key=lambda c: c["entrenchment"])
-        return candidates
-
-    def _entrenchment(self, cur, node_id):
-        pid = self.domain_id
-        cur.execute(
-            "SELECT source, source_hash, metadata FROM rms_nodes "
-            "WHERE id = %s AND domain_id = %s",
-            (node_id, pid),
-        )
-        row = cur.fetchone()
-        if not row:
-            return 0
-        source, source_hash, meta = row
-        if isinstance(meta, str):
-            meta = json.loads(meta)
-
-        score = 0
-
-        # Premises are more entrenched
-        cur.execute(
-            "SELECT COUNT(*) FROM rms_justifications "
-            "WHERE node_id = %s AND domain_id = %s",
-            (node_id, pid),
-        )
-        if cur.fetchone()[0] == 0:
-            score += 100
-
-        if source:
-            score += 50
-        if source_hash:
-            score += 25
-
-        deps = self._find_dependents(cur, [node_id])
-        score += len(deps) * 10
-
-        btype = meta.get("beliefs_type", "").upper()
-        type_scores = {
-            "AXIOM": 90, "WARNING": 90,
-            "OBSERVATION": 80,
-            "DERIVED": 40,
-            "PREDICTED": 30,
-            "NOTE": 10,
-        }
-        score += type_scores.get(btype, 20)
-
-        return score
+        """Network.find_culprits on this domain: premises by entrenchment,
+        then by id."""
+        return self._network(cur, lock=False).find_culprits(list(nogood_node_ids))
 
     def _trace_assumptions_recursive(self, cur, node_id, premises, visited):
         if node_id in visited:
