@@ -311,7 +311,7 @@ def model_calls_status(db_path: str = DEFAULT_DB,
 def _write_model_calls_key(value, db_path, pg_conninfo, domain_id) -> bool:
     """Write (or with None remove) the key; True when a copy carries it."""
     from . import model_calls
-    store = _model_calls_store(db_path, pg_conninfo, domain_id)
+    _model_calls_store(db_path, pg_conninfo, domain_id)  # the store exists
     if pg_conninfo:
         if not _pg_dispatch(pg_conninfo, domain_id, "holds_data"):
             raise LookupError(
@@ -326,8 +326,35 @@ def _write_model_calls_key(value, db_path, pg_conninfo, domain_id) -> bool:
         in_main_file = True
     else:
         in_main_file = model_calls.write_sqlite_key(db_path, value)
-    model_calls.note_key_written(store, value)
     return in_main_file
+
+
+def _carry_level(data, db_path=DEFAULT_DB, pg_conninfo=None, domain_id=None):
+    """Raise the store's level to the stricter of its own and an export's.
+
+    Called before any node of the export is written, so a file that fails
+    part way leaves the store at least as refusing as the file. Returns
+    None when the file carries no level, else whether a copy of the main
+    database file carries the result (always True for PostgreSQL).
+    """
+    from . import model_calls
+    meta = data.get("meta") if isinstance(data, dict) else None
+    level = meta.get(model_calls.STORE_KEY) if isinstance(meta, dict) else None
+    if level is None:
+        return None
+    level = str(level)
+    if pg_conninfo:
+        current = _pg_dispatch(pg_conninfo, domain_id, "get_network_meta",
+                               key=model_calls.STORE_KEY)
+        new = model_calls.stricter_level(current, level)
+        if new != current:
+            _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
+                         key=model_calls.STORE_KEY, value=new)
+        return True
+    if not os.path.isfile(db_path):
+        Storage(db_path).close()
+    return model_calls.update_sqlite_level(
+        db_path, lambda current: model_calls.stricter_level(current, level))[0]
 
 
 def refuse_model_calls(db_path: str = DEFAULT_DB,
@@ -2126,6 +2153,7 @@ def import_agent(
         if beliefs_path.suffix == ".json":
             import json as json_mod
             data = json_mod.loads(beliefs_path.read_text())
+            _carry_level(data, pg_conninfo=pg_conninfo, domain_id=domain_id)
             claims = _normalize_json(data, only_in)
             nogoods = _normalize_nogoods_json(data)
         else:
@@ -2151,15 +2179,19 @@ def import_agent(
         import json as json_mod
 
         data = json_mod.loads(beliefs_path.read_text())
+        in_main_file = _carry_level(data, db_path)
 
         with _with_network(db_path, write=True) as net:
-            return _import_agent_json(
+            result = _import_agent_json(
                 net,
                 agent_name=agent_name,
                 data=data,
                 only_in=only_in,
                 source_path=str(beliefs_path),
             )
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
     from .import_agent import import_agent as _import_agent
 
@@ -2214,6 +2246,7 @@ def sync_agent(
         if beliefs_path.suffix == ".json":
             import json as json_mod
             data = json_mod.loads(beliefs_path.read_text())
+            _carry_level(data, pg_conninfo=pg_conninfo, domain_id=domain_id)
             claims = _normalize_json(data, only_in)
             nogoods = _normalize_nogoods_json(data)
         else:
@@ -2239,15 +2272,19 @@ def sync_agent(
         import json as json_mod
 
         data = json_mod.loads(beliefs_path.read_text())
+        in_main_file = _carry_level(data, db_path)
 
         with _with_network(db_path, write=True) as net:
-            return _sync_agent_json(
+            result = _sync_agent_json(
                 net,
                 agent_name=agent_name,
                 data=data,
                 only_in=only_in,
                 source_path=str(beliefs_path),
             )
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
     from .import_agent import sync_agent as _sync_agent
 
@@ -2281,10 +2318,11 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
 
     Reconstructs the full network: nodes with justifications, truth values,
     metadata, and nogoods. This is a lossless round-trip with export.
-    A model_calls level in the file is set on a store that has none.
+    A model_calls level in the file raises the store's to the stricter of
+    the two, before any node is written.
 
     Returns: {"nodes_imported": int, "nogoods_imported": int}, plus
-    "model_calls_in_main_file" when the level was set (see
+    "model_calls_in_main_file" when the file carries a level (see
     refuse_model_calls).
     """
     import json as json_mod
@@ -2297,6 +2335,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
 
     if pg_conninfo:
         return _pg_dispatch(pg_conninfo, domain_id, "import_json", data=data)
+
+    in_main_file = _carry_level(data, db_path)
 
     with _with_network(db_path, write=True) as net:
         imported_meta = data.get("meta")
@@ -2468,15 +2508,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
         conn.close()
 
     result = {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
-    # A model_calls level in the file is set on a store that has no key of
-    # its own; a store's own key is kept.
-    level = (data.get("meta") or {}).get("model_calls")
-    if level is not None:
-        from .model_calls import note_key_written, read_store_key, write_sqlite_key
-        if read_store_key(db_path) is None:
-            result["model_calls_in_main_file"] = write_sqlite_key(
-                db_path, str(level), only_if_absent=True)
-            note_key_written(db_path, read_store_key(db_path))
+    if in_main_file is not None:
+        result["model_calls_in_main_file"] = in_main_file
     return result
 
 
@@ -3973,6 +4006,8 @@ def merge_networks(
     if pg_conninfo:
         raise NotImplementedError("merge is not yet supported with PostgreSQL backend")
 
+    in_main_file = None if dry_run else _carry_level(theirs_data, db_path)
+
     with _with_network(db_path, write=not dry_run) as net:
         ours_nodes = {
             nid: {
@@ -4161,7 +4196,7 @@ def merge_networks(
             for c in conflicts
         ]
 
-        return {
+        result = {
             "only_ours": len(only_ours),
             "added": added if not dry_run else len(only_theirs),
             "conflicts": len(conflicts),
@@ -4170,6 +4205,9 @@ def merge_networks(
             "kept_theirs": kept_theirs,
             "conflict_details": conflict_details,
         }
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
 
 def _merge_add_node(net, nid, ndata):

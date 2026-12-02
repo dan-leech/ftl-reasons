@@ -1072,7 +1072,13 @@ class PgApi:
         return {"repos": repos}
 
     def get_network_meta(self, key):
-        """Return one key of the domain's network metadata, or None."""
+        """Return one key of the domain's network metadata, or None.
+
+        Leaves no transaction open that was not open before: on a
+        connection the caller holds idle, the read's transaction is ended.
+        """
+        was_idle = (self.conn.info.transaction_status
+                    == psycopg.pq.TransactionStatus.IDLE)
         with self.conn.cursor() as cur:
             cur.execute(
                 "SELECT value FROM rms_network_meta "
@@ -1080,6 +1086,8 @@ class PgApi:
                 (self.domain_id, key),
             )
             row = cur.fetchone()
+        if was_idle:
+            self.conn.rollback()
         return row[0] if row else None
 
     def set_network_meta(self, key, value):
@@ -2302,16 +2310,25 @@ class PgApi:
                             "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
                             (key, pid, str(imported_meta[key])),
                         )
-                # A model_calls level in the file is set on a domain that
-                # has no key of its own; a domain's own key is kept.
-                from .model_calls import STORE_KEY
+                # A model_calls level in the file raises the domain's to the
+                # stricter of the two, before any node is written.
+                from .model_calls import STORE_KEY, stricter_level
                 if imported_meta.get(STORE_KEY) is not None:
                     cur.execute(
-                        "INSERT INTO rms_network_meta (key, domain_id, value) "
-                        "VALUES (%s, %s, %s) "
-                        "ON CONFLICT (key, domain_id) DO NOTHING",
-                        (STORE_KEY, pid, str(imported_meta[STORE_KEY])),
+                        "SELECT value FROM rms_network_meta "
+                        "WHERE domain_id = %s AND key = %s FOR UPDATE",
+                        (pid, STORE_KEY),
                     )
+                    row = cur.fetchone()
+                    current = row[0] if row else None
+                    new = stricter_level(current, str(imported_meta[STORE_KEY]))
+                    if new != current:
+                        cur.execute(
+                            "INSERT INTO rms_network_meta (key, domain_id, value) "
+                            "VALUES (%s, %s, %s) "
+                            "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
+                            (STORE_KEY, pid, new),
+                        )
             self.conn.commit()
 
         with self.conn.cursor() as cur:

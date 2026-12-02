@@ -27,6 +27,15 @@ EXIT_MODEL_CALLS_REFUSED = 3
 EXIT_KEY_NOT_IN_MAIN_FILE = 4
 
 
+def _exit_if_level_not_in_main_file(result, args):
+    """After an import that carried a model_calls level: exit 4 with the
+    warning when the level could not reach the main database file."""
+    if result.get("model_calls_in_main_file") is False:
+        print(_key_not_in_main_file_warning(args.db, "set from the file"),
+              file=sys.stderr)
+        sys.exit(EXIT_KEY_NOT_IN_MAIN_FILE)
+
+
 def _key_not_in_main_file_warning(store, change):
     return (f"Warning: the {model_calls.STORE_KEY} key is {change}, but "
             f"another connection holds {store}, so a copy of its main file "
@@ -951,6 +960,7 @@ def cmd_import_agent(args):
     if result['nogoods_imported']:
         print(f"  Nogoods:   {result['nogoods_imported']}")
     print(f"\n  To revoke all: reasons retract {result['active_node']}")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_sync_agent(args):
@@ -983,6 +993,7 @@ def cmd_sync_agent(args):
         print(f"  Propagated: {result['beliefs_propagated']} (truth values recomputed)")
     if result['nogoods_imported']:
         print(f"  Nogoods:   {result['nogoods_imported']}")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_import_beliefs(args):
@@ -1013,9 +1024,7 @@ def cmd_import_json(args):
     print(f"Imported {result['nodes_imported']} nodes")
     if result['nogoods_imported']:
         print(f"Imported {result['nogoods_imported']} nogoods")
-    if result.get("model_calls_in_main_file") is False:
-        print(_key_not_in_main_file_warning(args.db, "set from the file"),
-              file=sys.stderr)
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_import_hf(args):
@@ -2246,6 +2255,7 @@ def cmd_merge(args):
 
     if not args.dry_run and (result["added"] or result["resolved"]):
         print("\nDone. Run `reasons export` to update network.json")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_sync_status(args):
@@ -3297,18 +3307,14 @@ def _model_store(args):
 
 
 def _refuse_model_calls_early(args, store):
-    """Exit before a model-calling command reads anything, if refused.
-
-    Returns the store's key as read, so it is not read again during the
-    run, or model_calls.UNREAD when it was not read.
-    """
+    """Exit before a model-calling command reads anything, if refused."""
     kind = model_calls.LANGUAGE_MODEL
     calls_model = _MODEL_CALLING_COMMANDS.get(args.command)
     if calls_model is None:
         kind = model_calls.EMBEDDING
         calls_model = _EMBEDDING_CALLING_COMMANDS.get(args.command)
     if calls_model is None or not calls_model(args):
-        return model_calls.UNREAD
+        return
     if (isinstance(store, model_calls.PgStore)
             and args.command not in _PG_MODEL_CALLING_COMMANDS):
         store = None
@@ -3323,12 +3329,9 @@ def _refuse_model_calls_early(args, store):
                   f"does not run: {reason}", file=sys.stderr)
             sys.exit(1)
         refused = model_calls.store_refusal(store, value, kind)
-    else:
-        value = model_calls.UNREAD
     if refused is not None:
         print(f"Error: {refused}", file=sys.stderr)
         sys.exit(EXIT_MODEL_CALLS_REFUSED)
-    return value
 
 
 def cmd_namespaces(args):
@@ -3724,14 +3727,18 @@ def main():
     p.add_argument("--proposer", help="Who is withdrawing")
 
     # import-agent
-    p = sub.add_parser("import-agent", help="Import another agent's beliefs with namespacing")
+    p = sub.add_parser("import-agent", help="Import another agent's beliefs with namespacing",
+                       description="Import another agent's beliefs with namespacing. "
+                                   "From a JSON export: A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("agent_name", help="Agent name (used as namespace prefix)")
     p.add_argument("beliefs_file", help="Path to the agent's beliefs.md or network.json")
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
     p.add_argument("--only-in", action="store_true", help="Only import beliefs with status IN")
 
     # sync-agent
-    p = sub.add_parser("sync-agent", help="Sync another agent's beliefs (remote wins)")
+    p = sub.add_parser("sync-agent", help="Sync another agent's beliefs (remote wins)",
+                       description="Sync another agent's beliefs (remote wins). "
+                                   "From a JSON export: A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("agent_name", help="Agent name (must match previous import)")
     p.add_argument("beliefs_file", help="Path to the agent's beliefs.md or network.json")
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
@@ -3743,7 +3750,9 @@ def main():
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
 
     # import-json
-    p = sub.add_parser("import-json", help="Import network from JSON (produced by export)")
+    p = sub.add_parser("import-json", help="Import network from JSON (produced by export)",
+                       description="Import network from JSON (produced by export). "
+                                   "A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("json_file", help="Path to JSON file")
 
     # import-hf
@@ -3948,7 +3957,9 @@ def main():
     p.add_argument("--visible-to", metavar="TAG,TAG", help="Only show nodes whose access_tags are a subset of these tags")
 
     # merge
-    p = sub.add_parser("merge", help="Merge a remote network.json into local reasons.db")
+    p = sub.add_parser("merge", help="Merge a remote network.json into local reasons.db",
+                       description="Merge a remote network.json into local reasons.db. "
+                                   "A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("theirs_file", nargs="?", default="network.json",
                    help="Path to remote network.json to merge in (default: network.json)")
     p.add_argument("--strategy", choices=["ours", "theirs", "newest", "interactive"],
@@ -4348,9 +4359,9 @@ def main():
         "model-calls": cmd_model_calls,
     }
     store = _model_store(args)
-    value = _refuse_model_calls_early(args, store)
+    _refuse_model_calls_early(args, store)
     try:
-        with model_calls.using_store(store, value):
+        with model_calls.using_store(store):
             commands[args.command](args)
     except model_calls.ModelCallsRefused as e:
         # Raised during the run (the key set meanwhile in this process):

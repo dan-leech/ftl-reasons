@@ -6,18 +6,23 @@ such calls refuse before anything is sent:
 
 - the environment variable ``REASONS_NO_MODEL``, set to anything other
   than empty or ``0``, refuses every model call, embeddings included;
-- the key ``model_calls`` in the store's own metadata (``network_meta`` in
-  SQLite, ``rms_network_meta`` in PostgreSQL). Its value is the level:
-  ``refuse`` refuses every model call, embeddings included;
-  ``refuse-language-models`` refuses language-model calls and leaves
-  embedding calls to their configured endpoint. Any other value refuses
-  every model call (fail closed); only a missing key allows.
-  ``reasons model-calls refuse [--except-embeddings]`` sets it and
-  ``reasons model-calls allow`` removes it.
+- the store's model_calls level. Its value ``refuse`` refuses every model
+  call, embeddings included; ``refuse-language-models`` refuses
+  language-model calls and leaves embedding calls to their configured
+  endpoint. Any other value refuses every model call (fail closed); only a
+  missing level allows. ``reasons model-calls refuse [--except-embeddings]``
+  sets it and ``reasons model-calls allow`` removes it.
 
-The key is written and removed by one statement of its own (never by
-rewriting the network) and then checkpointed into the main database file,
-so a copy of that file carries it; ``Storage.save`` never touches it.
+Where the level lives: in SQLite, the one-row table ``model_call_refusal``,
+created by the first write of the level and read and written by single
+statements, so that no save of the network, by this version or by a version
+that does not know the level, touches it. (Unreleased earlier builds kept it
+under the key ``model_calls`` of ``network_meta``; such a store is read as
+holding that value, and the value moves to the table at the next write of
+the level.) In PostgreSQL, the key ``model_calls`` of ``rms_network_meta``:
+no writer of that table, in this version or earlier ones, deletes keys it
+did not write. After a write in SQLite the write-ahead log is checkpointed
+into the main database file, so a copy of that file carries the level.
 
 ``invoke_model`` (and ``check_embedding_calls`` for an embedding module)
 checks both switches before anything is spawned or sent. It learns the
@@ -26,10 +31,10 @@ and which ``refuses_model_calls`` enters at the entry of each function
 handed a store that calls a model. The record is a context variable, so
 each thread of execution has its own; code that starts worker threads runs
 them through ``in_context`` so they see the record of the call that started
-them. The key is read once per record and kept with it: a change made by
-another process is seen by the next command, a change made in this process
-through ``note_key_written`` (``api.refuse_model_calls`` calls it) at once.
-A call made with no store in use consults the environment alone.
+them. The level is read from the store at every check, so a level set
+during a run, by another process or thread, stops the rest of the run; once
+a record has been refused, it stays refused without another read. A call
+made with no store in use consults the environment alone.
 
 This module imports nothing heavy, so the CLI can load it for every command.
 """
@@ -48,6 +53,7 @@ from urllib.parse import urlsplit
 
 NO_MODEL_ENV = "REASONS_NO_MODEL"
 STORE_KEY = "model_calls"
+REFUSAL_TABLE = "model_call_refusal"
 
 LEVEL_ALL = "refuse"
 LEVEL_LANGUAGE_MODELS = "refuse-language-models"
@@ -87,8 +93,8 @@ class ModelCallsRefused(BaseException):
     with exit 0. ``finally`` blocks and ``with`` exits still run.
 
     ``switch`` is "environment" or "store"; ``store`` names the store whose
-    key refused (a path, or a PostgreSQL domain; never a connection string);
-    ``level`` is the key's value.
+    level refused (a path, or a PostgreSQL domain; never a connection
+    string); ``level`` is the level's value.
     """
 
     def __init__(self, message, switch, store=None, level=None):
@@ -104,12 +110,32 @@ def env_refuses() -> bool:
 
 
 def level_refuses(value, kind=LANGUAGE_MODEL) -> bool:
-    """Whether a key value refuses a call of this kind (fail closed)."""
+    """Whether a level refuses a call of this kind (fail closed)."""
     if value is None:
         return False
     if value == LEVEL_LANGUAGE_MODELS:
         return kind == LANGUAGE_MODEL
     return True
+
+
+def _strictness(value) -> int:
+    if value is None:
+        return 0
+    if value == LEVEL_LANGUAGE_MODELS:
+        return 1
+    return 2  # refuse, or an unknown value, which counts as refuse
+
+
+def stricter_level(current, incoming):
+    """The level to keep where a store's level meets another one.
+
+    ``refuse`` over ``refuse-language-models`` over none; an unknown value
+    counts as ``refuse``. On a tie the current value stays; an unknown
+    incoming value that wins is written as ``refuse``.
+    """
+    if _strictness(incoming) > _strictness(current):
+        return incoming if incoming in KNOWN_LEVELS else LEVEL_ALL
+    return current
 
 
 def describe_store(store) -> str:
@@ -141,32 +167,42 @@ def redact(text, store) -> str:
     return text
 
 
-def _has_meta_table(conn) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master "
-        "WHERE type = 'table' AND name = 'network_meta'"
-    ).fetchone() is not None
+def _tables(conn):
+    return {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name IN (?, ?)", (REFUSAL_TABLE, "network_meta"))}
 
 
-def _read_sqlite_key(db_path):
-    # A store that does not exist yet has no key; it is not created here.
+def _read_level(conn):
+    tables = _tables(conn)
+    own = legacy = None
+    if REFUSAL_TABLE in tables:
+        row = conn.execute(
+            f"SELECT level FROM {REFUSAL_TABLE} WHERE id = 1").fetchone()
+        own = row[0] if row else None
+    if "network_meta" in tables:
+        row = conn.execute(
+            "SELECT value FROM network_meta WHERE key = ?", (STORE_KEY,)
+        ).fetchone()
+        legacy = row[0] if row else None
+    return stricter_level(own, legacy) if legacy is not None else own
+
+
+def _read_sqlite_level(db_path):
+    # A store that does not exist yet has no level; it is not created here.
+    # The read is one connection, SELECTs only, closed at once.
     path = os.fspath(db_path)
     if not os.path.isfile(path):
         return None
     conn = sqlite3.connect(path)
     try:
-        if not _has_meta_table(conn):
-            return None
-        row = conn.execute(
-            "SELECT value FROM network_meta WHERE key = ?", (STORE_KEY,)
-        ).fetchone()
+        return _read_level(conn)
     finally:
         conn.close()
-    return row[0] if row else None
 
 
 def read_store_key(store):
-    """Return the store's model_calls value, or None when it is not set.
+    """Return the store's model_calls level, or None when it is not set.
 
     An unreadable store raises; callers refuse (fail closed).
     """
@@ -176,37 +212,46 @@ def read_store_key(store):
         from .pg import PgApi
         with PgApi(store.conninfo, store.domain_id) as pg:
             return pg.get_network_meta(STORE_KEY)
-    return _read_sqlite_key(store)
+    return _read_sqlite_level(store)
 
 
-def write_sqlite_key(db_path, value, only_if_absent=False) -> bool:
-    """Set (value) or remove (None) the key by one statement of its own.
+def update_sqlite_level(db_path, update):
+    """Set the level to ``update(current level)`` in one transaction.
 
-    The statement runs in its own transaction, so it neither waits for nor
-    rewrites the rest of the network. The write-ahead log is then
-    checkpointed into the main file. Returns True when the main file holds
-    the change, False when another connection kept the checkpoint from
-    completing (the change is made, but a copy of the main file alone taken
-    now may not show it).
+    ``update`` returns the new level, or None to remove it. The level is
+    written by single statements of its own, never by rewriting the
+    network; a value left by an earlier build in network_meta is moved to
+    the table. The write-ahead log is then checkpointed into the main file.
+    Returns (in_main_file, new level): in_main_file is False when another
+    connection kept the checkpoint from completing (the change is made, but
+    a copy of the main file alone taken now may not show it).
     """
     path = os.fspath(db_path)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Store not found: {path}")
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, isolation_level=None)
     try:
-        if not _has_meta_table(conn):
+        if "network_meta" not in _tables(conn):
             raise LookupError(
                 f"{path} is not a reasons store (it has no network_meta table)")
-        with conn:
-            if value is None:
-                conn.execute("DELETE FROM network_meta WHERE key = ?",
-                             (STORE_KEY,))
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {REFUSAL_TABLE} ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), level TEXT NOT NULL)")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            new = update(_read_level(conn))
+            conn.execute("DELETE FROM network_meta WHERE key = ?",
+                         (STORE_KEY,))
+            if new is None:
+                conn.execute(f"DELETE FROM {REFUSAL_TABLE}")
             else:
-                verb = "INSERT OR IGNORE" if only_if_absent else "INSERT OR REPLACE"
                 conn.execute(
-                    f"{verb} INTO network_meta (key, value) VALUES (?, ?)",
-                    (STORE_KEY, value),
-                )
+                    f"INSERT OR REPLACE INTO {REFUSAL_TABLE} (id, level) "
+                    "VALUES (1, ?)", (str(new),))
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
         # A reader holding an older snapshot keeps the checkpoint from
         # completing; wait for it a little, then report instead of hanging.
         conn.execute("PRAGMA busy_timeout = 1000")
@@ -214,7 +259,12 @@ def write_sqlite_key(db_path, value, only_if_absent=False) -> bool:
             "PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     finally:
         conn.close()
-    return busy == 0 and log_frames == done
+    return busy == 0 and log_frames == done, new
+
+
+def write_sqlite_key(db_path, value) -> bool:
+    """Set (value) or remove (None) the level; True when a copy carries it."""
+    return update_sqlite_level(db_path, lambda current: value)[0]
 
 
 def _env_refusal():
@@ -237,13 +287,13 @@ def _allow_command(store) -> str:
 
 
 def store_refusal(store, value, kind=LANGUAGE_MODEL):
-    """A ModelCallsRefused when this key value refuses this kind, or None."""
+    """A ModelCallsRefused when this level refuses this kind, or None."""
     if store is None or not level_refuses(value, kind):
         return None
     name = describe_store(store)
     return ModelCallsRefused(
-        f"model calls are refused by the store {name} (its metadata key "
-        f"{STORE_KEY} is {value!r}); nothing was sent to a model. To allow "
+        f"model calls are refused by the store {name} (its {STORE_KEY} "
+        f"level is {value!r}); nothing was sent to a model. To allow "
         f"them, run: {_allow_command(store)}",
         switch="store", store=name, level=value,
     )
@@ -261,24 +311,15 @@ def refusal(store=None, kind=LANGUAGE_MODEL):
     return store_refusal(store, read_store_key(store), kind)
 
 
-# The record of the store in use: which store, and its key once read.
-
-_UNREAD = object()
-UNREAD = _UNREAD  # for callers that pass along a key they did not read
-
+# The record of the store in use, and the refusals it has met.
 
 class _Record:
-    __slots__ = ("store", "value", "outer")
+    __slots__ = ("store", "outer", "refused")
 
-    def __init__(self, store, value, outer):
+    def __init__(self, store, outer):
         self.store = store
-        self.value = value
         self.outer = outer
-
-    def read(self):
-        if self.value is _UNREAD:
-            self.value = read_store_key(self.store)
-        return self.value
+        self.refused = {}  # kind -> the level that refused it
 
 
 _record = contextvars.ContextVar("reasons_store_in_use", default=None)
@@ -299,40 +340,28 @@ def store_in_use():
 
 
 @contextmanager
-def using_store(store, value=_UNREAD):
-    """Make invoke_model consult this store's key; None keeps the outer one.
-
-    ``value`` is the key as already read, so it is not read again.
-    """
+def using_store(store):
+    """Make invoke_model consult this store's level; None keeps the outer one."""
     if store is None:
         yield
         return
     current = _record.get()
-    if (current is not None and value is _UNREAD
-            and _same_store(current.store, store)):
+    if current is not None and _same_store(current.store, store):
         yield
         return
-    token = _record.set(_Record(store, value, current))
+    token = _record.set(_Record(store, current))
     try:
         yield
     finally:
         _record.reset(token)
 
 
-def note_key_written(store, value) -> None:
-    """Tell the records of this store in use that its key is now value."""
-    record = _record.get()
-    while record is not None:
-        if _same_store(record.store, store):
-            record.value = value
-        record = record.outer
-
-
 def check_model_calls(kind=LANGUAGE_MODEL) -> None:
     """Raise ModelCallsRefused if a switch refuses a call of this kind.
 
-    Consults the environment, then the key of the store in use. A key that
-    cannot be read refuses (fail closed).
+    Consults the environment, then reads the level of the store in use;
+    a refusal is kept with the record, so a refused run stays refused. A
+    level that cannot be read refuses (fail closed).
     """
     refused = _env_refusal()
     if refused is not None:
@@ -340,18 +369,21 @@ def check_model_calls(kind=LANGUAGE_MODEL) -> None:
     record = _record.get()
     if record is None:
         return
+    if kind in record.refused:
+        raise store_refusal(record.store, record.refused[kind], kind)
     try:
-        value = record.read()
+        value = read_store_key(record.store)
     except Exception as e:  # noqa: BLE001 - any failure to read refuses
         name = describe_store(record.store)
         raise ModelCallsRefused(
-            f"model calls are refused because the {STORE_KEY} key of the "
+            f"model calls are refused because the {STORE_KEY} level of the "
             f"store {name} cannot be read ({redact(e, record.store)}); "
             f"nothing was sent to a model.",
             switch="store", store=name,
         ) from None
     refused = store_refusal(record.store, value, kind)
     if refused is not None:
+        record.refused[kind] = value
         raise refused
 
 
@@ -359,8 +391,8 @@ def check_embedding_calls() -> None:
     """Raise ModelCallsRefused if embedding calls are refused.
 
     For a module that sends text to an embedding endpoint: the environment
-    variable refuses them; so does the key of the store in use at any level
-    but ``refuse-language-models``.
+    variable refuses them; so does the level of the store in use at any
+    value but ``refuse-language-models``.
     """
     check_model_calls(EMBEDDING)
 
@@ -397,8 +429,7 @@ def refuses_model_calls(when=None, kind=LANGUAGE_MODEL):
     ModelCallsRefused if one refuses. ``when(arguments)`` says whether this
     call would reach a model (a mode such as dry_run may not); a call that
     would not is let through. Either way the store is put in use for the
-    duration of the call, with its key as read at entry, so invoke_model
-    sees it without reading it again.
+    duration of the call, and its level is read again at every model call.
     """
     def decorate(fn):
         signature = inspect.signature(fn)
@@ -408,22 +439,11 @@ def refuses_model_calls(when=None, kind=LANGUAGE_MODEL):
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             store = store_from_arguments(bound.arguments)
-            value = _UNREAD
             if when is None or when(bound.arguments):
-                refused = _env_refusal()
+                refused = refusal(store, kind)
                 if refused is not None:
                     raise refused
-                if store is not None:
-                    current = _record.get()
-                    if (current is not None and current.value is not _UNREAD
-                            and _same_store(current.store, store)):
-                        value = current.value
-                    else:
-                        value = read_store_key(store)
-                    refused = store_refusal(store, value, kind)
-                    if refused is not None:
-                        raise refused
-            with using_store(store, value):
+            with using_store(store):
                 return fn(*args, **kwargs)
         return wrapper
     return decorate

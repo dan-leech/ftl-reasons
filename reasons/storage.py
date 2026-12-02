@@ -11,7 +11,6 @@ from pathlib import Path
 
 from . import Node, Justification, Nogood
 from .metadata import SCHEMA_VERSION, build_meta
-from .model_calls import STORE_KEY as MODEL_CALLS_KEY
 from .network import Network
 
 
@@ -229,11 +228,7 @@ class Storage:
             self.conn.execute("DELETE FROM nogoods")
             self.conn.execute("DELETE FROM repos")
             self.conn.execute("DELETE FROM propagation_log")
-            # The model_calls key is written only by its own statement
-            # (model_calls.write_sqlite_key): a save keeps its present value,
-            # so a writer that loaded before the key changed cannot undo it.
-            self.conn.execute("DELETE FROM network_meta WHERE key != ?",
-                              (MODEL_CALLS_KEY,))
+            self.conn.execute("DELETE FROM network_meta")
 
             for node in network.nodes.values():
                 self.conn.execute(
@@ -333,8 +328,6 @@ class Storage:
             meta.setdefault("created_at", now)
             meta["updated_at"] = now
             for key, val in meta.items():
-                if key == MODEL_CALLS_KEY:
-                    continue
                 self.conn.execute(
                     "INSERT OR REPLACE INTO network_meta (key, value) VALUES (?, ?)",
                     (key, str(val)),
