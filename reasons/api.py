@@ -4401,7 +4401,10 @@ def merge_networks(
       interactive - print each conflict, return them for caller to resolve
 
     Returns: {"added": int, "only_ours": int, "conflicts": int, "resolved": int,
-              "kept_ours": int, "kept_theirs": int, "conflict_details": list[dict]}
+              "kept_ours": int, "kept_theirs": int, "conflict_details": list[dict],
+              "value_differs": list[dict]}
+    value_differs lists each node taken from theirs whose value here
+    differs from the exported one: {"id", "exported", "value", "added"}.
     """
     valid_strategies = ("ours", "theirs", "newest", "interactive")
     if strategy not in valid_strategies:
@@ -4491,6 +4494,7 @@ def merge_networks(
         kept_theirs = 0
 
         resolution_decisions = []
+        value_differs: list[dict] = []
         for conflict in conflicts:
             if strategy == "ours":
                 resolution_decisions.append((conflict, False))
@@ -4600,6 +4604,13 @@ def merge_networks(
 
             if taken:
                 _settle_taken(net, taken)
+            # The value a node takes here can differ from the one theirs
+            # exported, where its justifications give another in this store.
+            for nid, exported in sorted(taken.items()):
+                reached = net.nodes[nid].truth_value
+                if exported in ("IN", "OUT") and reached != exported:
+                    value_differs.append({"id": nid, "exported": exported,
+                                          "value": reached, "added": nid in only_theirs})
             net.stamp_links(restamp)
 
         conflict_details = [
@@ -4624,6 +4635,7 @@ def merge_networks(
             "kept_ours": kept_ours,
             "kept_theirs": kept_theirs,
             "conflict_details": conflict_details,
+            "value_differs": value_differs,
         }
 
 

@@ -2440,8 +2440,17 @@ def cmd_merge(args):
     if args.dry_run:
         print("Dry run — no changes applied\n")
 
+    differs = result.get("value_differs", [])
+
+    def print_differs(added):
+        for d in differs:
+            if d["added"] == added:
+                print(f"    {d['id']}: exported {d['exported']}, {d['value']} here "
+                      f"(its justifications give {d['value']} in this store)")
+
     if result["added"]:
         print(f"Added {result['added']} beliefs from remote")
+        print_differs(True)
     if result["only_ours"]:
         print(f"Kept {result['only_ours']} beliefs only in local")
 
@@ -2454,6 +2463,7 @@ def cmd_merge(args):
                 print(f"  Kept ours: {result['kept_ours']}")
             if result["kept_theirs"]:
                 print(f"  Kept theirs: {result['kept_theirs']}")
+                print_differs(False)
         else:
             print(f"\nConflicts: {result['conflicts']} unresolved")
 

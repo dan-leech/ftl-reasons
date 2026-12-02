@@ -161,3 +161,27 @@ class TestReplacedListIsEvaluated:
         node = load(ours).nodes["d"]
         assert len(node.justifications) == 1
         assert node.supporting_justification == 0
+
+
+class TestValueOtherThanExported:
+
+    def test_merge_output_names_a_node_whose_value_differs_from_theirs(
+            self, ours, theirs, tmp_path, capsys):
+        from reasons.cli import main
+        import sys
+        from unittest.mock import patch
+
+        api.add_node("a", "A", db_path=theirs)
+        api.add_node("d", "D", sl="a", unless="x", db_path=theirs)
+        theirs_file = export_to(theirs, tmp_path / "theirs.json")
+        api.add_node("a", "A", db_path=ours)
+        api.add_node("x", "X", db_path=ours)
+        api.add_node("d", "D", sl="a", unless="x", db_path=ours)
+
+        argv = ["reasons", "--db", ours, "merge", theirs_file, "--strategy", "theirs"]
+        with patch.object(sys, "argv", argv):
+            main()
+        out = capsys.readouterr().out
+        assert "Kept theirs: 1" in out
+        assert "d: exported IN, OUT here (its justifications give OUT in this store)" in out
+        assert value(ours, "d") == "OUT"
