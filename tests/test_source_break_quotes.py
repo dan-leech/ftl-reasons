@@ -6,11 +6,31 @@ seen quotation that is no longer found breaks the node; one never found is
 reported as unverified and never breaks it.
 """
 
+import pytest
+
 from reasons import api
 from tests.test_cli import run_cli
-from tests.test_source_break import (  # noqa: F401  (fixtures)
-    _commit, _edit, _insert, _meta, _premise, _tv, db, repo,
+from tests.test_source_break import (
+    GUIDE, _commit, _edit, _git, _insert, _meta, _premise, _tv, _write,
 )
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A git repository with guide.md and a store beside it."""
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    _write(tmp_path / "guide.md", GUIDE)
+    _commit(tmp_path, "init")
+    return tmp_path
+
+
+@pytest.fixture
+def db(repo):
+    path = str(repo / "reasons.db")
+    api.init_db(db_path=path)
+    return path
 
 QUOTED = "The guide says «The cache is flushed on every write.»"
 NEVER = "The guide says «The cache is never flushed at all.»"
