@@ -445,6 +445,12 @@ class TestReviewBeliefsApi:
 
 class TestCmdReviewBeliefs:
 
+    @pytest.fixture(autouse=True)
+    def _in_tmp_path(self, tmp_path, monkeypatch):
+        # Without --report-dir or --no-report, review-beliefs writes its JSON
+        # report to reviews/ in the working directory.
+        monkeypatch.chdir(tmp_path)
+
     @pytest.fixture
     def db_path(self, tmp_path):
         db = str(tmp_path / "test.db")
