@@ -171,28 +171,37 @@ it stays OUT until someone re-reads it with `review-source`.
   numbers, has MOVED; a pin any of whose lines it touches has changed, even if
   the same text appears elsewhere. `--retract` re-pins a move at HEAD when the
   file is as committed there, prints the new pin, and also advances the commit
-  of a fresh pin to HEAD, so the next mapping spans only the changes since.
+  of a fresh pin to HEAD (only where the file is as committed there), so the
+  next mapping spans only the changes since; each advanced pin is printed as a
+  `pin-lines` line (ADVANCED) for the data a store is rebuilt from.
   Where the pinned commit cannot be read (no `--sha`, a commit missing from a
   shallow clone, a file outside git), the text is searched for: found once
-  elsewhere it has DRIFTED, reported with the pin it would take, never broken
-  and never re-pinned by itself (`review-source --accept` takes it); found
-  nowhere or more than once, it has changed. CI that checks pins should fetch
+  elsewhere it has DRIFTED: unverified, since a drift may be a change. It is
+  reported with the text now at the old lines and the pin it would take,
+  never broken and never re-pinned by itself; `review-source` shows the
+  pinned text, the text now at the old lines and the text at the proposed
+  lines, and `--accept` takes the pin. Found nowhere or more than once, the
+  text has changed. CI that checks pins should fetch
   the pinned history.
 - **What counts as a change.** Line endings do not (CRLF is read as LF).
   Trailing spaces and tab-to-space reformatting inside the pinned lines do:
   they change the text. A change just outside the pinned lines is not seen.
 - **Gone or unresolved.** Sources resolve only through the store's directory
-  and the registered repositories (not the current directory). A root is
-  trusted when it holds at least one of the sources the store cites under it,
-  git repository or not. A file missing under a trusted root is gone. Under a
-  root that holds none of its cited sources (a store copied away from them, a
-  wrong path), a registered path that is missing, or a repository that is not
-  registered, the source is UNRESOLVED: reported, counted apart, never broken.
-  So when the last cited file of a root is removed, its nodes read as
-  unresolved, not gone.
+  and the registered repositories (not the current directory); an absolute
+  source's root is its own directory. A root is trusted when one of the
+  sources cited under it is there and still agrees with what the store
+  recorded: its pinned text stands somewhere in it, or its whole-file hash is
+  unchanged, or the root's git repository holds the pinned commit with the
+  pinned text. Under a trusted root a missing file is gone. Under any other
+  root (a store copied away from its sources, even beside an unrelated file
+  of a cited name; a wrong or missing path; a repository not registered) every
+  source is UNRESOLVED: reported, counted apart, never broken. The cost: a
+  root outside git, or whose pins carry no readable commit, in which every
+  cited file has changed reads as unresolved, not broken, until one of them
+  is reviewed or re-pinned; so does a root whose last cited file is removed.
 - **Exit codes.** 0: all judged, nothing broken. 3: a ground is broken
-  (retracted, with `--retract`). 4: nothing broken, but a source is
-  unresolved. 1 is an error and 2 a usage error, as for every command. A build
+  (retracted, with `--retract`). 4: nothing broken, something not judged (a
+  source unresolved, or a pin drifted). 1 is an error and 2 a usage error, as for every command. A build
   that retracts and goes on can run `reasons check-sources --retract || [ $? -eq 3 ]`.
 - **Quotations.** A quotation in a node's text (`«…»`, `“…”`, `"…"`) breaks
   the node only when it was recorded as found and is no longer found in the
@@ -301,7 +310,7 @@ only.
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text; prints the pin as a command to keep with data. `--lines-hash H [--sha S]` stores a pin from data as given, without reading the file (the hash must be 64 hex characters; a commit not in the repository is kept as unverified, with a warning; a pin without `--sha` on a file in git is warned about, since its moves can only drift) |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
-| `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved by git's line mapping) or a file gone from a trusted root breaks a node; text found once elsewhere without a readable pinned commit is DRIFTED (reported, not broken); a source under an untrusted, missing or unregistered root is UNRESOLVED and never broken. Report only. Exit codes: 0 nothing broken, 3 broken, 4 unresolved only. `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
+| `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved by git's line mapping) or a file gone from a trusted root breaks a node; text found once elsewhere without a readable pinned commit is DRIFTED (reported, not broken); a source under an untrusted, missing or unregistered root is UNRESOLVED and never broken. Report only. Exit codes: 0 all judged and nothing broken, 3 broken, 4 nothing broken but something not judged (unresolved or drifted). `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
 | `reasons record-quotes ID` | Record which quotations in a node's text stand in its sources now, or as given from data (`--quote TEXT`, repeatable, or `--none`; a quotation not found now needs `--was-seen`); check-sources breaks a node only on a recorded quotation that is gone. Prints the record as a command to keep with data |
 | `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |

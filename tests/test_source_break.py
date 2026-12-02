@@ -112,7 +112,8 @@ H = "ab" * 32
 
 def _keep_root_trusted(repo, db):
     """Cite one more file under the store's directory, so that the root stays
-    trusted (it holds a cited source) when guide.md goes."""
+    trusted (it holds a cited source that agrees with the store) when
+    guide.md goes or changes."""
     _write(repo / "other.md", ["kept"])
     _commit(repo)
     _premise(db, "other", "claim on other.md", source="other.md")
@@ -330,6 +331,7 @@ class TestJudgeAndBreak:
         assert api.export_network(db_path=db)["nodes"] == before
 
     def test_whole_file_hash_only_reports(self, repo, db):
+        _keep_root_trusted(repo, db)
         _premise(db, "loose", "The guide covers caching")
         _edit(repo, 8, "Reads flush nothing.")
         result = api.check_sources(retract=True, db_path=db)
@@ -373,7 +375,8 @@ class TestJudgeAndBreak:
         assert code == 3
         assert "BROKEN  strict" in out
         assert "2 checked: 1 broken (0 quotation gone, 1 pinned text changed, 0 gone), " \
-               "0 moved, 0 drifted, 0 unverified, 0 unresolved, 0 changed (whole file)" in out
+               "0 moved, 0 drifted (unverified), 0 quotation(s) never seen, 0 unresolved, " \
+               "0 changed (whole file)" in out
         assert _tv(db, "strict") == "IN"
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
         assert code == 3 and "Retracted strict" in out
@@ -464,7 +467,41 @@ class TestRoots:
         result = api.check_sources(retract=True, db_path=str(copy))
         assert result["broken"] == [] and result["went_out"] == []
         assert len(result["unresolved"]) == 5
-        assert "none of the sources cited under" in result["unresolved"][0]["why"]
+        assert "agrees with the store" in result["unresolved"][0]["why"]
+
+    def test_a_store_copied_beside_one_unrelated_file_of_a_cited_name_retracts_nothing(
+            self, repo, db, tmp_path_factory):
+        for i in range(5):
+            _write(repo / f"f{i}.md", [f"text of f{i}", "more"])
+        _commit(repo)
+        for i in range(5):
+            _premise(db, f"n{i}", f"claim {i}", 1, 1, source=f"f{i}.md")
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "f0.md", ["something else entirely", "other"])
+        (elsewhere / "reasons.db").write_bytes((repo / "reasons.db").read_bytes())
+        result = api.check_sources(retract=True, db_path=str(elsewhere / "reasons.db"))
+        assert result["broken"] == [] and result["went_out"] == []
+        assert len(result["unresolved"]) == 5
+
+    def test_a_git_root_whose_one_cited_file_changed_is_trusted_by_its_commit(
+            self, repo, db):
+        _premise(db, "strict", "The parser is strict", 3, 4)
+        _edit(repo, 3, "The parser accepts lenient mode input.")
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["strict"] and result["unresolved"] == []
+
+    def test_absolute_paths_vouch_only_for_their_own_directory(self, db, tmp_path_factory):
+        x = tmp_path_factory.mktemp("x")
+        y = tmp_path_factory.mktemp("y")
+        _write(x / "a.md", ["x one", "x two"])
+        _write(y / "b.md", ["y one", "y two"])
+        for nid, path in (("nx", x / "a.md"), ("ny", y / "b.md")):
+            _premise(db, nid, f"claim {nid}", 2, 2, source=str(path))
+        y.rename(y.parent / (y.name + "-moved"))
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == ["ny"]
 
     def test_a_root_holding_four_of_five_cited_files_reports_the_fifth_gone(self, repo, db):
         for name in "abcde":
@@ -499,6 +536,7 @@ class TestRootOutsideGit:
     def notes(self, tmp_path_factory):
         root = tmp_path_factory.mktemp("notes")
         _write(root / "n.md", ["Notes", "", "The rule is alpha.", "Keep it.", "", "End"])
+        _write(root / "o.md", ["Other notes"])
         store = tmp_path_factory.mktemp("store")
         db = str(store / "reasons.db")
         api.init_db(db_path=db)
@@ -506,6 +544,7 @@ class TestRootOutsideGit:
         api.add_node("rule", "The rule is alpha", source="notes/n.md", db_path=db)
         api.add_node("loose", "The notes exist", source="notes/n.md", db_path=db)
         api.add_node("dep", "derived", sl="rule", db_path=db)
+        api.add_node("other", "Other notes exist", source="notes/o.md", db_path=db)
         api.hash_sources(db_path=db)
         api.pin_lines("rule", 3, 3, db_path=db)
         return root, db
@@ -513,7 +552,7 @@ class TestRootOutsideGit:
     def test_an_untouched_root_outside_git_is_judged_fresh(self, notes):
         root, db = notes
         result = api.check_sources(db_path=db)
-        assert result["unresolved"] == [] and result["checked"] == 2
+        assert result["unresolved"] == [] and result["checked"] == 3
         _, _, code = run_cli("check-sources", db_path=db)
         assert code == 0
 
@@ -529,16 +568,32 @@ class TestRootOutsideGit:
         root, db = notes
         _write(root / "n.md", ["Title", "Notes", "", "The rule is alpha.", "Keep it.", "", "End"])
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 0
-        assert "DRIFTED rule" in out and "lines 3-3 -> 4-4" in out
+        assert code == 4
+        assert "DRIFTED rule" in out and "lines 3-3 -> 4-4" in out and "unverified" in out
+        assert "now at lines 3-3: |" in out
         assert "proposed pin: reasons pin-lines rule 4 4" in out
+        assert "1 drifted (unverified)" in out
         assert _meta(db, "rule")["pinned_lines"] == "3-3" and _tv(db, "rule") == "IN"
         preview = api.review_source("rule", db_path=db)
         assert preview["pin"]["pinned_lines"] == "4-4"
         assert preview["old_text"] == "The rule is alpha."
+        assert preview["text_at_old_lines"] == ""
+        out, _, _ = run_cli("review-source", "rule", db_path=db)
+        assert "now at the old lines 3-3" in out and "at the proposed lines 4-4" in out
         api.review_source("rule", accept=True, reviewer="alice", db_path=db)
         assert _meta(db, "rule")["pinned_lines"] == "4-4"
         assert api.check_sources(db_path=db)["drifted"] == []
+
+    def test_a_root_where_every_cited_file_changed_is_unresolved(self, notes):
+        # The cost of trusting a root by content: outside git, with every cited
+        # file changed, nothing tells this root from an unrelated directory.
+        root, db = notes
+        _write(root / "n.md", ["Notes", "", "The rule is beta.", "Keep it.", "", "End"])
+        _write(root / "o.md", ["Other notes, rewritten"])
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == [] and result["went_out"] == []
+        assert sorted(u["node_id"] for u in result["unresolved"]) == ["loose", "other", "rule"]
+        assert "agrees with the store" in result["unresolved"][0]["why"]
 
     def test_a_drifted_text_found_twice_is_changed(self, notes):
         root, db = notes
@@ -567,15 +622,42 @@ class TestMoveByLineMapping:
         assert _broken_ids(result) == ["f-none"]
         assert _meta(db, "f-none")["pinned_lines"] == "3-3"
 
-    def test_retract_advances_a_fresh_pin_to_head(self, repo, db):
+    def test_retract_advances_a_fresh_pin_to_head_and_prints_it(self, repo, db):
         _strict_network(db)
         _edit(repo, 8, "Reads flush nothing.")
         sha = _commit(repo)
-        result = api.check_sources(retract=True, db_path=db)
-        assert result["advanced"] == 2
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 0
+        h = _meta(db, "strict")["pinned_lines_hash"]
+        assert f"ADVANCED strict  new pin: reasons pin-lines strict 3 4 --lines-hash {h} " \
+               f"--sha {sha}" in out
         assert _meta(db, "strict")["pinned_sha"] == sha
-        _edit(repo, 1, "Handbook")
-        assert api.check_sources(retract=True, db_path=db)["advanced"] == 0  # not committed
+
+    def test_retract_lists_advanced_pins_in_json(self, repo, db):
+        _strict_network(db)
+        _edit(repo, 8, "Reads flush nothing.")
+        sha = _commit(repo)
+        out, _, _ = run_cli("check-sources", "--retract", "--format", "json", db_path=db)
+        advanced = json.loads(out)["advanced"]
+        assert [(p["node_id"], p["pinned_sha"]) for p in advanced] == \
+            [("cache", sha), ("strict", sha)]
+
+    def test_no_advance_while_the_file_differs_from_head(self, repo, db):
+        _strict_network(db)
+        old = _meta(db, "strict")["pinned_sha"]
+        _edit(repo, 8, "Reads flush nothing.")
+        _commit(repo)
+        _edit(repo, 1, "Handbook")  # not committed: HEAD does not hold the file as it is
+        assert api.check_sources(retract=True, db_path=db)["advanced"] == []
+        assert _meta(db, "strict")["pinned_sha"] == old
+
+    def test_report_mode_never_advances(self, repo, db):
+        _strict_network(db)
+        old = _meta(db, "strict")["pinned_sha"]
+        _edit(repo, 8, "Reads flush nothing.")
+        _commit(repo)
+        assert api.check_sources(db_path=db)["advanced"] == []
+        assert _meta(db, "strict")["pinned_sha"] == old
 
     def test_a_pin_from_data_without_sha_drifts_on_an_insert(self, repo, db):
         api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
@@ -721,6 +803,7 @@ class TestReview:
         assert [r["node_id"] for r in api.awaiting_review(db_path=db)] == ["cache"]
 
     def test_without_the_old_text_accept_asks_for_lines(self, repo, db):
+        _keep_root_trusted(repo, db)
         api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
         api.pin_lines("strict", 3, 4, lines_hash=hash_lines(repo / "guide.md", 3, 4),
                       sha="deadbeef" * 5, db_path=db)

@@ -12,7 +12,7 @@ from reasons import api
 from tests.test_cli import run_cli
 from reasons.check_stale import hash_lines
 from tests.test_source_break import (
-    GUIDE, _commit, _edit, _git, _insert, _meta, _premise, _tv, _write,
+    GUIDE, _commit, _edit, _git, _insert, _keep_root_trusted, _meta, _premise, _tv, _write,
 )
 
 
@@ -52,6 +52,7 @@ class TestQuotations:
         assert "quotations_seen" not in _meta(db, "never")
 
     def test_a_seen_quotation_that_is_gone_breaks(self, repo, db):
+        _keep_root_trusted(repo, db)
         _premise(db, "cache", QUOTED)
         api.add_node("fast", "Writes are durable", sl="cache", db_path=db)
         api.check_sources(retract=True, db_path=db)
@@ -79,6 +80,7 @@ class TestQuotations:
         assert api.check_sources(retract=True, db_path=db)["broken"] == []
 
     def test_accept_takes_the_quotations_as_they_stand(self, repo, db):
+        _keep_root_trusted(repo, db)
         _premise(db, "cache", QUOTED)
         api.check_sources(retract=True, db_path=db)
         _edit(repo, 7, "The cache is flushed on every second write.")
@@ -91,6 +93,7 @@ class TestQuotations:
         assert [u["node_id"] for u in result["unverified"]] == ["cache"]
 
     def test_explain_gives_the_quotation_that_is_gone(self, repo, db):
+        _keep_root_trusted(repo, db)
         _premise(db, "cache", QUOTED)
         api.check_sources(retract=True, db_path=db)
         _edit(repo, 7, "The cache is flushed on every second write.")
@@ -128,6 +131,7 @@ class TestRecordFromData:
         assert code == 1 and "not a quotation in the text" in err
 
     def test_accept_prints_the_record_for_the_data(self, repo, db):
+        _keep_root_trusted(repo, db)
         _premise(db, "cache", QUOTED + " and «Reads never flush the cache.»")
         api.check_sources(retract=True, db_path=db)
         _edit(repo, 7, "The cache is flushed on every second write.")
@@ -192,10 +196,20 @@ class TestRebuiltStoreWithAQuotation:
 GONE_LINE = "The cache is flushed on every second write."
 
 
+def _second_quoted_file(repo, db):
+    """A second cited file whose recorded quotation stays found, so that the
+    store's directory stays trusted when guide.md changes (no hash-sources)."""
+    _write(repo / "other.md", ["Other: the log is rotated every night."])
+    api.add_node("other", "It says «the log is rotated every night.»", source="other.md",
+                 db_path=db)
+    run_cli("record-quotes", "other", db_path=db)
+
+
 class TestBuiltAsAUserDoes:
     """No hash-sources call: add --source, record-quotes, then check."""
 
     def test_a_gone_quotation_on_a_node_never_hashed_breaks_without_a_crash(self, repo, db):
+        _second_quoted_file(repo, db)
         api.add_node("cache", QUOTED, source="guide.md", db_path=db)
         api.add_node("fast", "Writes are durable", sl="cache", db_path=db)
         assert _meta(db, "cache").get("pinned_lines") is None
@@ -227,6 +241,7 @@ class TestWasSeen:
         assert "quotations_seen" not in _meta(db, "cache")
 
     def test_with_was_seen_it_is_recorded_and_breaks_at_the_next_check(self, repo, db):
+        _second_quoted_file(repo, db)
         api.add_node("cache", QUOTED, source="guide.md", db_path=db)
         _edit(repo, 7, GONE_LINE)
         _, err, code = run_cli("record-quotes", "cache", "--was-seen", "--quote", QUOTE,
@@ -283,3 +298,32 @@ class TestPinAndQuotationTogether:
         assert _broken_ids(result) == ["cache"]
         assert [e["kind"] for e in _meta(db, "cache")["source_break"]["evidence"]] == \
             ["quotation_missing"]
+
+
+class TestTrustByQuotation:
+
+    def test_a_recorded_quotation_found_makes_its_root_trusted(self, repo, db, tmp_path_factory):
+        root = tmp_path_factory.mktemp("notes")
+        _write(root / "a.md", ["Alpha: the cache is flushed on every write.", "end"])
+        _write(root / "b.md", ["Beta: reads never flush the cache at all.", "end"])
+        api.add_repo("notes", str(root), db_path=db)
+        api.add_node("a", "It says «the cache is flushed on every write.»",
+                     source="notes/a.md", db_path=db)
+        api.add_node("b", "It says «reads never flush the cache at all.»",
+                     source="notes/b.md", db_path=db)
+        run_cli("record-quotes", "a", db_path=db)
+        run_cli("record-quotes", "b", db_path=db)
+        _write(root / "b.md", ["Beta: reads flush the cache now.", "end"])
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["b"] and result["unresolved"] == []
+
+    def test_a_store_copied_beside_a_file_of_a_cited_name_breaks_no_quotation(
+            self, repo, db, tmp_path_factory):
+        api.add_node("cache", QUOTED, source="guide.md", db_path=db)
+        run_cli("record-quotes", "cache", db_path=db)
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "guide.md", ["an unrelated guide"])
+        (elsewhere / "reasons.db").write_bytes((repo / "reasons.db").read_bytes())
+        result = api.check_sources(retract=True, db_path=str(elsewhere / "reasons.db"))
+        assert result["broken"] == [] and result["went_out"] == []
+        assert [u["node_id"] for u in result["unresolved"]] == ["cache"]
