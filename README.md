@@ -210,6 +210,21 @@ reasons list --challenged
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
+## Suspect links and older versions
+
+A version of `reasons` from before link fingerprints opens a store written
+by this one and writes to it without error, but it rewrites every
+justification without its fingerprints: after any write by such a version
+every link of the store is unstamped, flags included, and a premise
+rewritten before that write is no longer seen. `reasons check-links` then
+lists every link as `UNSTAMPED` and exits 3. `reasons stamp-links` without
+`--from` would record the present text of each target as read, so it is not
+the remedy here; `reasons stamp-links --from FILE`, with an export this
+version took before the older version wrote the store, restores the
+fingerprints that export held, flags included, for each justification whose
+structure is unchanged. The older version's write cannot be prevented from
+this side.
+
 ## Semantic search
 
 `reasons search` matches words. `reasons similar` ranks nodes by the cosine

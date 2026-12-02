@@ -203,3 +203,26 @@ class TestCheckLinksListsUnstamped:
         out, err, code = run_cli("check-links", db_path=db)
         assert code == 0
         assert "UNSTAMPED" not in out
+
+    def test_fingerprints_erased_by_an_older_write_come_back_from_an_export(
+            self, db, tmp_path):
+        api.add_node("p", "P v1", db_path=db)
+        api.add_node("q", "Q", db_path=db)
+        api.add_node("d", "D", sl="p,q", db_path=db)
+        rewrite_text(db, "p", "P v2")
+        export = tmp_path / "before.json"
+        export.write_text(json.dumps(api.export_network(db_path=db)))
+        # A version without fingerprints writes the store: none is left.
+        api.clear_network_cache(db)
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE justifications SET link_hashes_json = '{}'")
+        conn.commit()
+        conn.close()
+        out, err, code = run_cli("check-links", db_path=db)
+        assert code == 3
+        assert "UNSTAMPED  d j0 <- p (antecedent)" in out
+        assert "UNSTAMPED  d j0 <- q (antecedent)" in out
+        out, err, code = run_cli("stamp-links", "--from", str(export), db_path=db)
+        assert code == 0
+        assert suspects(db) == [("d", 0, "p")]
+        assert api.check_links(db_path=db)["unstamped"] == 0
