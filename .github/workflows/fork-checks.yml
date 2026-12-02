@@ -1,0 +1,88 @@
+# Checks the fork runs on its own branches, beside the upstream workflow
+# (tests.yml, left unchanged so merges from upstream stay free of conflicts).
+name: Fork checks
+
+on:
+  push:
+    branches:
+      - work
+      - main
+      - "feature/**"
+      - "fix/**"
+      - "test/**"
+      - "ci/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests with coverage (SQLite)
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Run tests
+        run: uv run --extra test pytest tests/ -v --cov=reasons --cov-report=term
+
+  test-postgres:
+    name: Tests with PostgreSQL
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.12"
+      DATABASE_URL: postgresql://reasons:reasons@localhost:5432/reasons_test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: reasons
+          POSTGRES_PASSWORD: reasons
+          POSTGRES_DB: reasons_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U reasons -d reasons_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      # test-pg holds psycopg; test holds pyyaml, which other test modules import.
+      - name: Run tests
+        run: uv run --extra test --extra test-pg pytest tests/ -v
+
+  lint:
+    name: Lint (error classes only)
+    # The fixes for the findings on upstream's main live on their own branch;
+    # until a branch carries them, it would fail here, so lint runs on work
+    # and on pull requests only.
+    if: github.ref == 'refs/heads/work' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Ruff (syntax errors and pyflakes)
+        run: uvx ruff@0.17.6 check --select E9,F .
