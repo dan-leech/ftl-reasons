@@ -3274,7 +3274,13 @@ _MODEL_CALLING_COMMANDS = {
     "verify": lambda a: not a.dry_run,
 }
 
-# Of those, the ones that run on PostgreSQL; the rest refuse --pg themselves.
+# Commands that send store text to an embedding endpoint, in the same form.
+# They are refused by REASONS_NO_MODEL and by the key at level refuse (or an
+# unknown value), not at refuse-language-models.
+_EMBEDDING_CALLING_COMMANDS = {}
+
+# Of the model-calling commands, the ones that run on PostgreSQL; the rest
+# refuse --pg themselves.
 _PG_MODEL_CALLING_COMMANDS = {"list-negative", "report", "report-gated", "verify"}
 
 
@@ -3296,7 +3302,11 @@ def _refuse_model_calls_early(args, store):
     Returns the store's key as read, so it is not read again during the
     run, or model_calls.UNREAD when it was not read.
     """
+    kind = model_calls.LANGUAGE_MODEL
     calls_model = _MODEL_CALLING_COMMANDS.get(args.command)
+    if calls_model is None:
+        kind = model_calls.EMBEDDING
+        calls_model = _EMBEDDING_CALLING_COMMANDS.get(args.command)
     if calls_model is None or not calls_model(args):
         return model_calls.UNREAD
     if (isinstance(store, model_calls.PgStore)
@@ -3312,7 +3322,7 @@ def _refuse_model_calls_early(args, store):
                   f"{model_calls.describe_store(store)}, so the command "
                   f"does not run: {reason}", file=sys.stderr)
             sys.exit(1)
-        refused = model_calls.store_refusal(store, value)
+        refused = model_calls.store_refusal(store, value, kind)
     else:
         value = model_calls.UNREAD
     if refused is not None:

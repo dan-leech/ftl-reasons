@@ -685,13 +685,16 @@ class TestHandlerNeverRuns:
         assert ran == []
         assert transport == []
 
-    def test_ask_dual_refuses_at_api_entry(self, switch, store, transport):
+    def test_ask_dual_refuses_at_api_entry(self, switch, store, transport,
+                                           capsys):
         from reasons import ask as ask_mod
         with pytest.raises(BaseException) as exc_info:
             ask_mod.ask("alpha", no_synth=True, dual=True,
                         sources_db="chunks.db", db_path=store)
         assert refused_type_name(exc_info) == "ModelCallsRefused"
         assert transport == []
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
 
     def test_cli_puts_the_store_in_use(self, store, cwd, monkeypatch):
         from reasons.model_calls import store_in_use
@@ -983,6 +986,37 @@ class TestStoreRecord:
                 {"alpha": "Alpha holds.", "beta": "Beta has a bug."},
                 batch_size=1, parallel=2)
         assert seen and all(s == store for s in seen)
+
+
+class TestEmbeddingCommandTable:
+    """A command listed as calling an embedding endpoint is refused early
+    by the environment and by the level refuse, not by
+    refuse-language-models."""
+
+    @pytest.fixture
+    def listed(self, monkeypatch):
+        monkeypatch.setattr("reasons.cli._EMBEDDING_CALLING_COMMANDS",
+                            {"show": lambda a: True})
+        return trap_command(monkeypatch, "show")
+
+    @pytest.mark.parametrize("value", ["refuse", "Refuse"])
+    def test_refused_by_level_refuse(self, value, listed, store, cwd):
+        set_store_key(store, value)
+        out, err, code = run_cli("show", "alpha", db_path=store)
+        assert code == REFUSED_EXIT
+        assert listed == []
+
+    def test_refused_by_env(self, listed, store, cwd, monkeypatch):
+        monkeypatch.setenv(ENV, "1")
+        out, err, code = run_cli("show", "alpha", db_path=store)
+        assert code == REFUSED_EXIT
+        assert listed == []
+
+    def test_left_by_language_model_level(self, listed, store, cwd):
+        set_store_key(store, LANG_ONLY)
+        out, err, code = run_cli("show", "alpha", db_path=store)
+        assert code == 0
+        assert listed == ["show"]
 
 
 class TestKeyValues:
