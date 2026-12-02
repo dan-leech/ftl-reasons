@@ -212,7 +212,9 @@ it stays OUT until someone re-reads it with `review-source`.
   at an earlier read (checked against the file at the pinned commit where git
   has it). A quotation never recorded as found (a scare quote, a
   misquotation) is reported as UNVERIFIED and breaks nothing. A recorded
-  quotation that is gone breaks the node whatever its pin says; a pin that
+  quotation found in a cited file also makes its root trusted; under an
+  untrusted root a node's quotations are not judged, as nothing of it is. A
+  recorded quotation that is gone breaks the node whatever its pin says; a pin that
   moved or drifted while every recorded quotation is found is reported as
   such. `review-source --accept` replaces the record with the quotations found
   then: a gone quotation is dropped, meaning the text holds without it.
