@@ -1276,11 +1276,16 @@ def cmd_pin_update(args):
 
 def cmd_pin_lines(args):
     _require_sqlite(args, "pin-lines")
+    if args.sha and not args.lines_hash:
+        print("Error: --sha is taken only with --lines-hash", file=sys.stderr)
+        sys.exit(1)
     try:
         result = api.pin_lines(
             node_id=args.node_id,
             line_start=args.start,
             line_end=args.end,
+            lines_hash=args.lines_hash,
+            sha=args.sha,
             db_path=args.db,
         )
     except (KeyError, ValueError) as e:
@@ -1291,9 +1296,25 @@ def cmd_pin_lines(args):
     sha = result["pinned_sha"][:12] if result.get("pinned_sha") else "(none)"
     auto = " (auto-pinned SHA)" if result.get("auto_pinned") else ""
     print(f"  PINNED  {result['node_id']}  lines {lines}  sha {sha}{auto}")
+    if result.get("sha_verified") is False:
+        print(f"  WARNING: commit {result['pinned_sha']} was not found in the repository "
+              "of the source (or the source was not found); kept as unverified, so the "
+              "pinned text cannot be read back from git")
     if not result.get("lines_hash"):
         print("  (no lines hash: source not found, binary or not UTF-8; "
               "check-stale checks the whole file)")
+    else:
+        print(f"  data:   {_pin_command(result)}")
+
+
+def _pin_command(pin):
+    """The pin as a pin-lines command, to keep with the data a store is built from."""
+    start, end = pin["pinned_lines"].split("-")
+    command = (f"reasons pin-lines {pin['node_id']} {start} {end} "
+               f"--lines-hash {pin['pinned_lines_hash']}")
+    if pin.get("pinned_sha"):
+        command += f" --sha {pin['pinned_sha']}"
+    return command
 
 
 def cmd_compact(args):
@@ -3734,6 +3755,11 @@ def main():
     p.add_argument("node_id", help="Belief ID to pin")
     p.add_argument("start", type=int, help="Start line number (1-based)")
     p.add_argument("end", type=int, help="End line number (inclusive)")
+    p.add_argument("--lines-hash", metavar="HASH",
+                   help="Store this hash of the lines' text as given, without reading "
+                        "the file (a pin carried in data from an earlier read)")
+    p.add_argument("--sha", metavar="SHA",
+                   help="With --lines-hash: the commit the lines were read at")
 
     # compact
     p = sub.add_parser("compact", help="Token-budgeted belief state summary")

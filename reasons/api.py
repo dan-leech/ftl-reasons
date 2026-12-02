@@ -2932,13 +2932,19 @@ def pin_lines(
     line_start: int,
     line_end: int,
     repos: dict[str, str] | None = None,
+    lines_hash: str | None = None,
+    sha: str | None = None,
     db_path: str = DEFAULT_DB,
 ) -> dict:
     """Set pinned_lines metadata on a node.
 
-    If the node doesn't have a pinned_sha yet, auto-pins it.
+    If the node doesn't have a pinned_sha yet, auto-pins it. With
+    lines_hash (and optionally sha) the pin is stored as given, without
+    reading the source file: a pin carried in data from an earlier read
+    (see check_stale.pin_lines for the checks made on it).
 
-    Returns: {"node_id", "pinned_lines", "pinned_sha", "auto_pinned"}
+    Returns: {"node_id", "pinned_lines", "pinned_sha", "auto_pinned",
+              "lines_hash", "pinned_lines_hash"[, "sha_verified"]}
     """
     from pathlib import Path as P
     from .check_stale import pin_lines as _pin_lines
@@ -2953,7 +2959,8 @@ def pin_lines(
             repo_paths = {k: P(v) for k, v in repo_paths.items()}
 
         return _pin_lines(net, node_id, line_start, line_end,
-                          repos=repo_paths, db_dir=db_dir)
+                          repos=repo_paths, db_dir=db_dir,
+                          lines_hash=lines_hash, sha=sha)
 
 
 def compact(budget: int = 500, truncate: bool = True, visible_to: list[str] | None = None,

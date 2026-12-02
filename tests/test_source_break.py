@@ -107,6 +107,63 @@ def _insert(repo, index, text):
     _write(repo / "guide.md", lines)
 
 
+H = "ab" * 32
+
+
+# --- The pin is settable from data ---
+
+
+class TestPinFromData:
+
+    def test_pin_lines_takes_the_hash_and_commit_from_data(self, repo, db):
+        sha = _git(repo, "rev-parse", "HEAD")
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        result = api.pin_lines("strict", 3, 4, lines_hash=H, sha=sha, db_path=db)
+        meta = _meta(db, "strict")
+        assert (meta["pinned_lines"], meta["pinned_lines_hash"], meta["pinned_sha"]) == \
+            ("3-4", H, sha)
+        assert result["sha_verified"] is True
+        assert "pinned_sha_unverified" not in meta
+
+    def test_pin_from_data_may_run_past_the_current_file(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        api.pin_lines("strict", 40, 41, lines_hash=H, db_path=db)
+        assert _meta(db, "strict")["pinned_lines"] == "40-41"
+
+    def test_a_malformed_lines_hash_is_refused(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        for bad in ("nothex", "AB" * 32, "ab" * 31, "zz" * 32):
+            with pytest.raises(ValueError, match="64 lowercase hex"):
+                api.pin_lines("strict", 3, 4, lines_hash=bad, db_path=db)
+        _, err, code = run_cli("pin-lines", "strict", "3", "4", "--lines-hash", "nothex",
+                               db_path=db)
+        assert code == 1 and "64 lowercase hex" in err
+        assert "pinned_lines" not in _meta(db, "strict")
+
+    def test_a_commit_that_does_not_exist_is_kept_as_unverified(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        out, _, code = run_cli("pin-lines", "strict", "3", "4", "--lines-hash", H,
+                               "--sha", "deadbeef" * 5, db_path=db)
+        assert code == 0
+        assert "not found in the repository" in out
+        meta = _meta(db, "strict")
+        assert meta["pinned_sha"] == "deadbeef" * 5
+        assert meta["pinned_sha_unverified"] is True
+
+    def test_pin_lines_cli_prints_the_pin_in_data_form(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        out, _, code = run_cli("pin-lines", "strict", "3", "4", db_path=db)
+        assert code == 0
+        h = hash_lines(repo / "guide.md", 3, 4)
+        sha = _git(repo, "rev-parse", "HEAD")
+        assert f"reasons pin-lines strict 3 4 --lines-hash {h} --sha {sha}" in out
+
+    def test_sha_without_lines_hash_is_refused(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        _, err, code = run_cli("pin-lines", "strict", "3", "4", "--sha", "abc", db_path=db)
+        assert code == 1 and "--lines-hash" in err
+
+
 class TestLineEndings:
 
     def test_crlf_is_read_as_lf(self, repo):
