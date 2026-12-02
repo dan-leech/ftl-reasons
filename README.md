@@ -200,12 +200,13 @@ reasons list --challenged
 | `reasons import-beliefs FILE` | Import a beliefs.md registry (auto-detects nogoods.md) |
 | `reasons export` | Export network as JSON |
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
-| `reasons check-stale` | Check IN nodes for source file hash changes |
+| `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
 | `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any) |
 | `reasons review-link ID` | Clear suspect links of a node after review (`--index N` for one justification) |
 | `reasons stamp-links` | Take missing link fingerprints from current text (stores created before `check-links`) |
 | `reasons stamp-links --from FILE` | Take fingerprints from an earlier export for justifications whose structure is unchanged (stores rebuilt from scratch); never clears a suspect link |
+| `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
 ## Semantic search

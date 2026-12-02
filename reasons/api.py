@@ -2828,15 +2828,24 @@ def check_stale(
     If git_aware=True, nodes with pinned_sha skip content hashing when
     no commits touched the file since the pinned SHA.
 
+    A node pinned to lines (``reasons pin-lines``) is stale only when the
+    text of its lines changed; when the text stands at other lines now,
+    it is listed under "moved" (with "old_lines", "new_lines" and
+    "matches") and not under "stale". "lines_unhashed" counts pinned
+    nodes still checked against the whole file because they have no
+    lines hash; "lines_backfilled" counts the lines hashes this call
+    stored (with upgrade_hashes or git_aware).
+
     Returns: {"stale": list[dict], "checked": int, "stale_count": int,
-              "upgraded": int, "sha_bumped": int}
+              "upgraded": int, "sha_bumped": int, "moved": list[dict],
+              "lines_unhashed": int, "lines_backfilled": int}
     """
     if pg_conninfo:
         return _pg_dispatch(pg_conninfo, domain_id, "check_stale",
                             repos=repos, upgrade_hashes=upgrade_hashes,
                             git_aware=git_aware)
     from pathlib import Path as P
-    from .check_stale import check_stale as _check
+    from .check_stale import check_stale as _check, count_unhashed_pins
 
     db_dir = P(db_path).resolve().parent
 
@@ -2852,15 +2861,22 @@ def check_stale(
             1 for n in net.nodes.values()
             if n.truth_value == "IN" and n.source and n.source_hash
         )
+        unhashed_before = count_unhashed_pins(net)
         results, upgraded, sha_bumped = _check(net, repo_paths, db_dir=db_dir,
                                                upgrade_hashes=upgrade_hashes,
                                                git_aware=git_aware)
+        unhashed_after = count_unhashed_pins(net)
+        moved = [r for r in results if r.get("reason") == "lines_moved"]
+        stale = [r for r in results if r.get("reason") != "lines_moved"]
         return {
-            "stale": results,
+            "stale": stale,
             "checked": in_with_source,
-            "stale_count": len(results),
+            "stale_count": len(stale),
             "upgraded": upgraded,
             "sha_bumped": sha_bumped,
+            "moved": moved,
+            "lines_unhashed": unhashed_after,
+            "lines_backfilled": unhashed_before - unhashed_after,
         }
 
 

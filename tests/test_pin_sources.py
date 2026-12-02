@@ -368,6 +368,7 @@ class TestFileLinesChangedSince:
 
 class TestPinLines:
     def test_sets_pinned_lines(self, git_repo):
+        (git_repo / "source.md").write_text("".join(f"line {i}\n" for i in range(1, 101)))
         net = Network()
         h = hash_file(git_repo / "source.md")
         net.add_node("belief-1", "Test belief", source="source.md", source_hash=h)
@@ -376,6 +377,7 @@ class TestPinLines:
         assert net.nodes["belief-1"].metadata["pinned_lines"] == "89-93"
 
     def test_auto_pins_sha_if_missing(self, git_repo):
+        _commit_change(git_repo, "source.md", "".join(f"line {i}\n" for i in range(1, 11)))
         net = Network()
         net.add_node("belief-1", "Test belief", source="source.md", source_hash="")
         result = pin_lines(net, "belief-1", 1, 10, db_dir=git_repo)
@@ -384,6 +386,7 @@ class TestPinLines:
         assert net.nodes["belief-1"].metadata["pinned_sha"] == result["pinned_sha"]
 
     def test_preserves_existing_sha(self, git_repo):
+        (git_repo / "source.md").write_text("".join(f"line {i}\n" for i in range(1, 11)))
         net = Network()
         h = hash_file(git_repo / "source.md")
         net.add_node("belief-1", "Test belief", source="source.md", source_hash=h)

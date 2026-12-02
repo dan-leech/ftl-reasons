@@ -1168,8 +1168,17 @@ def cmd_check_stale(args):
         print(f"Upgraded {result['upgraded']} truncated hash(es) to full length.")
     if result.get("sha_bumped"):
         print(f"Auto-bumped {result['sha_bumped']} pinned SHA(s) (content unchanged).")
+    if result.get("lines_backfilled"):
+        print(f"Stored {result['lines_backfilled']} pinned-lines hash(es).")
+    if result.get("lines_unhashed"):
+        print(f"NOTE: {result['lines_unhashed']} node(s) pinned to lines have no "
+              "lines hash and are checked against the whole file.")
+        print("  Run 'reasons check-stale --upgrade-hashes' to store one where "
+              "the file is unchanged, or 'reasons check-stale --git' to take it "
+              "from the pinned commit.\n")
 
-    if not result["stale"]:
+    moved = result.get("moved", [])
+    if not result["stale"] and not moved:
         print(f"All {result['checked']} nodes with sources are fresh.")
         return
 
@@ -1183,15 +1192,31 @@ def cmd_check_stale(args):
         else:
             print(f"  STALE  {item['node_id']}")
             print(f"         source: {item['source']}")
+            if item.get("pinned_lines"):
+                print(f"         lines: {item['pinned_lines']} (text changed)")
             print(f"         hash: {item['old_hash']} -> {item['new_hash']}")
+        print()
+
+    for item in moved:
+        start, end = item["new_lines"].split("-")
+        print(f"  MOVED  {item['node_id']}")
+        print(f"         source: {item['source']}")
+        print(f"         lines: {item['old_lines']} -> {item['new_lines']} (text unchanged)")
+        if item.get("matches", 1) > 1:
+            print(f"         text found in {item['matches']} places; nearest shown")
+        print(f"         re-pin: reasons pin-lines {item['node_id']} {start} {end}")
         print()
 
     if truncated:
         print(f"WARNING: {len(truncated)} node(s) have truncated hashes.")
         print("  Run 'reasons check-stale --upgrade-hashes' to upgrade them.\n")
 
-    fresh = result["checked"] - len(stale)
-    print(f"{fresh} fresh, {len(stale)} stale (of {result['checked']} checked)")
+    fresh = result["checked"] - len(stale) - len(moved)
+    if moved:
+        print(f"{fresh} fresh, {len(moved)} moved, {len(stale)} stale "
+              f"(of {result['checked']} checked)")
+    else:
+        print(f"{fresh} fresh, {len(stale)} stale (of {result['checked']} checked)")
     if stale:
         sys.exit(1)
 
@@ -1394,6 +1419,9 @@ def cmd_pin_lines(args):
     sha = result["pinned_sha"][:12] if result.get("pinned_sha") else "(none)"
     auto = " (auto-pinned SHA)" if result.get("auto_pinned") else ""
     print(f"  PINNED  {result['node_id']}  lines {lines}  sha {sha}{auto}")
+    if not result.get("lines_hash"):
+        print("  (no lines hash: source not found, binary or not UTF-8; "
+              "check-stale checks the whole file)")
 
 
 def cmd_compact(args):
@@ -3874,9 +3902,21 @@ def main():
     p.add_argument("--force", action="store_true", help="Re-hash all nodes, even those with existing hashes")
 
     # check-stale
-    p = sub.add_parser("check-stale", help="Check IN nodes for source file staleness")
+    p = sub.add_parser(
+        "check-stale", help="Check IN nodes for source file staleness",
+        description="Check IN nodes for source file staleness. A node pinned "
+                    "to lines (pin-lines) is stale only when the text of those "
+                    "lines changed; text that stands at other lines now is "
+                    "reported as MOVED and does not count as stale. A pin made "
+                    "before lines hashes existed is checked against the whole "
+                    "file until it has one; --git reads its pinned text from "
+                    "the pinned commit and, where that text still stands at the "
+                    "pinned lines, reads the node fresh and stores the hash, so "
+                    "both ways then agree. Binary or non-UTF-8 files are checked "
+                    "whole.")
     p.add_argument("--upgrade-hashes", action="store_true",
-                   help="Upgrade truncated hashes to full length in place")
+                   help="Upgrade truncated hashes to full length in place, and store "
+                        "a lines hash for nodes pinned to lines whose file is unchanged")
     p.add_argument("--git", action="store_true",
                    help="Use git commit SHA for faster staleness detection")
 

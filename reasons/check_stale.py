@@ -3,6 +3,12 @@
 A node is stale when the file it was sourced from has changed since
 the node was created. This is detected by comparing the stored
 source_hash against the current SHA-256 hash of the source file.
+
+A node pinned to lines of its source (metadata ``pinned_lines``,
+"start-end") also stores ``pinned_lines_hash``, a hash of those lines'
+text. Such a node is stale only when the text of its lines changed; when
+the text is intact but stands at other line numbers, it is reported as
+moved (reason ``lines_moved``) with the new numbers.
 """
 
 import hashlib
@@ -17,6 +23,123 @@ from .network import Network
 def hash_file(path: Path) -> str:
     """Full SHA-256 hash of file content (64 hex chars)."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _split_lines(data: bytes) -> list[bytes]:
+    """Lines without their newline, numbered as git numbers them."""
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def _text_lines(data: bytes) -> list[bytes] | None:
+    """The lines of data, or None when it is binary (holds a NUL) or not UTF-8."""
+    if b"\0" in data:
+        return None
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return _split_lines(data)
+
+
+def _hash_slice(lines: list[bytes], line_start: int, line_end: int) -> str:
+    return hashlib.sha256(b"\n".join(lines[line_start - 1:line_end])).hexdigest()
+
+
+def _range_hash(lines: list[bytes] | None, line_start: int, line_end: int) -> str | None:
+    if lines is None or line_end > len(lines):
+        return None
+    return _hash_slice(lines, line_start, line_end)
+
+
+def count_lines(path: Path) -> int:
+    """Number of lines in a file, as git numbers them."""
+    return len(_split_lines(path.read_bytes()))
+
+
+def hash_lines(path: Path, line_start: int, line_end: int) -> str | None:
+    """SHA-256 of the text of lines line_start..line_end (1-based, inclusive).
+
+    Line terminators are left out, so appending to a file that ends
+    without a newline does not change the hash of its last line.
+    Returns None when the range runs past the end of the file or the
+    file is binary or not UTF-8; such a pin has no lines hash and is
+    checked against the whole file.
+    """
+    return _range_hash(_text_lines(path.read_bytes()), line_start, line_end)
+
+
+def parse_pinned_lines(value: str | None) -> tuple[int, int] | None:
+    """Parse a pinned_lines value "start-end"; None when absent or malformed."""
+    if not value:
+        return None
+    try:
+        parts = value.split("-")
+        line_start, line_end = int(parts[0]), int(parts[1])
+    except (ValueError, IndexError):
+        return None
+    if line_start < 1 or line_end < line_start:
+        return None
+    return line_start, line_end
+
+
+def locate_pinned_lines(
+    path: Path, line_start: int, line_end: int, lines_hash: str,
+) -> dict:
+    """Find the pinned text in the current file.
+
+    Returns {"status": "fresh" | "moved" | "changed", "line_start",
+    "line_end", "matches"}. "fresh": the text stands at its pinned lines.
+    "moved": it stands elsewhere; line_start/line_end give the place
+    nearest the old one and "matches" how many places hold it.
+    "changed": the text is nowhere in the file. Returns None when the
+    file is binary or not UTF-8, so that the whole file decides.
+    """
+    lines = _text_lines(path.read_bytes())
+    if lines is None:
+        return None
+    if _range_hash(lines, line_start, line_end) == lines_hash:
+        return {"status": "fresh", "line_start": line_start,
+                "line_end": line_end, "matches": 1}
+    width = line_end - line_start + 1
+    found = [
+        start for start in range(1, len(lines) - width + 2)
+        if _hash_slice(lines, start, start + width - 1) == lines_hash
+    ]
+    if not found:
+        return {"status": "changed", "line_start": line_start,
+                "line_end": line_end, "matches": 0}
+    nearest = min(found, key=lambda start: (abs(start - line_start), start))
+    return {"status": "moved", "line_start": nearest,
+            "line_end": nearest + width - 1, "matches": len(found)}
+
+
+def store_source_hashes(node, path: Path) -> None:
+    """Store the file's hash and, for a node pinned to lines, the lines' hash.
+
+    Where no lines hash can be taken (see hash_lines), a stored one is
+    dropped, so the whole file decides.
+    """
+    node.source_hash = hash_file(path)
+    pinned = parse_pinned_lines((node.metadata or {}).get("pinned_lines"))
+    if pinned:
+        lines_hash = hash_lines(path, *pinned)
+        if lines_hash:
+            node.metadata["pinned_lines_hash"] = lines_hash
+        else:
+            node.metadata.pop("pinned_lines_hash", None)
+
+
+def count_unhashed_pins(network: Network) -> int:
+    """IN nodes with a source hash and pinned lines but no lines hash."""
+    return sum(
+        1 for n in network.nodes.values()
+        if n.truth_value == "IN" and n.source and n.source_hash
+        and parse_pinned_lines((n.metadata or {}).get("pinned_lines"))
+        and not n.metadata.get("pinned_lines_hash")
+    )
 
 
 def resolve_source_path(
@@ -74,7 +197,28 @@ def check_stale(
     If git_aware=True, nodes with pinned_sha in metadata skip content
     hashing when no commits touched the file since the pinned SHA.
 
-    Returns (stale_results, upgraded_count, sha_bumped_count).
+    A node pinned to lines is judged by the text of those lines when it
+    has a lines hash (``pinned_lines_hash``): fresh when the text stands
+    at its lines, a ``lines_moved`` result with ``old_lines``,
+    ``new_lines`` and ``matches`` when it stands elsewhere, and a
+    ``content_changed`` result when it is nowhere in the file.
+
+    A node pinned before lines hashes existed has none. Without
+    git_aware the whole file decides for it, as before, until
+    upgrade_hashes=True stores one (only when the file is unchanged).
+    With git_aware=True and a pinned_sha, the pinned text is read from
+    the file as it stood at pinned_sha (``git show``); where it stands
+    at the pinned numbers now, the node is fresh and that hash is
+    stored. Otherwise nothing is stored and the whole file decides, as
+    before, because an older pin's numbers may refer to a file newer
+    than pinned_sha. So the two paths give the same verdict once a
+    lines hash exists; for an older pin --git differs from the hash
+    path only in reading unchanged lines as fresh. A file or
+    pinned version that is binary or not UTF-8, or shorter than the
+    pinned range, gets no lines hash: the whole file decides.
+
+    Returns (stale_results, upgraded_count, sha_bumped_count). The
+    results include the ``lines_moved`` entries, which are not stale.
     """
     if repos is None and network.repos:
         repos = {k: Path(v) for k, v in network.repos.items()}
@@ -102,28 +246,58 @@ def check_stale(
             })
             continue
 
-        pinned_sha = node.metadata.get("pinned_sha") if node.metadata else None
+        meta = node.metadata or {}
+        pinned_sha = meta.get("pinned_sha")
+        pinned = parse_pinned_lines(meta.get("pinned_lines"))
+        lines_hash = meta.get("pinned_lines_hash") if pinned else None
+
         if git_aware and pinned_sha:
-            pinned_lines = node.metadata.get("pinned_lines") if node.metadata else None
-            if pinned_lines:
-                try:
-                    parts = pinned_lines.split("-")
-                    ls, le = int(parts[0]), int(parts[1])
-                except (ValueError, IndexError):
-                    pass  # malformed pinned_lines — fall through to content hash
+            if pinned:
+                if lines_hash:
+                    verdict = locate_pinned_lines(path, *pinned, lines_hash)
                 else:
-                    if not file_lines_changed_since(path, pinned_sha, ls, le):
-                        new_sha = get_file_commit_sha(path)
-                        if new_sha and new_sha != pinned_sha:
-                            node.metadata["pinned_sha"] = new_sha
-                            node.metadata["verified_at"] = date.today().isoformat()
-                            node.source_hash = hash_file(path)
-                            sha_bumped += 1
-                        continue
+                    # An older pin: its numbers may refer to a file newer
+                    # than pinned_sha, so the text read from pinned_sha is
+                    # trusted only where it stands at those numbers now.
+                    old_hash = git_pinned_lines_hash(path, pinned_sha, *pinned)
+                    verdict = (locate_pinned_lines(path, *pinned, old_hash)
+                               if old_hash else None)
+                    if verdict is not None and verdict["status"] == "fresh":
+                        node.metadata["pinned_lines_hash"] = old_hash
+                    else:
+                        verdict = None
+                if verdict is not None and verdict["status"] == "fresh":
+                    new_sha = get_file_commit_sha(path)
+                    if new_sha and new_sha != pinned_sha:
+                        node.metadata["pinned_sha"] = new_sha
+                        node.metadata["verified_at"] = date.today().isoformat()
+                        store_source_hashes(node, path)
+                        sha_bumped += 1
+                    continue
+                if verdict is not None:
+                    results.append(_pinned_result(nid, node, path, pinned, verdict))
+                    continue
+                # An older pin not read fresh, or no lines hash to be had
+                # (git error, binary or non-UTF-8 text, range past the
+                # end): the whole file decides below, as before.
             elif not file_changed_since(path, pinned_sha):
                 continue
 
         current_hash = hash_file(path)
+        unchanged = current_hash == node.source_hash or (
+            len(node.source_hash) == 16 and current_hash.startswith(node.source_hash))
+        if pinned and not lines_hash and unchanged and upgrade_hashes:
+            lines_hash = hash_lines(path, *pinned)
+            if lines_hash:
+                node.metadata["pinned_lines_hash"] = lines_hash
+        if pinned and lines_hash and not unchanged:
+            verdict = locate_pinned_lines(path, *pinned, lines_hash)
+            if verdict is not None:
+                if verdict["status"] != "fresh":
+                    results.append(_pinned_result(nid, node, path, pinned, verdict,
+                                                  current_hash))
+                continue
+
         if current_hash != node.source_hash:
             if len(node.source_hash) == 16 and current_hash.startswith(node.source_hash):
                 if upgrade_hashes:
@@ -157,6 +331,29 @@ def check_stale(
     return results, upgraded, sha_bumped
 
 
+def _pinned_result(nid, node, path, pinned, verdict, current_hash=None) -> dict:
+    """A check_stale result for a node pinned to lines: moved or changed."""
+    old_lines = f"{pinned[0]}-{pinned[1]}"
+    result = {
+        "node_id": nid,
+        "old_hash": node.source_hash,
+        "new_hash": current_hash or hash_file(path),
+        "source": node.source,
+        "source_path": str(path),
+        "pinned_lines": old_lines,
+    }
+    if verdict["status"] == "moved":
+        result.update({
+            "reason": "lines_moved",
+            "old_lines": old_lines,
+            "new_lines": f"{verdict['line_start']}-{verdict['line_end']}",
+            "matches": verdict["matches"],
+        })
+    else:
+        result["reason"] = "content_changed"
+    return result
+
+
 def hash_sources(
     network: Network,
     repos: dict[str, Path] | None = None,
@@ -187,9 +384,9 @@ def hash_sources(
         if path is None:
             continue
 
-        new_hash = hash_file(path)
         was_empty = not node.source_hash
-        node.source_hash = new_hash
+        store_source_hashes(node, path)
+        new_hash = node.source_hash
         results.append({
             "node_id": nid,
             "source": node.source,
@@ -263,30 +460,112 @@ def parse_diff_hunks(diff_output: str) -> list[tuple[int, int]]:
     return hunks
 
 
-def file_lines_changed_since(
+def parse_diff_hunks_full(diff_output: str) -> list[tuple[int, int, int, int]]:
+    """Parse unified diff hunk headers into (old_start, old_count, new_start, new_count).
+
+    Unlike parse_diff_hunks, pure insertions (old_count 0) are kept: for
+    them old_start is the old line the new lines follow.
+    """
+    hunks = []
+    pattern = r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@'
+    for m in re.finditer(pattern, diff_output, re.MULTILINE):
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        new_count = int(m.group(4)) if m.group(4) is not None else 1
+        hunks.append((int(m.group(1)), old_count, int(m.group(3)), new_count))
+    return hunks
+
+
+def map_lines_through_hunks(
+    hunks: list[tuple[int, int, int, int]], line_start: int, line_end: int,
+) -> tuple[int, int] | None:
+    """New numbers of old lines line_start..line_end, or None if a hunk touches them.
+
+    A hunk touches the range when it changes or deletes one of its lines,
+    or inserts lines between two of them; hunks above the range shift it.
+    """
+    offset = 0
+    for old_start, old_count, _new_start, new_count in hunks:
+        if old_count == 0:
+            if line_start <= old_start < line_end:
+                return None
+            if old_start < line_start:
+                offset += new_count
+            continue
+        old_end = old_start + old_count - 1
+        if old_end >= line_start and old_start <= line_end:
+            return None
+        if old_end < line_start:
+            offset += new_count - old_count
+    return line_start + offset, line_end + offset
+
+
+def git_locate_pinned_lines(
     filepath: Path, since_sha: str, line_start: int, line_end: int,
-) -> bool:
-    """Check if specific lines were modified since since_sha.
+) -> dict | None:
+    """Where pinned lines stand now, by the diff since since_sha.
 
     Diffs since_sha against the working tree (committed + uncommitted) in
-    a single call. Uses the OLD side of the diff (stored lines reference the
-    file at pinned_sha). Returns True on git errors to force content hash fallback.
+    a single call; the pinned lines number the file at since_sha. Returns
+    the same shape as locate_pinned_lines ("fresh", "moved" with the new
+    numbers, or "changed"), or None on git errors.
     """
     try:
         result = subprocess.run(
             ["git", "diff", "-U0", since_sha, "--", str(filepath.name)],
-            capture_output=True, text=True,
+            capture_output=True,
             cwd=str(filepath.parent),
             timeout=30,
         )
-        if result.returncode != 0:
-            return True
-        for hunk_start, hunk_end in parse_diff_hunks(result.stdout):
-            if hunk_end >= line_start and hunk_start <= line_end:
-                return True
-        return False
     except subprocess.TimeoutExpired:
-        return True
+        return None
+    if result.returncode != 0:
+        return None
+    diff = result.stdout.decode("utf-8", errors="replace")
+    if re.search(r"^Binary files ", diff, re.MULTILINE):
+        return None
+    mapped = map_lines_through_hunks(
+        parse_diff_hunks_full(diff), line_start, line_end)
+    if mapped is None:
+        return {"status": "changed", "line_start": line_start,
+                "line_end": line_end, "matches": 0}
+    status = "fresh" if mapped == (line_start, line_end) else "moved"
+    return {"status": status, "line_start": mapped[0],
+            "line_end": mapped[1], "matches": 1}
+
+
+def git_pinned_lines_hash(
+    filepath: Path, since_sha: str, line_start: int, line_end: int,
+) -> str | None:
+    """Hash of lines line_start..line_end of the file as it stood at since_sha.
+
+    None on git errors, or when that version is binary, not UTF-8 or
+    shorter than the range.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{since_sha}:./{filepath.name}"],
+            capture_output=True,
+            cwd=str(filepath.parent),
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0:
+        return None
+    return _range_hash(_text_lines(result.stdout), line_start, line_end)
+
+
+def file_lines_changed_since(
+    filepath: Path, since_sha: str, line_start: int, line_end: int,
+) -> bool:
+    """Check if the text of specific lines was modified since since_sha.
+
+    Lines that only moved (text inserted or removed above them) are not
+    modified; lines inserted between them are. Returns True on git errors
+    to force content hash fallback.
+    """
+    verdict = git_locate_pinned_lines(filepath, since_sha, line_start, line_end)
+    return verdict is None or verdict["status"] == "changed"
 
 
 def pin_source_url(url: str, sha: str, source_path: str = "") -> str:
@@ -350,7 +629,7 @@ def pin_sources(
         node.metadata["verified_at"] = today
 
         if not node.source_hash:
-            node.source_hash = hash_file(path)
+            store_source_hashes(node, path)
 
         if pin_urls and node.source_url:
             node.source_url = pin_source_url(node.source_url, sha, node.source)
@@ -413,7 +692,7 @@ def pin_update(
         old_sha = node.metadata.get("pinned_sha", "")
         node.metadata["pinned_sha"] = sha
         node.metadata["verified_at"] = today
-        node.source_hash = hash_file(path)
+        store_source_hashes(node, path)
 
         results.append({
             "node_id": nid,
@@ -433,7 +712,13 @@ def pin_lines(
     repos: dict[str, Path] | None = None,
     db_dir: Path | None = None,
 ) -> dict:
-    """Set pinned_lines on a node, auto-pinning SHA if not already set."""
+    """Set pinned_lines on a node, auto-pinning SHA if not already set.
+
+    Raises ValueError when the source file can be read and the range
+    runs past its end. Stores the file's hash and pinned_lines_hash, the
+    hash of the lines' current text, which check_stale compares against
+    (no lines hash for a binary or non-UTF-8 file: see hash_lines).
+    """
     if line_start < 1:
         raise ValueError(f"line_start must be >= 1, got {line_start}")
     if line_end < line_start:
@@ -450,23 +735,30 @@ def pin_lines(
 
     if not node.metadata:
         node.metadata = {}
+    agent = node.metadata.get("agent")
+    path = resolve_source_path(node.source, repos, db_dir, agent=agent)
+    if path is not None:
+        total = count_lines(path)
+        if line_end > total:
+            raise ValueError(
+                f"lines {line_start}-{line_end} are outside {node.source} "
+                f"({total} lines)")
     node.metadata["pinned_lines"] = f"{line_start}-{line_end}"
 
     auto_pinned = False
-    if not node.metadata.get("pinned_sha"):
-        agent = node.metadata.get("agent") if node.metadata else None
-        path = resolve_source_path(node.source, repos, db_dir, agent=agent)
-        if path is not None:
+    if path is not None:
+        if not node.metadata.get("pinned_sha"):
             sha = get_file_commit_sha(path)
             if sha:
                 node.metadata["pinned_sha"] = sha
                 node.metadata["verified_at"] = date.today().isoformat()
                 auto_pinned = True
-            node.source_hash = hash_file(path)
+        store_source_hashes(node, path)
 
     return {
         "node_id": node_id,
         "pinned_lines": node.metadata["pinned_lines"],
         "pinned_sha": node.metadata.get("pinned_sha", ""),
         "auto_pinned": auto_pinned,
+        "lines_hash": bool(node.metadata.get("pinned_lines_hash")),
     }
