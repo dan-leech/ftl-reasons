@@ -23,8 +23,10 @@ Verdicts on a pinned node whose text no longer stands at its lines:
 
 A source is resolved only through the store's directory and the registered
 repositories. A root is trusted when it holds at least one of the sources
-the store cites under it. A missing file under a trusted root is gone (a
-break); under an untrusted or missing root every source is unresolved:
+the store cites under it. A file that is not there under a trusted root is
+gone (a break) only where git's history, reachable from HEAD, records that
+it was there and was removed (see _Reader.removed); absence alone leaves it
+unresolved. Under an untrusted or missing root every source is unresolved:
 reported, never broken. A node with only a whole-file hash is reported when
 the file changed, never broken: any edit of the file changes that hash.
 
@@ -181,12 +183,18 @@ def locate_source(
     db_dir: Path | None,
     agent: str | None,
     trusted: set[Path],
+    reader: "_Reader | None" = None,
+    pinned_sha: str = "",
 ) -> tuple[str, Path | None, str]:
     """("found", file, ""), ("gone", root, why) or ("unresolved", None, why).
 
     Only under a trusted root (see trusted_roots) is a file found or gone;
     under any other root, or with no root, a source is unresolved, whether
-    or not a file of its name is there.
+    or not a file of its name is there. A file that is not there is gone
+    only where git records its removal (see _Reader.removed; pinned_sha is
+    the node's pinned commit, if it has one). Absence alone is unresolved:
+    a root trusted by one agreeing file may be another directory, or an
+    older checkout, in which the other cited files never were.
     """
     root, path, why = source_root(source, repos, db_dir, agent)
     if root is None:
@@ -196,7 +204,14 @@ def locate_source(
                                     "with the store")
     if path.is_file():
         return "found", path, ""
-    return "gone", root, f"{path.name} is not in {path.parent}"
+    reader = reader or _Reader()
+    git_root = reader.root(path.parent)
+    if git_root is not None:
+        rel = (path.parent.resolve() / path.name).relative_to(git_root).as_posix()
+        if reader.removed(git_root, rel, pinned_sha):
+            return "gone", root, f"{path.name} is not in {path.parent}"
+    return "unresolved", None, (f"{path.name} is absent from {path.parent} and no commit "
+                                "reachable from HEAD records its removal")
 
 
 # --- Reading files and git, once per file and once per repository and commit ---
@@ -210,6 +225,8 @@ class _Reader:
         self._index: dict[tuple, dict[str, list[int]]] = {}
         self._roots: dict[Path, Path | None] = {}
         self._heads: dict[Path, str] = {}
+        self._removed: dict[tuple, bool] = {}
+        self._ancestors: dict[tuple, bool] = {}
 
     def data(self, path: Path) -> bytes:
         if path not in self._bytes:
@@ -296,6 +313,51 @@ class _Reader:
                 found[request] = out[pos:pos + size] if header[1] == b"blob" else None
                 pos += size + 1
         return found
+
+    def removed(self, root: Path, rel: str, sha: str = "") -> bool:
+        """Whether the history reachable from HEAD records that rel was there and is not now.
+
+        rel is a file in the tree of commit sha, sha is an ancestor of HEAD,
+        and rel is not in HEAD's tree: the file was removed, or renamed
+        away, by a commit since. Without sha (no pinned commit), a commit
+        reachable from HEAD that touched rel stands for sha. A file deleted
+        in the working tree alone is still in HEAD's tree, so its removal
+        is not recorded; nor is that of a path the history never held, or
+        held only in a commit HEAD does not descend from. False when git
+        cannot be asked. Asked once per path and commit: one cat-file
+        process, then at most one history query (one per commit with sha,
+        one per path without).
+        """
+        key = (root, rel, sha)
+        if key not in self._removed:
+            self._removed[key] = self._removal_recorded(root, rel, sha)
+        return self._removed[key]
+
+    def _removal_recorded(self, root: Path, rel: str, sha: str) -> bool:
+        requests = [f"HEAD:{rel}", f"{sha}:{rel}"] if sha else [f"HEAD:{rel}"]
+        out = self._batch(root, "--batch-check", requests)
+        held = [re.fullmatch(rb"[0-9a-f]+ (\w+) \d+", line) for line in (out or b"").splitlines()]
+        if len(held) != len(requests) or held[0] is not None:
+            return False
+        if not sha:
+            return bool(self._git(root, "--literal-pathspecs", "log", "--full-history", "-1",
+                                  "--format=%H", "HEAD", "--", rel))
+        if held[1] is None or held[1].group(1) != b"blob":
+            return False
+        if (root, sha) not in self._ancestors:
+            self._ancestors[(root, sha)] = self._git(
+                root, "merge-base", "--is-ancestor", sha, "HEAD") is not None
+        return self._ancestors[(root, sha)]
+
+    @staticmethod
+    def _git(root: Path, *command: str) -> bytes | None:
+        """What one git command printed, stripped; None when it failed."""
+        try:
+            run = subprocess.run(["git", *command], cwd=str(root), capture_output=True,
+                                 timeout=300)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        return run.stdout.strip() if run.returncode == 0 else None
 
     @staticmethod
     def diffs(root: Path, sha: str, rels: list[str]) -> dict[str, list | None] | None:
@@ -574,8 +636,9 @@ def judge_nodes(network: Network, ids: list[str], repos: dict[str, Path] | None,
     verdicts = []
     for nid in ids:
         node = network.nodes[nid]
-        located = (locate_source(node.source, repos, db_dir,
-                                 (node.metadata or {}).get("agent"), trusted)
+        meta = node.metadata or {}
+        located = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted,
+                                 reader, meta.get("pinned_sha", ""))
                    if node.source else ("unresolved", None, "the node has no source"))
         verdicts.append(judge_ground(node, located, reader))
     judge_pins([v for v in verdicts if v["status"] == "candidate"], reader)
@@ -741,7 +804,8 @@ def review_source(
     record = meta.get("source_break")
     reader = _Reader()
     trusted = trusted_roots(network, repos, db_dir, reader)
-    state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted)
+    state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted,
+                                        reader, meta.get("pinned_sha", ""))
                           if node.source else ("unresolved", None, "the node has no source"))
     if state != "found":
         path = None

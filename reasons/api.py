@@ -2839,7 +2839,8 @@ def check_sources(
 
     A node's ground is broken when the text of its pinned lines no longer
     stands there and has not moved, or when its source file, once read, is
-    gone from a root that exists. Text that moved (unique in the file at the
+    gone from a trusted root: not there, with its removal recorded by git
+    (absence alone is unresolved). Text that moved (unique in the file at the
     pinned commit and now) is listed under "moved" and, with retract and a
     file as committed, re-pinned at HEAD ("repinned"). A source whose root
     cannot be resolved is listed under "unresolved" and never broken. A node

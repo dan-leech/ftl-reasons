@@ -192,7 +192,12 @@ it stays OUT until someone re-reads it with `review-source`.
   sources cited under it is there and still agrees with what the store
   recorded: its pinned text stands somewhere in it, or its whole-file hash is
   unchanged, or the root's git repository holds the pinned commit with the
-  pinned text. Under a trusted root a missing file is gone. Under any other
+  pinned text. Under a trusted root a file that is not there is gone only
+  where git records its removal: its path is in the tree of the pinned commit
+  (without a pinned commit, of some ancestor of HEAD), that commit is an
+  ancestor of HEAD, and the path is not in HEAD's tree. Absence alone (a root
+  outside git, a file deleted but not in a commit, a path the history reachable
+  from HEAD never held) is UNRESOLVED, never broken. Under any other
   root (a store copied away from its sources, even beside an unrelated file
   of a cited name; a wrong or missing path; a repository not registered) every
   source is UNRESOLVED: reported, counted apart, never broken. The cost: a
@@ -294,7 +299,7 @@ only.
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text; prints the pin as a command to keep with data. `--lines-hash H [--sha S]` stores a pin from data as given, without reading the file (the hash must be 64 hex characters; a commit not in the repository is kept as unverified, with a warning; a pin without `--sha` on a file in git is warned about, since its moves can only drift) |
-| `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved by git's line mapping) or a file gone from a trusted root breaks a node; text found once elsewhere without a readable pinned commit is DRIFTED (reported, not broken); a source under an untrusted, missing or unregistered root is UNRESOLVED and never broken. Report only. Exit codes: 0 all judged and nothing broken, 3 broken, 4 nothing broken but something not judged (unresolved or drifted). `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
+| `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved by git's line mapping) or a file under a trusted root whose removal git records breaks a node; text found once elsewhere without a readable pinned commit is DRIFTED (reported, not broken); a source under an untrusted, missing or unregistered root, or a file absent with no such record, is UNRESOLVED and never broken. Report only. Exit codes: 0 all judged and nothing broken, 3 broken, 4 nothing broken but something not judged (unresolved or drifted). `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
 | `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
