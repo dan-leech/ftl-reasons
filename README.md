@@ -156,6 +156,91 @@ reasons defend velocity-constraint challenge-velocity-constraint \
 reasons list --challenged
 ```
 
+## When a source changes
+
+A premise often rests on a few lines of a file. `check-stale` reports when
+those lines changed; `check-sources --retract` acts on it. A node pinned to
+lines (`pin-lines`) has a broken ground when the text of its lines no longer
+stands there and has not moved, or when its source file is gone. The node is
+retracted with the evidence, its dependents follow by the normal cascade, and
+it stays OUT until someone re-reads it with `review-source`.
+
+- **Moved, not changed.** The text has moved only when it stood exactly once
+  in the file at the pinned commit and stands exactly once now, at other
+  lines. `--retract` then re-pins the node at HEAD (when the file is as
+  committed) and prints the new pin. Where the pinned commit cannot be read,
+  or the text is not unique in either version, it counts as changed.
+- **What counts as a change.** Line endings do not (CRLF is read as LF).
+  Trailing spaces and tab-to-space reformatting inside the pinned lines do:
+  they change the text. A change just outside the pinned lines is not seen.
+- **Gone or unresolved.** A file is gone when the root it resolves against
+  (the registered repository, or the store's directory) exists and the file is
+  not under it. When the repository is not registered, or its registered path
+  is missing or not a git repository, the source is UNRESOLVED: reported,
+  counted apart, never broken, and the command exits 1.
+- **Whole file only.** A node without pinned lines is only reported when its
+  file changes: its whole-file hash changes with any edit of the file.
+
+```bash
+reasons add parser-strict "The parser rejects unknown keys" --source docs/guide.md
+reasons pin-lines parser-strict 3 4
+#   PINNED  parser-strict  lines 3-4  sha 1f2e3d4c5b6a
+#   data:   reasons pin-lines parser-strict 3 4 --lines-hash 9c1a... --sha 1f2e3d4c5b6a...
+reasons add input-safe "Bad input cannot reach the core" --sl parser-strict
+
+# ... docs/guide.md lines 3-4 are edited and committed ...
+
+reasons check-sources            # report only; exits 1
+#   BROKEN  parser-strict
+#           text of lines 3-4 of docs/guide.md changed
+reasons check-sources --retract
+# Retracted parser-strict
+#   [-] input-safe
+
+reasons explain parser-strict
+#   [-] parser-strict: retracted premise
+#         text of lines 3-4 of docs/guide.md changed
+#           lines hash 9c1a... -> 4b7e...
+#         commit seen: 7d8e...; retracted 2026-01-05T10:00:00+00:00
+#         awaiting review: reasons review-source parser-strict
+
+reasons review-source --pending  # what awaits review
+reasons review-source parser-strict   # shows old and new text; changes nothing
+reasons review-source parser-strict --accept --by alice
+# REVIEWED  parser-strict  by alice
+# Restored parser-strict
+#   new pin: reasons pin-lines parser-strict 3 4 --lines-hash 4b7e... --sha 7d8e...
+
+# Or, if the premise no longer holds:
+reasons review-source parser-strict --keep-out --by alice --note "unknown keys are ignored now"
+```
+
+`--accept` restores a node only when check-sources retracted it and nothing
+has retracted it since: each break gives the retraction an id, and any later
+retraction (`reasons retract`, even in the same second) replaces it. Such a
+node stays OUT with its own reason, and the review says why it was not
+restored. Where the old text cannot be read (no pinned commit, or a commit
+the repository does not hold), `--accept` asks for `--lines START END`
+instead of re-pinning to numbers that may now hold other text.
+
+**A store rebuilt from data.** A store built afresh at every build pins each
+node to the file as it is then, so nothing is ever stale. Keep the pin in the
+data instead, as `pin-lines`, `check-sources --retract` (for a move) and
+`review-source --accept` print it, and apply it when building:
+
+```bash
+# build script, run at any commit
+reasons init --force
+reasons add parser-strict "The parser rejects unknown keys" --source docs/guide.md
+reasons pin-lines parser-strict 3 4 --lines-hash 9c1a... --sha 1f2e3d4c5b6a...
+reasons add input-safe "Bad input cannot reach the core" --sl parser-strict
+reasons check-sources --retract  # lines 3-4 changed since 1f2e3d: parser-strict OUT
+```
+
+After a review or a move, paste the new pin into the data. Pins and break
+records travel with `export` and `import-json`. These commands are SQLite
+only.
+
 ## Commands
 
 | Command | Description |
@@ -183,7 +268,9 @@ reasons list --challenged
 | `reasons export` | Export network as JSON |
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
-| `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text |
+| `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text; prints the pin as a command to keep with data. `--lines-hash H [--sha S]` stores a pin from data as given, without reading the file (the hash must be 64 hex characters; a commit not in the repository is kept as unverified, with a warning) |
+| `reasons check-sources` | Judge the pinned lines and source files of IN nodes: pinned text changed (not moved) or a file gone breaks a node; a source whose repository is not registered, missing or not a git repository is UNRESOLVED and never broken. Report only; exits 1 on a broken or unresolved source. `--retract` retracts the broken (dependents follow) and re-pins true moves (`--node ID`, `--repo NAME`, `--format json`) |
+| `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
 
 ## Tests
