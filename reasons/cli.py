@@ -570,6 +570,11 @@ def cmd_show(args):
     if node["metadata"].get("retract_reason"):
         print(f"\nRetract reason: {node['metadata']['retract_reason']}")
 
+    record = node["metadata"].get("source_break")
+    if record and record.get("status") != "reviewed":
+        print(f"\nSource break ({record['status'].replace('_', ' ')}):")
+        _print_source_break(record, node["id"], "  ")
+
     if node["metadata"].get("example"):
         indented = node["metadata"]["example"].replace("\n", "\n  ")
         print(f"\nExample:\n  {indented}")
@@ -684,6 +689,28 @@ def cmd_explain(args):
         if step.get("label"):
             line += f" [{step['label']}]"
         print(line)
+        if "source_break" in step:
+            _print_source_break(step["source_break"], nid, "        ")
+
+
+def _print_source_break(record, node_id, indent):
+    """The evidence of a break by check-sources, and where its review stands."""
+    from .source_break import describe
+    for e in record.get("evidence", []):
+        print(f"{indent}{describe(e)}")
+        if e["kind"] == "pinned_text_changed":
+            new = e.get("new_hash") or "(lines past the end of the file)"
+            print(f"{indent}  lines hash {e['old_hash']} -> {new}")
+        elif e["kind"] == "source_gone" and e.get("old_hash"):
+            print(f"{indent}  file hash was {e['old_hash']}")
+    if record.get("broken_at"):
+        print(f"{indent}commit seen: {record.get('commit_seen') or '(not in git)'}; "
+              f"retracted {record['broken_at']}")
+    if record.get("status") == "awaiting_review":
+        print(f"{indent}awaiting review: reasons review-source {node_id}")
+    elif record.get("reviewed_by"):
+        print(f"{indent}{record['status'].replace('_', ' ')} by {record['reviewed_by']} "
+              f"at {record.get('reviewed_at', '')}")
 
 
 def cmd_convert_to_premise(args):

@@ -760,6 +760,54 @@ class TestRebuiltStore:
         assert result["broken"] == result["moved"] == []
 
 
+# --- explain and show print the evidence ---
+
+
+class TestEvidenceShown:
+
+    def test_explain_gives_the_evidence_of_a_changed_pin(self, repo, db):
+        _broken_strict(repo, db)
+        [step] = api.explain_node("strict", db_path=db)["steps"]
+        assert step["reason"] == "retracted premise"
+        assert step["source_break"]["evidence"][0]["kind"] == "pinned_text_changed"
+        evidence = _evidence(db, "strict")[0]
+        out, _, code = run_cli("explain", "strict", db_path=db)
+        assert code == 0
+        assert "text of lines 3-4 of guide.md changed" in out
+        assert f"lines hash {evidence['old_hash']} -> {evidence['new_hash']}" in out
+        assert "awaiting review: reasons review-source strict" in out
+
+    def test_explain_on_a_broken_derived_node_gives_the_evidence(self, repo, db):
+        api.add_node("q", "A premise", db_path=db)
+        api.add_node("dq", "Derived, and resting on line 7", sl="q", source="guide.md",
+                     db_path=db)
+        api.hash_sources(db_path=db)
+        api.pin_lines("dq", 7, 7, db_path=db)
+        _edit(repo, 7, "The cache is flushed on idle.")
+        api.check_sources(retract=True, db_path=db)
+        assert _tv(db, "dq") == "OUT"
+        steps = api.explain_node("dq", db_path=db)["steps"]
+        assert steps[0]["reason"] == "retracted"
+        assert "source_break" in steps[0]
+        out, _, _ = run_cli("explain", "dq", db_path=db)
+        assert "failed: \n" not in out + "\n" and "— failed: " not in out
+        assert "text of lines 7-7 of guide.md changed" in out
+
+    def test_show_gives_the_evidence(self, repo, db):
+        _broken_strict(repo, db)
+        out, _, code = run_cli("show", "strict", db_path=db)
+        assert code == 0
+        assert "Source break (awaiting review):" in out
+        assert "text of lines 3-4 of guide.md changed" in out
+        assert "commit seen:" in out
+
+    def test_explain_after_review_says_nothing_of_the_break(self, repo, db):
+        _broken_strict(repo, db)
+        api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        [step] = api.explain_node("strict", db_path=db)["steps"]
+        assert step["reason"] == "premise" and "source_break" not in step
+
+
 # --- Property: random edits and reviews against a short oracle ---
 
 

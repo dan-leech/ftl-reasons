@@ -881,12 +881,25 @@ class Network:
         node = self.nodes[node_id]
         steps = []
 
+        # A break by check-sources (or a review that kept the node out): the evidence.
+        record = node.metadata.get("source_break")
+        if not (node.truth_value == "OUT" and record and record.get("status") != "reviewed"):
+            record = None
+
         if not node.justifications:
-            steps.append({
+            step = {
                 "node": node_id,
                 "truth_value": node.truth_value,
                 "reason": "premise" if node.truth_value == "IN" else "retracted premise",
-            })
+            }
+            if record:
+                step["source_break"] = record
+            steps.append(step)
+            return steps
+
+        if record and node.metadata.get("_retracted"):
+            steps.append({"node": node_id, "truth_value": "OUT", "reason": "retracted",
+                          "source_break": record})
             return steps
 
         if node.truth_value == "IN":
