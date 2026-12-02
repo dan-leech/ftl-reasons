@@ -1285,6 +1285,58 @@ class PgApi:
         repos = {key[5:]: value for key, value in rows}
         return {"repos": repos}
 
+    def get_network_meta(self, key):
+        """Return one key of the domain's network metadata, or None.
+
+        Leaves no transaction open that was not open before: on a
+        connection the caller holds idle, the read's transaction is ended.
+        """
+        was_idle = (self.conn.info.transaction_status
+                    == psycopg.pq.TransactionStatus.IDLE)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT value FROM rms_network_meta "
+                "WHERE domain_id = %s AND key = %s",
+                (self.domain_id, key),
+            )
+            row = cur.fetchone()
+        if was_idle:
+            self.conn.rollback()
+        return row[0] if row else None
+
+    def set_network_meta(self, key, value):
+        """Set one key of the domain's network metadata."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO rms_network_meta (key, domain_id, value) "
+                "VALUES (%s, %s, %s) "
+                "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
+                (key, self.domain_id, value),
+            )
+        self.conn.commit()
+        return {"key": key, "value": value}
+
+    def holds_data(self):
+        """True when the domain has any metadata or node."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT EXISTS (SELECT 1 FROM rms_network_meta WHERE domain_id = %s) "
+                "OR EXISTS (SELECT 1 FROM rms_nodes WHERE domain_id = %s)",
+                (self.domain_id, self.domain_id),
+            )
+            row = cur.fetchone()
+        return bool(row[0])
+
+    def delete_network_meta(self, key):
+        """Remove one key of the domain's network metadata."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM rms_network_meta WHERE domain_id = %s AND key = %s",
+                (self.domain_id, key),
+            )
+        self.conn.commit()
+        return {"key": key}
+
     def _load_repos(self):
         """Load stored repos as a Path dict for source resolution."""
         from pathlib import Path
@@ -1650,6 +1702,9 @@ class PgApi:
             node_count=len(nodes),
             created_at=stored_meta.get("created_at", ""),
         )
+        from .model_calls import STORE_KEY
+        if STORE_KEY in stored_meta:
+            meta[STORE_KEY] = stored_meta[STORE_KEY]
         return {"meta": meta, "nodes": nodes, "nogoods": nogoods, "repos": repos}
 
     def remove_justification(self, node_id, index):
@@ -2405,6 +2460,25 @@ class PgApi:
                             "VALUES (%s, %s, %s) "
                             "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
                             (key, pid, str(imported_meta[key])),
+                        )
+                # A model_calls level in the file raises the domain's to the
+                # stricter of the two, before any node is written.
+                from .model_calls import STORE_KEY, stricter_level
+                if imported_meta.get(STORE_KEY) is not None:
+                    cur.execute(
+                        "SELECT value FROM rms_network_meta "
+                        "WHERE domain_id = %s AND key = %s FOR UPDATE",
+                        (pid, STORE_KEY),
+                    )
+                    row = cur.fetchone()
+                    current = row[0] if row else None
+                    new = stricter_level(current, str(imported_meta[STORE_KEY]))
+                    if new != current:
+                        cur.execute(
+                            "INSERT INTO rms_network_meta (key, domain_id, value) "
+                            "VALUES (%s, %s, %s) "
+                            "ON CONFLICT (key, domain_id) DO UPDATE SET value = EXCLUDED.value",
+                            (STORE_KEY, pid, new),
                         )
             self.conn.commit()
 

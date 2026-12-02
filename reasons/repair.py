@@ -14,6 +14,7 @@ import json
 import sys
 
 from .llm import invoke_model
+from .model_calls import refuses_model_calls
 from .review import format_belief_for_review
 
 EXTRACT_PROMPT = """\
@@ -357,6 +358,7 @@ def _do_search_and_link(belief_id, node, nodes, comment, model, timeout,
     return "linked", claim, matched_ids, match.get("rationale", "")
 
 
+@refuses_model_calls()
 def repair_beliefs(review_results, nodes, model="claude",
                      timeout=300, db_path=None, dry_run=False,
                      search_fn=None):
@@ -493,6 +495,7 @@ def repair_beliefs(review_results, nodes, model="claude",
 research_beliefs = repair_beliefs
 
 
+@refuses_model_calls()
 def repair_smuggled_beliefs(review_results, nodes, model="claude",
                             timeout=300, db_path=None, dry_run=False,
                             search_fn=None):

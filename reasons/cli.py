@@ -13,6 +13,36 @@ from pathlib import Path
 from importlib.metadata import version as _pkg_version
 
 from . import api
+from . import model_calls
+
+
+# Exit code of a command refused because model calls are refused. A command
+# that calls a model otherwise exits 0, 1 (an error) or 2 (argparse usage
+# error), so 3 tells a caller that nothing was sent to a model without
+# parsing stderr. check-links, which calls no model, also exits 3, for
+# unstamped links (EXIT_UNSTAMPED_LINKS).
+EXIT_MODEL_CALLS_REFUSED = 3
+
+# Exit code of `model-calls refuse|allow` when the key was changed but
+# another connection kept it from reaching the main database file, so a
+# copy of that file alone taken now may not show the change.
+EXIT_KEY_NOT_IN_MAIN_FILE = 4
+
+
+def _exit_if_level_not_in_main_file(result, args):
+    """After an import that carried a model_calls level: exit 4 with the
+    warning when the level could not reach the main database file."""
+    if result.get("model_calls_in_main_file") is False:
+        print(_key_not_in_main_file_warning(args.db, "set from the file"),
+              file=sys.stderr)
+        sys.exit(EXIT_KEY_NOT_IN_MAIN_FILE)
+
+
+def _key_not_in_main_file_warning(store, change):
+    return (f"Warning: the {model_calls.STORE_KEY} key is {change}, but "
+            f"another connection holds {store}, so a copy of its main file "
+            f"taken now may not show it; copy it with its -wal file, or "
+            f"run the command again once the store is closed")
 
 
 def cmd_init(args):
@@ -959,6 +989,7 @@ def cmd_import_agent(args):
     if result['nogoods_imported']:
         print(f"  Nogoods:   {result['nogoods_imported']}")
     print(f"\n  To revoke all: reasons retract {result['active_node']}")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_sync_agent(args):
@@ -991,6 +1022,7 @@ def cmd_sync_agent(args):
         print(f"  Propagated: {result['beliefs_propagated']} (truth values recomputed)")
     if result['nogoods_imported']:
         print(f"  Nogoods:   {result['nogoods_imported']}")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_import_beliefs(args):
@@ -1021,6 +1053,7 @@ def cmd_import_json(args):
     print(f"Imported {result['nodes_imported']} nodes")
     if result['nogoods_imported']:
         print(f"Imported {result['nogoods_imported']} nogoods")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_import_hf(args):
@@ -1303,7 +1336,8 @@ def cmd_check_integrity(args):
 
 # Exit status of check-links when no link is suspect but some link has no
 # fingerprint. 1 is taken by suspect links and by errors, 2 by argparse for
-# a usage error; no command of this tool exits with 3.
+# a usage error. The same 3 means a refused model call in the commands that
+# call a model (EXIT_MODEL_CALLS_REFUSED); check-links calls none.
 EXIT_UNSTAMPED_LINKS = 3
 
 
@@ -2501,6 +2535,7 @@ def cmd_merge(args):
 
     if not args.dry_run and (result["added"] or result["resolved"]):
         print("\nDone. Run `reasons export` to update network.json")
+    _exit_if_level_not_in_main_file(result, args)
 
 
 def cmd_sync_status(args):
@@ -3471,6 +3506,123 @@ def cmd_contradictions(args):
         print(f"  {cost}", file=sys.stderr)
 
 
+def cmd_model_calls(args):
+    kwargs = _backend_kwargs(args)
+    store = _model_store(args)
+    if args.except_embeddings and args.action != "refuse":
+        print("Error: --except-embeddings goes with refuse", file=sys.stderr)
+        sys.exit(1)
+    try:
+        if args.action == "refuse":
+            result = api.refuse_model_calls(
+                except_embeddings=args.except_embeddings, **kwargs)
+        elif args.action == "allow":
+            result = api.allow_model_calls(**kwargs)
+        else:
+            result = api.model_calls_status(**kwargs)
+    except Exception as e:  # noqa: BLE001 - one line, never a traceback
+        reason = model_calls.redact(e, store).replace("\n", " ")
+        print(f"Error: cannot {args.action} model calls for this store: "
+              f"{reason}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Model calls: {'refused' if result['refused'] else 'allowed'}")
+    print("Embedding calls: "
+          f"{'refused' if result['embeddings_refused'] else 'allowed'}")
+    value = result["value"]
+    if value is None:
+        key_state = "not set"
+    elif result["known_level"]:
+        key_state = f"{value} ({model_calls.KNOWN_LEVELS[value]})"
+    else:
+        key_state = (f"{value!r} (not a known level; refuses every model "
+                     f"call)")
+    print(f"  store {result['store']}: key {model_calls.STORE_KEY}: {key_state}")
+    if result["env_refuses"]:
+        env_state = "set, refuses every model call"
+    else:
+        env_state = "not set"
+    print(f"  environment {model_calls.NO_MODEL_ENV}: {env_state}")
+    if result.get("in_main_file") is False:
+        change = "set" if args.action == "refuse" else "removed"
+        print(_key_not_in_main_file_warning(result["store"], change),
+              file=sys.stderr)
+        sys.exit(EXIT_KEY_NOT_IN_MAIN_FILE)
+
+
+# Commands that send store text to a model, each with whether this
+# invocation does: a mode such as --dry-run or --no-llm calls no model and
+# keeps working when model calls are refused.
+_MODEL_CALLING_COMMANDS = {
+    "ask": lambda a: a.dual or not a.no_synth,
+    "build-wiki": lambda a: bool(a.model),
+    "classify-defeaters": lambda a: True,
+    "contradictions": lambda a: not a.accept,
+    "derive": lambda a: not a.dry_run,
+    "list-negative": lambda a: not a.no_llm,
+    "propose-update": lambda a: True,
+    "repair": lambda a: True,
+    "repair-premises": lambda a: True,
+    "repair-smuggled": lambda a: True,
+    "report": lambda a: bool(a.model),
+    "report-gated": lambda a: bool(a.model),
+    "research": lambda a: True,
+    "review-beliefs": lambda a: True,
+    "review-justifications": lambda a: True,
+    "review-premises": lambda a: True,
+    "verify": lambda a: not a.dry_run,
+}
+
+# Commands that send store text to an embedding endpoint, in the same form.
+# They are refused by REASONS_NO_MODEL and by the key at level refuse (or an
+# unknown value), not at refuse-language-models.
+_EMBEDDING_CALLING_COMMANDS = {}
+
+# Of the model-calling commands, the ones that run on PostgreSQL; the rest
+# refuse --pg themselves.
+_PG_MODEL_CALLING_COMMANDS = {"list-negative", "report", "report-gated", "verify"}
+
+
+def _model_store(args):
+    """The store a command works on: a SQLite path, a PgStore, or None."""
+    pg = getattr(args, "pg", None) or os.environ.get("REASONS_PG_CONNINFO")
+    if pg:
+        did = (getattr(args, "domain_id", None)
+               or getattr(args, "project_id", None)
+               or os.environ.get("REASONS_DOMAIN_ID")
+               or os.environ.get("REASONS_PROJECT_ID"))
+        return model_calls.PgStore(pg, did) if did else None
+    return getattr(args, "db", None)
+
+
+def _refuse_model_calls_early(args, store):
+    """Exit before a model-calling command reads anything, if refused."""
+    kind = model_calls.LANGUAGE_MODEL
+    calls_model = _MODEL_CALLING_COMMANDS.get(args.command)
+    if calls_model is None:
+        kind = model_calls.EMBEDDING
+        calls_model = _EMBEDDING_CALLING_COMMANDS.get(args.command)
+    if calls_model is None or not calls_model(args):
+        return
+    if (isinstance(store, model_calls.PgStore)
+            and args.command not in _PG_MODEL_CALLING_COMMANDS):
+        store = None
+    refused = model_calls.refusal(None)
+    if refused is None and store is not None:
+        try:
+            value = model_calls.read_store_key(store)
+        except Exception as e:  # noqa: BLE001 - unreadable fails closed
+            reason = model_calls.redact(e, store).replace("\n", " ")
+            print(f"Error: cannot read the {model_calls.STORE_KEY} key of "
+                  f"{model_calls.describe_store(store)}, so the command "
+                  f"does not run: {reason}", file=sys.stderr)
+            sys.exit(1)
+        refused = model_calls.store_refusal(store, value, kind)
+    if refused is not None:
+        print(f"Error: {refused}", file=sys.stderr)
+        sys.exit(EXIT_MODEL_CALLS_REFUSED)
+
+
 def cmd_namespaces(args):
     result = api.list_namespaces(**_backend_kwargs(args))
     if not result["namespaces"]:
@@ -3864,14 +4016,18 @@ def main():
     p.add_argument("--proposer", help="Who is withdrawing")
 
     # import-agent
-    p = sub.add_parser("import-agent", help="Import another agent's beliefs with namespacing")
+    p = sub.add_parser("import-agent", help="Import another agent's beliefs with namespacing",
+                       description="Import another agent's beliefs with namespacing. "
+                                   "From a JSON export: A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("agent_name", help="Agent name (used as namespace prefix)")
     p.add_argument("beliefs_file", help="Path to the agent's beliefs.md or network.json")
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
     p.add_argument("--only-in", action="store_true", help="Only import beliefs with status IN")
 
     # sync-agent
-    p = sub.add_parser("sync-agent", help="Sync another agent's beliefs (remote wins)")
+    p = sub.add_parser("sync-agent", help="Sync another agent's beliefs (remote wins)",
+                       description="Sync another agent's beliefs (remote wins). "
+                                   "From a JSON export: A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("agent_name", help="Agent name (must match previous import)")
     p.add_argument("beliefs_file", help="Path to the agent's beliefs.md or network.json")
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
@@ -3883,7 +4039,9 @@ def main():
     p.add_argument("--nogoods", dest="nogoods_file", help="Path to nogoods.md (auto-detected if next to beliefs.md)")
 
     # import-json
-    p = sub.add_parser("import-json", help="Import network from JSON (produced by export)")
+    p = sub.add_parser("import-json", help="Import network from JSON (produced by export)",
+                       description="Import network from JSON (produced by export). "
+                                   "A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("json_file", help="Path to JSON file")
 
     # import-hf
@@ -4173,7 +4331,9 @@ def main():
     p.add_argument("--visible-to", metavar="TAG,TAG", help="Only show nodes whose access_tags are a subset of these tags")
 
     # merge
-    p = sub.add_parser("merge", help="Merge a remote network.json into local reasons.db")
+    p = sub.add_parser("merge", help="Merge a remote network.json into local reasons.db",
+                       description="Merge a remote network.json into local reasons.db. "
+                                   "A model_calls level in the file raises the store's to the stricter of the two, before any node is written; exit 4 if another connection keeps it from the main database file.")
     p.add_argument("theirs_file", nargs="?", default="network.json",
                    help="Path to remote network.json to merge in (default: network.json)")
     p.add_argument("--strategy", choices=["ours", "theirs", "newest", "interactive"],
@@ -4437,6 +4597,18 @@ def main():
     p.add_argument("--accept", metavar="FILE",
                    help="Apply a reviewed contradiction plan file")
 
+    # model-calls
+    p = sub.add_parser(
+        "model-calls",
+        help="Refuse, allow or show model calls for this store "
+             "(refused commands exit 3; REASONS_NO_MODEL also refuses)")
+    p.add_argument("action", choices=["refuse", "allow", "status"],
+                   help="refuse: set the store's model_calls key; "
+                        "allow: remove it; status: show both switches")
+    p.add_argument("--except-embeddings", action="store_true",
+                   help="With refuse: refuse language-model calls only and "
+                        "leave embedding calls to their endpoint")
+
     # list
     p = sub.add_parser("list", help="List nodes with filters")
     p.add_argument("--status", choices=["IN", "OUT"], help="Filter by truth value")
@@ -4575,5 +4747,15 @@ def main():
         "research": cmd_repair,
         "contradictions": cmd_contradictions,
         "namespaces": cmd_namespaces,
+        "model-calls": cmd_model_calls,
     }
-    commands[args.command](args)
+    store = _model_store(args)
+    _refuse_model_calls_early(args, store)
+    try:
+        with model_calls.using_store(store):
+            commands[args.command](args)
+    except model_calls.ModelCallsRefused as e:
+        # Raised during the run (the key set meanwhile in this process):
+        # it passes every per-batch handler and ends the command here.
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(EXIT_MODEL_CALLS_REFUSED)

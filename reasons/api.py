@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import Justification
 from . import pubsub
+from .model_calls import refuses_model_calls
 from .metadata import build_meta
 from .network import Network
 from .storage import PROPOSALS_SCHEMA, Storage
@@ -269,6 +270,127 @@ def list_namespaces(db_path: str = DEFAULT_DB,
                     "in_beliefs": in_count,
                 })
         return {"namespaces": namespaces}
+
+
+def _model_calls_store(db_path, pg_conninfo, domain_id):
+    from .model_calls import PgStore
+    if pg_conninfo:
+        return PgStore(pg_conninfo, domain_id)
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Store not found: {db_path}")
+    return db_path
+
+
+def model_calls_status(db_path: str = DEFAULT_DB,
+                       pg_conninfo=None, domain_id=None) -> dict:
+    """Report whether model calls are refused for this store.
+
+    Returns: {"store": str, "value": str | None, "known_level": bool,
+              "env_refuses": bool, "refused": bool,
+              "embeddings_refused": bool}
+    ``value`` is the key's raw value (None when it is not set); ``refused``
+    says whether language-model calls are refused, ``embeddings_refused``
+    whether embedding calls are. A store that cannot be read raises.
+    """
+    from . import model_calls
+    store = _model_calls_store(db_path, pg_conninfo, domain_id)
+    value = model_calls.read_store_key(store)
+    env_refuses = model_calls.env_refuses()
+    return {
+        "store": model_calls.describe_store(store),
+        "value": value,
+        "known_level": value in model_calls.KNOWN_LEVELS,
+        "env_refuses": env_refuses,
+        "refused": env_refuses or model_calls.level_refuses(
+            value, model_calls.LANGUAGE_MODEL),
+        "embeddings_refused": env_refuses or model_calls.level_refuses(
+            value, model_calls.EMBEDDING),
+    }
+
+
+def _write_model_calls_key(value, db_path, pg_conninfo, domain_id) -> bool:
+    """Write (or with None remove) the key; True when a copy carries it."""
+    from . import model_calls
+    _model_calls_store(db_path, pg_conninfo, domain_id)  # the store exists
+    if pg_conninfo:
+        if not _pg_dispatch(pg_conninfo, domain_id, "holds_data"):
+            raise LookupError(
+                f"PostgreSQL domain {domain_id} holds no data; check "
+                f"--domain-id, or run init for it first")
+        if value is None:
+            _pg_dispatch(pg_conninfo, domain_id, "delete_network_meta",
+                         key=model_calls.STORE_KEY)
+        else:
+            _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
+                         key=model_calls.STORE_KEY, value=value)
+        in_main_file = True
+    else:
+        in_main_file = model_calls.write_sqlite_key(db_path, value)
+    return in_main_file
+
+
+def _carry_level(data, db_path=DEFAULT_DB, pg_conninfo=None, domain_id=None):
+    """Raise the store's level to the stricter of its own and an export's.
+
+    Called before any node of the export is written, so a file that fails
+    part way leaves the store at least as refusing as the file. Returns
+    None when the file carries no level, else whether a copy of the main
+    database file carries the result (always True for PostgreSQL).
+    """
+    from . import model_calls
+    meta = data.get("meta") if isinstance(data, dict) else None
+    level = meta.get(model_calls.STORE_KEY) if isinstance(meta, dict) else None
+    if level is None:
+        return None
+    level = str(level)
+    if pg_conninfo:
+        current = _pg_dispatch(pg_conninfo, domain_id, "get_network_meta",
+                               key=model_calls.STORE_KEY)
+        new = model_calls.stricter_level(current, level)
+        if new != current:
+            _pg_dispatch(pg_conninfo, domain_id, "set_network_meta",
+                         key=model_calls.STORE_KEY, value=new)
+        return True
+    if not os.path.isfile(db_path):
+        Storage(db_path).close()
+    return model_calls.update_sqlite_level(
+        db_path, lambda current: model_calls.stricter_level(current, level))[0]
+
+
+def refuse_model_calls(db_path: str = DEFAULT_DB,
+                       pg_conninfo=None, domain_id=None,
+                       except_embeddings: bool = False) -> dict:
+    """Set the store's model_calls key, so model calls on it refuse.
+
+    The level is ``refuse`` (every model call, embeddings included), or
+    with except_embeddings ``refuse-language-models``. The key is written
+    by one statement of its own and checkpointed into the main file.
+    Returns model_calls_status() plus "in_main_file": False when another
+    connection kept the checkpoint from completing, so a copy of the main
+    file taken now may not carry the key.
+    """
+    from .model_calls import LEVEL_ALL, LEVEL_LANGUAGE_MODELS
+    level = LEVEL_LANGUAGE_MODELS if except_embeddings else LEVEL_ALL
+    in_main_file = _write_model_calls_key(level, db_path, pg_conninfo,
+                                          domain_id)
+    result = model_calls_status(db_path, pg_conninfo, domain_id)
+    result["in_main_file"] = in_main_file
+    return result
+
+
+def allow_model_calls(db_path: str = DEFAULT_DB,
+                      pg_conninfo=None, domain_id=None) -> dict:
+    """Remove the store's model_calls key. Returns model_calls_status().
+
+    REASONS_NO_MODEL, if set, still refuses; the status says so. As with
+    refuse_model_calls, "in_main_file" is False when a copy of the main
+    file taken now may still carry the key.
+    """
+    in_main_file = _write_model_calls_key(None, db_path, pg_conninfo,
+                                          domain_id)
+    result = model_calls_status(db_path, pg_conninfo, domain_id)
+    result["in_main_file"] = in_main_file
+    return result
 
 
 SOURCE_TYPES = {"code", "document", "self-description", "derived"}
@@ -1746,6 +1868,7 @@ def migrate_retract_to_defeaters(
         return {"migrated": migrated, "skipped": skipped, "errors": errors}
 
 
+@refuses_model_calls()
 def classify_defeat_reason_types(
     defeater_type_filter: str | None = None,
     model: str = "claude",
@@ -1972,6 +2095,12 @@ def export_network(visible_to: list[str] | None = None, db_path: str = DEFAULT_D
             node_count=len(nodes),
             created_at=net.meta.get("created_at", ""),
         )
+        # The model_calls level travels with an export; it is read from the
+        # table, which holds it even when the cached network is older.
+        from .model_calls import STORE_KEY, read_store_key
+        level = read_store_key(db_path)
+        if level is not None:
+            meta[STORE_KEY] = level
         return {
             "meta": meta,
             "nodes": nodes,
@@ -2051,6 +2180,7 @@ def import_agent(
         if beliefs_path.suffix == ".json":
             import json as json_mod
             data = json_mod.loads(beliefs_path.read_text())
+            _carry_level(data, pg_conninfo=pg_conninfo, domain_id=domain_id)
             claims = _normalize_json(data, only_in)
             nogoods = _normalize_nogoods_json(data)
         else:
@@ -2076,15 +2206,19 @@ def import_agent(
         import json as json_mod
 
         data = json_mod.loads(beliefs_path.read_text())
+        in_main_file = _carry_level(data, db_path)
 
         with _with_network(db_path, write=True) as net:
-            return _import_agent_json(
+            result = _import_agent_json(
                 net,
                 agent_name=agent_name,
                 data=data,
                 only_in=only_in,
                 source_path=str(beliefs_path),
             )
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
     from .import_agent import import_agent as _import_agent
 
@@ -2139,6 +2273,7 @@ def sync_agent(
         if beliefs_path.suffix == ".json":
             import json as json_mod
             data = json_mod.loads(beliefs_path.read_text())
+            _carry_level(data, pg_conninfo=pg_conninfo, domain_id=domain_id)
             claims = _normalize_json(data, only_in)
             nogoods = _normalize_nogoods_json(data)
         else:
@@ -2164,15 +2299,19 @@ def sync_agent(
         import json as json_mod
 
         data = json_mod.loads(beliefs_path.read_text())
+        in_main_file = _carry_level(data, db_path)
 
         with _with_network(db_path, write=True) as net:
-            return _sync_agent_json(
+            result = _sync_agent_json(
                 net,
                 agent_name=agent_name,
                 data=data,
                 only_in=only_in,
                 source_path=str(beliefs_path),
             )
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
     from .import_agent import sync_agent as _sync_agent
 
@@ -2259,8 +2398,12 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
 
     Reconstructs the full network: nodes with justifications, truth values,
     metadata, and nogoods. This is a lossless round-trip with export.
+    A model_calls level in the file raises the store's to the stricter of
+    the two, before any node is written.
 
-    Returns: {"nodes_imported": int, "nogoods_imported": int}
+    Returns: {"nodes_imported": int, "nogoods_imported": int}, plus
+    "model_calls_in_main_file" when the file carries a level (see
+    refuse_model_calls).
     """
     import json as json_mod
 
@@ -2272,6 +2415,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
 
     if pg_conninfo:
         return _pg_dispatch(pg_conninfo, domain_id, "import_json", data=data)
+
+    in_main_file = _carry_level(data, db_path)
 
     with _with_network(db_path, write=True) as net:
         imported_meta = data.get("meta")
@@ -2443,7 +2588,10 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
     finally:
         conn.close()
 
-    return {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
+    result = {"nodes_imported": nodes_imported, "nogoods_imported": nogoods_imported}
+    if in_main_file is not None:
+        result["model_calls_in_main_file"] = in_main_file
+    return result
 
 
 def import_hf(repo_id: str, init: bool = False, token: str | None = None,
@@ -4189,6 +4337,7 @@ def topics(
         }
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def build_wiki(
     output_dir: str = "wiki",
     status: str | None = None,
@@ -4438,6 +4587,8 @@ def merge_networks(
     if pg_conninfo:
         raise NotImplementedError("merge is not yet supported with PostgreSQL backend")
 
+    in_main_file = None if dry_run else _carry_level(theirs_data, db_path)
+
     with _with_network(db_path, write=not dry_run) as net:
         ours_nodes = {
             nid: {
@@ -4647,7 +4798,7 @@ def merge_networks(
             for c in conflicts
         ]
 
-        return {
+        result = {
             "only_ours": len(only_ours),
             "added": added if not dry_run else len(only_theirs),
             "conflicts": len(conflicts),
@@ -4657,6 +4808,9 @@ def merge_networks(
             "conflict_details": conflict_details,
             "value_differs": value_differs,
         }
+        if in_main_file is not None:
+            result["model_calls_in_main_file"] = in_main_file
+        return result
 
 
 def _without_link_hashes(justifications):
@@ -4739,6 +4893,7 @@ def _settle_taken(net, taken: dict[str, str]) -> None:
     net._relabel(sorted(taken), {})
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def report_gated(
     visible_to: list[str] | None = None,
     model: str = "",
@@ -4800,6 +4955,7 @@ def report_gated(
     }
 
 
+@refuses_model_calls(when=lambda a: bool(a["model"]))
 def report_belief(
     node_id: str,
     sources_db: str | None = None,
@@ -4855,6 +5011,7 @@ def report_belief(
     }
 
 
+@refuses_model_calls(when=lambda a: not a["dry_run"])
 def verify_belief(
     node_id: str,
     trace: bool = False,
@@ -5024,6 +5181,7 @@ If none are genuinely negative, return: []
 {candidates}"""
 
 
+@refuses_model_calls(when=lambda a: not a["skip_llm"])
 def list_negative(
     visible_to: list[str] | None = None,
     model: str = "claude",
@@ -5126,6 +5284,7 @@ def _classify_review_result(result: dict) -> str:
     return "pass"
 
 
+@refuses_model_calls()
 def review_beliefs(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -5244,6 +5403,7 @@ def review_beliefs(
     }
 
 
+@refuses_model_calls()
 def review_justifications(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -5297,6 +5457,7 @@ def review_justifications(
     }
 
 
+@refuses_model_calls()
 def review_premises(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -5414,6 +5575,7 @@ def review_premises(
     }
 
 
+@refuses_model_calls()
 def repair_premises(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -5525,6 +5687,7 @@ def repair_premises(
     }
 
 
+@refuses_model_calls()
 def propose_update(
     belief_ids: list[str] | None = None,
     model: str = "claude",
@@ -5687,6 +5850,7 @@ def store_llm_proposals(
     }
 
 
+@refuses_model_calls()
 def repair_smuggled(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -5751,6 +5915,7 @@ def repair_smuggled(
     }
 
 
+@refuses_model_calls()
 def repair(
     review_file: str | None = None,
     belief_ids: list[str] | None = None,
@@ -5822,6 +5987,7 @@ def repair(
 research = repair
 
 
+@refuses_model_calls()
 def detect_contradictions(
     belief_ids: list[str] | None = None,
     model: str = "claude",

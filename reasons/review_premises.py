@@ -10,6 +10,7 @@ import json
 import sys
 
 from .llm import invoke_model
+from .model_calls import in_context
 
 REVIEW_BATCH_SIZE = 5
 
@@ -172,7 +173,8 @@ def review_premises(nodes, premise_ids, source_contents, model="claude",
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             futures = {
                 executor.submit(
-                    _process_batch, batch, nodes, source_contents, model, timeout
+                    in_context(_process_batch), batch, nodes, source_contents,
+                    model, timeout
                 ): batch_num
                 for batch_num, batch in enumerate(batches, 1)
             }

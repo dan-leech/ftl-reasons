@@ -203,12 +203,33 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
 | `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
-| `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any), and each link with no fingerprint, which is unwatched (exit 3 if no link is suspect but one is unstamped) |
+| `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any), and each link with no fingerprint, which is unwatched (exit 3 if no link is suspect but one is unstamped; this command calls no model, so its 3 never means a refused model call) |
 | `reasons review-link ID` | Clear suspect links of a node after review (`--index N` for one justification) |
 | `reasons stamp-links` | Take missing link fingerprints from current text, which records that text as read (stores written before fingerprints) |
 | `reasons stamp-links --from FILE` | Take fingerprints from an earlier export for justifications whose structure is unchanged (stores rebuilt from scratch); never clears a suspect link |
 | `reasons pin-lines ID START END` | Pin a node to lines of its source file (refused past the file's end) and store a hash of their text |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
+| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a level kept in the store itself; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level; a command refused by a switch exits 3, and `refuse`, `allow` and the imports that carry a level (`import-json`, `merge`, `import-agent`, `sync-agent`) exit 4 when the level is written but not yet in the main database file (`check-links` uses 3 for unstamped links) |
+
+### Refusing model calls
+
+Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when a switch refuses them. They print the reason on stderr and exit with code 3; nothing is sent. The level is read from the store again before every model call, so a level set during a run, from another shell, process or thread, stops the rest of that run: no later call is sent and the command exits with code 3 (a call already sent by another worker of a `--parallel` pool completes). The Python API raises `ModelCallsRefused`, which derives from `BaseException` so that no `except Exception` handler swallows it.
+
+Modes that call no model keep working: `derive --dry-run` and `verify --dry-run`, `list-negative --no-llm`, `ask --no-synth` (without `--dual`), `contradictions --accept`, and `report`, `report-gated`, `build-wiki` without `--model`. The `--dry-run` of `review-beliefs`, `review-premises`, `repair`, `repair-premises`, `repair-smuggled` and the dry run of `classify-defeaters` (its default without `--apply`) do call a model (they only skip writing), so they are refused.
+
+| Switch | Effect |
+|--------|--------|
+| `REASONS_NO_MODEL` | Set to anything other than empty or `0`: refuses every model call in this environment, embeddings included, for every store |
+| `reasons model-calls refuse` | Sets the store's level to `refuse`: every model call on this store is refused, embeddings included, until `reasons model-calls allow` |
+| `reasons model-calls refuse --except-embeddings` | Sets the level to `refuse-language-models`: language-model calls are refused, embedding calls go to their configured endpoint |
+
+Any other value refuses every model call; `status` prints it and says it is not a known level. Only a missing level allows.
+
+In SQLite the level lives in a table of its own, `model_call_refusal`, written and read by single statements, so no save of the network, by this version or by an older one that does not know the table, touches it. In PostgreSQL it is the key `model_calls` of `rms_network_meta`, which no writer clears. After a write the level is checkpointed into the main database file: a copy of the main `.db` file carries it once the command has reported it written, and a copy taken with its `-wal` and `-shm` files beside it always does. When another connection holds the store and keeps the level from reaching the main file, the command says so on stderr and exits with code 4.
+
+`export` writes the level into its metadata. `import-json`, `merge`, and `import-agent` or `sync-agent` from a JSON export raise the store's level to the stricter of its own and the file's (`refuse` over `refuse-language-models` over none; an unknown value counts as `refuse`), before any node of the file is written, and exit with code 4 under the same condition. A markdown beliefs file carries no level. `init --force` makes a new store, without the level.
+
+Limits: a version of `reasons` older than this feature ignores the level. A store file moved, removed or replaced by another file during a run refuses the rest of the run; a file copied over it in place cannot be told from it, and the level of the file now at the path is the one obeyed. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
 
 ## Suspect links and older versions
 

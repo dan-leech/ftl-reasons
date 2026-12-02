@@ -9,6 +9,10 @@ API-based models use LangChain adapters with optional Langfuse tracing.
 
 Cost tracking: CLI models use --output-format json to capture token
 counts and costs. Use get_cost_summary() to retrieve accumulated stats.
+
+Refusal: every call first checks the switches of model_calls.py (the
+REASONS_NO_MODEL environment variable and the store's model_calls key)
+and raises ModelCallsRefused before any process or client is started.
 """
 
 import json
@@ -16,6 +20,9 @@ import os
 import shutil
 import subprocess
 import threading
+
+# ModelCallsRefused is imported for callers that catch it from llm.
+from .model_calls import ModelCallsRefused, check_model_calls  # noqa: F401
 
 try:
     from langchain_anthropic import ChatAnthropic
@@ -201,6 +208,7 @@ def resolve_model_cmd(model: str) -> list[str]:
 
 def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
     """Invoke an LLM via LangChain API adapter. Returns response text."""
+    check_model_calls()
     prefix, name = model.split(":", 1)
 
     if prefix == "api":
@@ -248,6 +256,7 @@ def _invoke_api(prompt: str, model: str, timeout: int = 300) -> str:
 
 def _invoke_openai(prompt: str, model: str, timeout: int = 300) -> str:
     """Invoke an OpenAI model via the Responses API."""
+    check_model_calls()
     if not _HAS_OPENAI:
         raise ImportError(
             "openai is required for openai: models. "
@@ -282,7 +291,10 @@ def invoke_model(prompt: str, model: str = "claude", timeout: int = 300) -> str:
     Raises ImportError if API dependencies are not installed (API models).
     Raises RuntimeError if the model exits non-zero or API call fails.
     Raises subprocess.TimeoutExpired on timeout.
+    Raises ModelCallsRefused, before anything is spawned or constructed,
+    when REASONS_NO_MODEL is set or the store in use refuses model calls.
     """
+    check_model_calls()
     import time
     t0 = time.monotonic()
     try:

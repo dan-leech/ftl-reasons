@@ -10,6 +10,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .llm import invoke_model
+from .model_calls import in_context
 
 REPAIR_PREMISES_PROMPT = """\
 You are repairing inaccurate premises in a Truth Maintenance System (TMS).
@@ -151,7 +152,7 @@ def repair_premises(nodes, premise_ids, source_contents, review_results,
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             futures = {
                 executor.submit(
-                    _repair_one, pid, nodes, source_contents,
+                    in_context(_repair_one), pid, nodes, source_contents,
                     review_results, model, timeout
                 ): pid
                 for pid in premise_ids
