@@ -57,7 +57,7 @@ uv run reasons add NODE "text" --sl a,b          # add with SL justification
 uv run reasons add NODE "text" --unless y        # non-monotonic (outlist)
 uv run reasons add NODE "text"                   # add as premise
 uv run reasons retract NODE                      # mark OUT + cascade
-uv run reasons assert NODE                       # mark IN + cascade
+uv run reasons assert NODE                       # end retraction + cascade
 uv run reasons status                            # show all nodes
 uv run reasons show NODE                         # node details
 uv run reasons explain NODE                      # trace why IN or OUT

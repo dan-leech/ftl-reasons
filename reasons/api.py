@@ -383,6 +383,8 @@ def add_node(
         if accepted_pr:
             metadata["accepted_pr"] = accepted_pr
 
+        for j in justifications:
+            net._refuse_own_outlist(node_id, j)
         node = net.add_node(
             id=node_id,
             text=text,
@@ -399,6 +401,7 @@ def add_node(
             "type": jtype,
             "premise_count": max_premises,
         }
+        _add_unsettled(net, result)
 
     return result
 
@@ -506,7 +509,8 @@ def retract_node(node_id: str, reason: str = "", db_path: str = DEFAULT_DB,
                         })
                     break
 
-        return {"changed": changed, "went_out": went_out, "went_in": went_in, "restoration_hints": hints}
+        return _add_unsettled(net, {"changed": changed, "went_out": went_out, "went_in": went_in,
+                                    "restoration_hints": hints})
 
 
 def what_if_retract(node_id: str, db_path: str = DEFAULT_DB,
@@ -756,7 +760,11 @@ def assert_node(node_id: str, db_path: str = DEFAULT_DB,
                 pg_conninfo=None, domain_id=None) -> dict:
     """Assert a node and cascade restoration.
 
-    Returns: {"changed": list[str], "went_out": list[str], "went_in": list[str]}
+    Ends the node's retraction: a premise goes IN, a derived node takes the
+    value its justifications give.
+
+    Returns: {"changed": list[str], "went_out": list[str], "went_in": list[str],
+              "truth_value": str}
     """
     if pg_conninfo:
         return _pg_dispatch(pg_conninfo, domain_id, "assert_node",
@@ -767,7 +775,8 @@ def assert_node(node_id: str, db_path: str = DEFAULT_DB,
         changed = net.assert_node(node_id)
         went_out = [nid for nid in changed if before.get(nid) == "IN" and net.nodes[nid].truth_value == "OUT"]
         went_in = [nid for nid in changed if before.get(nid) == "OUT" and net.nodes[nid].truth_value == "IN"]
-        return {"changed": changed, "went_out": went_out, "went_in": went_in}
+        return _add_unsettled(net, {"changed": changed, "went_out": went_out, "went_in": went_in,
+                                    "truth_value": net.nodes[node_id].truth_value})
 
 
 def propagate(db_path: str = DEFAULT_DB,
@@ -776,7 +785,18 @@ def propagate(db_path: str = DEFAULT_DB,
         return _pg_dispatch(pg_conninfo, domain_id, "propagate")
     with _with_network(db_path, write=True) as net:
         changed = net.recompute_all()
-    return {"changed": changed}
+        return _add_unsettled(net, {"changed": changed})
+
+
+def _add_unsettled(net, result: dict) -> dict:
+    """List the components the operation left without a consistent value:
+    "unsettled", cycles through an outlist that have no labelling; and
+    "undecided", components whose search stopped at its bound first."""
+    if net.unsettled:
+        result["unsettled"] = [list(c) for c in net.unsettled]
+    if net.undecided:
+        result["undecided"] = [list(c) for c in net.undecided]
+    return result
 
 
 def get_status(visible_to: list[str] | None = None, db_path: str = DEFAULT_DB,
@@ -1849,12 +1869,12 @@ def add_nogood(node_ids: list[str], db_path: str = DEFAULT_DB,
 
         changed = net.add_nogood(node_ids)
         ng = net.nogoods[-1]
-        return {
+        return _add_unsettled(net, {
             "nogood_id": ng.id,
             "nodes": ng.nodes,
             "changed": changed,
             "backtracked_to": backtracked_to,
-        }
+        })
 
 
 def get_belief_set(db_path: str = DEFAULT_DB,
@@ -2173,6 +2193,21 @@ def sync_agent(
         )
 
 
+def _restore_retraction(net, nid: str, ndata: dict) -> None:
+    """Export leaves out the retraction mark, and records a retraction as
+    the retraction time of a node exported OUT; a premise exported OUT can
+    only be retracted. Retract such a node again, also where its
+    justifications gave OUT when it was added (a node on a cycle is added
+    before what it rests on), or it would come IN once they are added. Any
+    other node is not retracted: a derived node exported OUT without a
+    retraction time takes the value its justifications give, and the
+    exported labelling is restored after all nodes are added."""
+    node = net.nodes[nid]
+    if (ndata.get("truth_value") == "OUT" and not node.metadata.get("_retracted")
+            and (ndata.get("retracted_at") or not node.justifications)):
+        net.retract(nid)
+
+
 def import_json(json_file: str, db_path: str = DEFAULT_DB,
                 pg_conninfo=None, domain_id=None) -> dict:
     """Import a network from a JSON file (produced by export).
@@ -2248,13 +2283,8 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                         created_at=ndata.get("created_at", ""),
                         updated_at=ndata.get("updated_at", ""),
                     )
-                    # Restore exact truth value (may differ from computed if retracted)
-                    target_tv = ndata.get("truth_value", "IN")
-                    if node.truth_value != target_tv:
-                        if target_tv == "OUT":
-                            net.retract(nid)
-                        else:
-                            net.assert_node(nid)
+                    # Restore a retraction the export records
+                    _restore_retraction(net, nid, ndata)
                     # Restore exact timestamps AFTER retract/assert to avoid overwrite
                     node.reviewed_at = ndata.get("reviewed_at", "")
                     node.verified_at = ndata.get("verified_at", "")
@@ -2294,12 +2324,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                         created_at=ndata.get("created_at", ""),
                         updated_at=ndata.get("updated_at", ""),
                     )
-                    target_tv = ndata.get("truth_value", "IN")
-                    if node.truth_value != target_tv:
-                        if target_tv == "OUT":
-                            net.retract(nid)
-                        else:
-                            net.assert_node(nid)
+                    _restore_retraction(net, nid, ndata)
                     node.reviewed_at = ndata.get("reviewed_at", "")
                     node.verified_at = ndata.get("verified_at", "")
                     node.retracted_at = ndata.get("retracted_at", "")
@@ -2308,6 +2333,23 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                     nodes_imported += 1
                 break
             remaining = next_remaining
+
+        # A node on a cycle is added before what it rests on, so the value it
+        # takes then can differ from the exported one, which may be one of
+        # several labellings the cycle admits (or a cycle that supports
+        # itself). Restore the exported values of derived nodes that are not
+        # retracted and label the network again: a labelling that is
+        # consistent is kept, so a consistent export comes back as it was.
+        restored = False
+        for nid, ndata in data.get("nodes", {}).items():
+            node = net.nodes.get(nid)
+            value = ndata.get("truth_value")
+            if (node is not None and node.justifications and value in ("IN", "OUT")
+                    and node.truth_value != value and not node.metadata.get("_retracted")):
+                node.truth_value = value
+                restored = True
+        if restored:
+            net.recompute_all()
 
         # Import nogoods
 

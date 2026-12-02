@@ -23,6 +23,20 @@ class Network:
         self.repos: dict[str, str] = {}  # name → path mapping
         self.log: list[dict] = []  # propagation audit trail
         self.meta: dict[str, str] = {}  # schema_version, project_name, etc.
+        # Nodes left without a consistent value by the last operation, one list
+        # per strongly connected component (see _label_component): unsettled,
+        # where no labelling exists; undecided, where the search for one
+        # stopped at SEARCH_BOUND.
+        self.unsettled: list[list[str]] = []
+        self.undecided: list[list[str]] = []
+        # Values the work-list reached before it handed over to _relabel; the
+        # search tries them first.
+        self._reached: dict[str, str] = {}
+        # Ids referenced by some justification before a node of that id exists,
+        # mapped to the nodes that reference them; built on first use.
+        self._pending_refs: dict[str, set[str]] | None = None
+        # Nodes marked unsettled; built on first use from the marks.
+        self._unsettled_ids: set[str] | None = None
 
     def _rebuild_dependents(self) -> None:
         """Rebuild the dependents reverse index from justifications.
@@ -30,6 +44,8 @@ class Network:
         This is the single canonical implementation. All other rebuild
         call sites should delegate here.
         """
+        self._pending_refs = None
+        self._unsettled_ids = None
         for node in self.nodes.values():
             node.dependents = set()
         for node in self.nodes.values():
@@ -88,9 +104,19 @@ class Network:
 
         If no justifications are provided, the node is a premise (IN by default).
         If justifications are provided, truth value is computed from them.
+        Nodes added earlier whose justifications name this id are evaluated
+        again now that it exists.
+
+        A justification naming the node in its own outlist is accepted here,
+        because every import goes through this method and must read back what
+        an earlier version wrote; it is logged as a warning, and the node is
+        labelled by the rule for a cycle through an outlist. The commands that
+        create nodes (api.add_node) refuse it.
         """
         if id in self.nodes:
             raise ValueError(f"Node '{id}' already exists")
+        self.unsettled, self.undecided = [], []
+        pending = self._pending_references()
 
         if not created_at:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -113,17 +139,22 @@ class Network:
             retracted_at=retracted_at,
         )
 
-        # Register as dependent of antecedents (inlist) and outlist nodes.
-        # Both can affect this node's truth value when they change.
-        for j in node.justifications:
-            for ant_id in j.antecedents:
-                if ant_id in self.nodes:
-                    self.nodes[ant_id].dependents.add(id)
-            for out_id in j.outlist:
-                if out_id in self.nodes:
-                    self.nodes[out_id].dependents.add(id)
-
         self.nodes[id] = node
+
+        # Register as dependent of antecedents (inlist) and outlist nodes.
+        # Both can affect this node's truth value when they change. A
+        # reference to an id not yet created waits in the pending index.
+        for j in node.justifications:
+            for ref in (*j.antecedents, *j.outlist):
+                if ref in self.nodes:
+                    self.nodes[ref].dependents.add(id)
+                else:
+                    pending.setdefault(ref, set()).add(id)
+        for referrer in pending.pop(id, ()):
+            if referrer in self.nodes and any(
+                    id in j.antecedents or id in j.outlist
+                    for j in self.nodes[referrer].justifications):
+                node.dependents.add(referrer)
 
         # Compute Merkle hashes
         if not node.text_hash:
@@ -143,6 +174,12 @@ class Network:
             node.truth_value = "IN"
 
         self._log("add", id, node.truth_value)
+        if any(id in j.outlist for j in node.justifications):
+            self._log("warn", id, "node is in the outlist of its own justification")
+        if node.dependents:
+            # Nodes that named this id rest on it now; one of them may lie on
+            # a component left without a labelling, which may now have one.
+            self._propagate(id, relabel=bool(self._unsettled_marks()))
         return node
 
     def retract(self, node_id: str, reason: str = "") -> list[str]:
@@ -158,28 +195,25 @@ class Network:
             raise KeyError(f"Node '{node_id}' not found")
 
         node = self.nodes[node_id]
+        self.unsettled, self.undecided = [], []
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        if node.truth_value == "OUT":
-            node.metadata["_retracted"] = True
-            node.retracted_at = now
-            node.updated_at = now
-            return []
-
-        node.truth_value = "OUT"
+        old_value = node.truth_value
         node.metadata["_retracted"] = True
         node.retracted_at = now
         node.updated_at = now
-        if reason:
-            node.metadata["retract_reason"] = reason
-        changed = [node_id]
-        self._log("retract", node_id, reason or "OUT")
-
-        # Propagate to dependents
-        changed.extend(self._propagate(node_id))
-        return changed
+        if old_value == "IN":
+            node.truth_value = "OUT"
+            if reason:
+                node.metadata["retract_reason"] = reason
+            self._log("retract", node_id, reason or "OUT")
+        return self._settle(node_id, old_value)
 
     def assert_node(self, node_id: str) -> list[str]:
-        """Mark a node IN and propagate restoration.
+        """End a node's retraction and propagate restoration.
+
+        A premise becomes IN. A derived node takes the value its
+        justifications give: IN where one of them is valid, OUT otherwise,
+        and then it comes IN by itself once one becomes valid.
 
         Returns list of all node IDs whose truth value changed.
         """
@@ -187,19 +221,19 @@ class Network:
             raise KeyError(f"Node '{node_id}' not found")
 
         node = self.nodes[node_id]
-        if node.truth_value == "IN":
-            return []
-
-        node.truth_value = "IN"
-        node.metadata.pop("_retracted", None)
-        node.retracted_at = ""
-        node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        changed = [node_id]
-        self._log("assert", node_id, "IN")
-
-        # Propagate to dependents
-        changed.extend(self._propagate(node_id))
-        return changed
+        self.unsettled, self.undecided = [], []
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if node.metadata.pop("_retracted", None):
+            node.retracted_at = ""
+            node.updated_at = now
+        old_value = node.truth_value
+        new_value = self._evaluate(node)
+        if old_value != new_value:
+            node.truth_value = new_value
+            node.retracted_at = ""
+            node.updated_at = now
+            self._log("assert", node_id, new_value)
+        return self._settle(node_id, old_value)
 
     def _inherit_access_tags(self, node: "Node") -> None:
         """Merge access_tags from all justification antecedents into this node."""
@@ -374,7 +408,7 @@ class Network:
                 })
 
         # Sort: least entrenched first (retract speculative assumptions first)
-        candidates.sort(key=lambda c: c["entrenchment"])
+        candidates.sort(key=lambda c: (c["entrenchment"], c["premise"]))
         return candidates
 
     def add_nogood(self, node_ids: list[str]) -> list[str]:
@@ -390,6 +424,7 @@ class Network:
         for nid in node_ids:
             if nid not in self.nodes:
                 raise KeyError(f"Node '{nid}' not found")
+        self.unsettled, self.undecided = [], []
 
         slug = "-".join(sorted(node_ids))
         nogood_id = f"nogood-{slug}"
@@ -446,11 +481,14 @@ class Network:
             raise KeyError(f"Node '{old_id}' not found")
         if new_id not in self.nodes:
             raise KeyError(f"Node '{new_id}' not found")
+        if old_id == new_id:
+            raise ValueError(f"Node '{old_id}' cannot supersede itself")
+        self.unsettled, self.undecided = [], []
 
         targets = [old_id]
         if transitive:
             queue = [old_id]
-            seen = {old_id}
+            seen = {old_id, new_id}  # new_id never goes into its own outlist
             while queue:
                 nid = queue.pop(0)
                 for ancestor in self.nodes[nid].metadata.get("supersedes", []):
@@ -459,7 +497,7 @@ class Network:
                         targets.append(ancestor)
                         queue.append(ancestor)
 
-        changed = []
+        initial: dict[str, str] = {}
         for target_id in targets:
             target_node = self.nodes[target_id]
 
@@ -477,36 +515,46 @@ class Network:
             target_node.metadata["superseded_by"] = new_id
 
             old_value = target_node.truth_value
-            new_value = self._compute_truth(target_node)
+            new_value = self._evaluate(target_node)
             if old_value != new_value:
                 target_node.truth_value = new_value
-                changed.append(target_id)
                 self._log("supersede", target_id, f"superseded by {new_id}")
-                changed.extend(self._propagate(target_id))
             else:
                 self._log("supersede", target_id, f"superseded by {new_id} (unchanged)")
+            self._settle(target_id, old_value, initial)
 
         supersedes = self.nodes[new_id].metadata.get("supersedes", [])
         if old_id not in supersedes:
             supersedes.append(old_id)
         self.nodes[new_id].metadata["supersedes"] = supersedes
 
-        return {"old_id": old_id, "new_id": new_id, "changed": changed}
+        return self._with_unsettled(
+            {"old_id": old_id, "new_id": new_id, "changed": self._changed_since(initial)})
 
     def add_justification(self, node_id: str, justification: "Justification") -> dict:
-        """Add a justification to an existing node and propagate."""
+        """Add a justification to an existing node and propagate.
+
+        A new reason to believe a retracted node ends its retraction: the
+        node takes the value its justifications give.
+
+        A justification with the node in its own outlist is refused.
+        Nodes left without a consistent value (a cycle through an outlist
+        with no labelling) are listed under "unsettled" in the result.
+        """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")
+        self._refuse_own_outlist(node_id, justification)
+        self.unsettled, self.undecided = [], []
 
         node = self.nodes[node_id]
         old_value = node.truth_value
 
-        for ant_id in justification.antecedents:
-            if ant_id in self.nodes:
-                self.nodes[ant_id].dependents.add(node_id)
-        for out_id in justification.outlist:
-            if out_id in self.nodes:
-                self.nodes[out_id].dependents.add(node_id)
+        pending = self._pending_references()
+        for ref in (*justification.antecedents, *justification.outlist):
+            if ref in self.nodes:
+                self.nodes[ref].dependents.add(node_id)
+            else:
+                pending.setdefault(ref, set()).add(node_id)
 
         node.justifications.append(justification)
 
@@ -520,21 +568,26 @@ class Network:
         self._inherit_access_tags(node)
         self._propagate_access_tags(node_id)
 
-        new_value = self._compute_truth(node)
-        changed = []
-
-        if old_value != new_value:
-            node.truth_value = new_value
-            changed.append(node_id)
-            changed.extend(self._propagate(node_id))
-
-        self._log("add-justification", node_id, new_value)
-        return {
+        if node.metadata.pop("_retracted", None):
+            node.retracted_at = ""
+        node.truth_value = self._evaluate(node)
+        self._log("add-justification", node_id, node.truth_value)
+        changed = self._settle(node_id, old_value)
+        return self._with_unsettled({
             "node_id": node_id,
             "old_truth_value": old_value,
-            "new_truth_value": new_value,
+            "new_truth_value": node.truth_value,
             "changed": changed,
-        }
+        })
+
+    @staticmethod
+    def _refuse_own_outlist(node_id: str, justification: "Justification") -> None:
+        """A justification that names its own node in its outlist can never
+        hold the node IN; it can only leave it without a consistent value."""
+        if node_id in justification.outlist:
+            raise ValueError(
+                f"Node '{node_id}' cannot be in the outlist of its own justification"
+            )
 
     def challenge(self, target_id: str, reason: str, challenge_id: str | None = None) -> dict:
         """Challenge a node — create a challenge node and add it to the target's outlist.
@@ -565,6 +618,7 @@ class Network:
 
         if challenge_id in self.nodes:
             raise ValueError(f"Challenge node '{challenge_id}' already exists")
+        self.unsettled, self.undecided = [], []
 
         # Create the challenge node (premise — IN by default)
         challenge_node = Node(
@@ -598,18 +652,16 @@ class Network:
 
         # Recompute target truth value and propagate
         old_value = target.truth_value
-        new_value = self._compute_truth(target)
-        changed = []
-
+        new_value = self._evaluate(target)
         if old_value != new_value:
             target.truth_value = new_value
-            changed.append(target_id)
             self._log("challenge", target_id, new_value)
-            changed.extend(self._propagate(target_id))
         else:
             self._log("challenge", target_id, f"unchanged ({old_value})")
+        changed = self._settle(target_id, old_value)
 
-        return {"challenge_id": challenge_id, "target_id": target_id, "changed": changed}
+        return self._with_unsettled(
+            {"challenge_id": challenge_id, "target_id": target_id, "changed": changed})
 
     def defend(
         self,
@@ -650,19 +702,20 @@ class Network:
         self.nodes[defense_id].metadata["defense_target"] = challenge_id
         self.nodes[defense_id].metadata["defends"] = target_id
 
-        return {
+        return self._with_unsettled({
             "defense_id": defense_id,
             "challenge_id": challenge_id,
             "target_id": target_id,
             "changed": result["changed"],
-        }
+        })
 
     def convert_to_premise(self, node_id: str) -> dict:
         """Strip all justifications from a node, making it a premise.
 
         Use after import when a 'Depends on:' relationship was contextual
         (derived in the context of investigating X) rather than logical
-        (true only if X is true). The node becomes IN by default.
+        (true only if X is true). The node becomes IN by default, and a
+        retracted node is no longer retracted.
 
         Returns: {"node_id": str, "old_justifications": int, "truth_value": str, "changed": list[str]}
         """
@@ -671,6 +724,7 @@ class Network:
 
         node = self.nodes[node_id]
         old_count = len(node.justifications)
+        self.unsettled, self.undecided = [], []
 
         # Remove this node from the dependents set of its antecedents/outlist
         for j in node.justifications:
@@ -683,26 +737,31 @@ class Network:
 
         node.justifications = []
         node.supporting_justification = None
+        if node.metadata.pop("_retracted", None):
+            node.retracted_at = ""
 
         # A premise is IN by default
-        changed = []
-        if node.truth_value != "IN":
-            node.truth_value = "IN"
-            changed.append(node_id)
-            self._log("convert-to-premise", node_id, "IN")
-            changed.extend(self._propagate(node_id))
+        old_value = node.truth_value
+        new_value = self._evaluate(node)
+        if old_value != new_value:
+            node.truth_value = new_value
+            self._log("convert-to-premise", node_id, new_value)
         else:
-            self._log("convert-to-premise", node_id, "IN (unchanged)")
+            self._log("convert-to-premise", node_id, f"{new_value} (unchanged)")
+        changed = self._settle(node_id, old_value)
 
-        return {
+        return self._with_unsettled({
             "node_id": node_id,
             "old_justifications": old_count,
             "truth_value": node.truth_value,
             "changed": changed,
-        }
+        })
 
     def remove_justification(self, node_id: str, index: int) -> dict:
-        """Remove a single justification by index and propagate."""
+        """Remove a single justification by index and propagate.
+
+        A retracted node stays retracted and OUT.
+        """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")
 
@@ -723,6 +782,7 @@ class Network:
                 f"use 'convert-to-premise' or 'retract' instead"
             )
 
+        self.unsettled, self.undecided = [], []
         old_value = node.truth_value
         removed = node.justifications.pop(index)
 
@@ -740,15 +800,9 @@ class Network:
             if out_id not in remaining_refs and out_id in self.nodes:
                 self.nodes[out_id].dependents.discard(node_id)
 
-        new_value = self._compute_truth(node)
-        changed = []
-
-        if old_value != new_value:
-            node.truth_value = new_value
-            changed.append(node_id)
-            changed.extend(self._propagate(node_id))
-
-        self._log("remove-justification", node_id, new_value)
+        node.truth_value = self._evaluate(node)
+        self._log("remove-justification", node_id, node.truth_value)
+        changed = self._settle(node_id, old_value)
 
         removed_dict = {
             "type": removed.type,
@@ -756,14 +810,14 @@ class Network:
             "outlist": removed.outlist,
             "label": removed.label,
         }
-        return {
+        return self._with_unsettled({
             "node_id": node_id,
             "old_truth_value": old_value,
-            "new_truth_value": new_value,
+            "new_truth_value": node.truth_value,
             "removed": removed_dict,
             "remaining": len(node.justifications),
             "changed": changed,
-        }
+        })
 
     def summarize(
         self,
@@ -902,60 +956,509 @@ class Network:
         return [nid for nid, node in self.nodes.items() if node.truth_value == "IN"]
 
     def recompute_all(self) -> list[str]:
-        """Recompute truth values for all derived nodes from the justification graph.
+        """Recompute truth values for all nodes from the justification graph.
 
-        Iterates to a fixpoint so cascading changes propagate regardless of
-        node insertion order.  Returns list of node IDs whose truth values changed.
+        Labels the nodes out of place, and what rests on them, as _relabel
+        does a region: strongly connected components in dependency order,
+        each from the definition (see _label_component). A retracted node (premise or derived) is OUT
+        until it is asserted. Returns list of node IDs whose truth values
+        changed; components left without a consistent value are listed in
+        self.unsettled.
         """
-        all_changed: set[str] = set()
-        max_iterations = len(self.nodes) + 1
-        for _ in range(max_iterations):
-            changed_this_pass = []
-            for nid, node in self.nodes.items():
-                if node.justifications and not node.metadata.get("_retracted"):
-                    old = node.truth_value
-                    new = self._compute_truth(node)
-                    if old != new:
-                        node.truth_value = new
-                        changed_this_pass.append(nid)
-                        self._log("recompute", nid, new)
-            if not changed_this_pass:
-                break
-            all_changed.update(changed_this_pass)
-        return list(all_changed)
-
-    def _propagate(self, changed_id: str) -> list[str]:
-        """BFS propagation of truth value changes through dependents."""
-        changed = []
-        queue = deque([changed_id])
-        visited = {changed_id}
-
-        while queue:
-            current_id = queue.popleft()
-            current = self.nodes[current_id]
-
-            for dep_id in current.dependents:
-                if dep_id in visited:
-                    continue
-
-                if dep_id not in self.nodes:
-                    self._log("warn", dep_id, f"dangling dependent of {current_id}")
-                    continue
-
-                dep = self.nodes[dep_id]
-                if dep.metadata.get("_retracted"):
-                    continue
-                old_value = dep.truth_value
-                new_value = self._compute_truth(dep)
-
-                if old_value != new_value:
-                    dep.truth_value = new_value
-                    changed.append(dep_id)
-                    self._log("propagate", dep_id, new_value)
-                    visited.add(dep_id)
-                    queue.append(dep_id)
-
+        self.unsettled, self.undecided = [], []
+        # One sweep finds the nodes out of place: a retracted node that is
+        # IN, a derived node its justifications disagree with, a node marked
+        # unsettled. Only they and what rests on them are labelled again;
+        # every other node agrees with its inputs, none of which change.
+        seeds = []
+        for nid, node in self.nodes.items():
+            metadata = node.metadata
+            if metadata.get("_retracted"):
+                if node.truth_value != "OUT":
+                    seeds.append(nid)
+            elif metadata.get("_unsettled") or (
+                    node.justifications and self._compute_truth(node) != node.truth_value):
+                seeds.append(nid)
+        if not seeds:
+            return []
+        initial: dict[str, str] = {}
+        self._relabel(seeds, initial)
+        changed = self._changed_since(initial)
+        for nid in changed:
+            self._log("recompute", nid, self.nodes[nid].truth_value)
         return changed
+
+    # --- propagation -----------------------------------------------------
+    #
+    # The value a node must hold: OUT while it is retracted; a premise keeps
+    # its value (IN unless retracted); a derived node is IN where some
+    # justification has every antecedent IN and every outlist node OUT.
+    # After an edit of node X, only X's dependents, transitively, can be out
+    # of place. _propagate re-evaluates them with a work-list and falls back
+    # to _relabel, which labels them component by component, as soon as the
+    # work-list shows that the changes run around a cycle.
+
+    # Bound on the consistency checks one search for a labelling of a
+    # component with an outlist edge may make (see _solve_component): such a
+    # component can need a search over its nodes' values, exponential in its
+    # size, and this keeps one operation from running unbounded. Components
+    # met in practice (challenge and defence, supersession) have a few nodes.
+    SEARCH_BOUND = 100_000
+
+    def _settle(self, node_id: str, before: str, initial: dict[str, str] | None = None) -> list[str]:
+        """Propagate an edit of node_id, whose value was `before` just
+        before the edit, and return the nodes whose value now differs from
+        the one recorded in initial (the values before the operation, which
+        may edit several nodes), node_id first when it changed."""
+        if initial is None:
+            initial = {}
+        initial.setdefault(node_id, before)
+        node = self.nodes[node_id]
+        if node.truth_value != before or node.metadata.get("_unsettled"):
+            self._propagate(node_id, initial)
+        elif self._unsettled_marks():
+            # The edit changed references or a retraction without changing a
+            # value; a component left without a labelling below node_id may
+            # now have one (it can have grown into a larger component).
+            self._propagate(node_id, initial, relabel=True)
+        return self._changed_since(initial)
+
+    def _changed_since(self, initial: dict[str, str]) -> list[str]:
+        return [nid for nid, value in initial.items()
+                if nid in self.nodes and self.nodes[nid].truth_value != value]
+
+    def _with_unsettled(self, result: dict) -> dict:
+        if self.unsettled:
+            result["unsettled"] = [list(c) for c in self.unsettled]
+        if self.undecided:
+            result["undecided"] = [list(c) for c in self.undecided]
+        return result
+
+    def _pending_references(self) -> dict[str, set[str]]:
+        """References to ids that do not exist yet, built on first use."""
+        if self._pending_refs is None:
+            pending: dict[str, set[str]] = {}
+            for node in self.nodes.values():
+                for j in node.justifications:
+                    for ref in (*j.antecedents, *j.outlist):
+                        if ref not in self.nodes:
+                            pending.setdefault(ref, set()).add(node.id)
+            self._pending_refs = pending
+        return self._pending_refs
+
+    def _unsettled_marks(self) -> set[str]:
+        if self._unsettled_ids is None:
+            self._unsettled_ids = {n for n, x in self.nodes.items() if x.metadata.get("_unsettled")}
+        return self._unsettled_ids
+
+    def _propagate(self, changed_id: str, initial: dict[str, str] | None = None,
+                   relabel: bool = False) -> list[str]:
+        """Bring the dependents of changed_id, transitively, to the values
+        the definition gives, after changed_id's value or justifications
+        changed. Records in initial the value each node had before its first
+        change, logs each node whose value differs at the end, and returns
+        those nodes except changed_id.
+        """
+        pass_initial: dict[str, str] = {}
+        if relabel or self.nodes[changed_id].metadata.get("_unsettled") or \
+                not self._reevaluate(changed_id, pass_initial):
+            self._reached = {nid: self.nodes[nid].truth_value for nid in pass_initial}
+            for nid, value in pass_initial.items():
+                self.nodes[nid].truth_value = value
+            pass_initial.clear()
+            try:
+                self._relabel([changed_id], pass_initial)
+            finally:
+                self._reached = {}
+        changed = []
+        for nid, value in pass_initial.items():
+            if initial is not None:
+                initial.setdefault(nid, value)
+            if nid != changed_id and self.nodes[nid].truth_value != value:
+                changed.append(nid)
+                self._log("propagate", nid, self.nodes[nid].truth_value)
+        return changed
+
+    def _reevaluate(self, changed_id: str, initial: dict[str, str]) -> bool:
+        """A work-list over the dependents of changed_id: each node is
+        queued again whenever something in its inlist or outlist changes,
+        also after it was evaluated in this pass, and a node already queued
+        is not queued twice. Returns True when the queue empties, which
+        leaves every node it reached agreeing with its justifications.
+
+        Returns False, leaving the rest to _relabel, as soon as it meets a
+        node marked unsettled or the changes are seen to run around a cycle.
+        Two tests, each a proof of a cycle:
+        - A node queued at generation g (the dependents of changed_id are
+          generation 1, the dependents of a node changed at generation g are
+          g + 1) rests on a chain of g nodes, changed_id and g - 1 changed
+          ones, each a dependent of the one before; without a cycle they are
+          distinct, so g never exceeds the number of nodes changed so far.
+          This bounds the pass: without a cycle g is bounded and each
+          generation finite.
+        - Each queued node remembers the node whose change queued it. When a
+          node changes a second time, the walk back along those causes
+          stops at changed_id unless it meets a node twice, which closes a
+          cycle of references. This finds a cycle within its first turn,
+          where the first test waits until g passes the number of changed
+          nodes.
+        Neither needs an assumption about the values before the pass.
+        """
+        nodes = self.nodes
+        queue: deque[str] = deque()
+        generation: dict[str, int] = {}
+        cause: dict[str, str] = {}
+
+        def enqueue_dependents(node_id: str, g: int) -> None:
+            for dep_id in sorted(nodes[node_id].dependents):
+                if dep_id in generation:
+                    continue
+                if dep_id not in nodes:
+                    self._log("warn", dep_id, f"dangling dependent of {node_id}")
+                    continue
+                generation[dep_id] = g
+                cause[dep_id] = node_id
+                queue.append(dep_id)
+
+        def closes_a_cycle(node_id: str) -> bool:
+            seen = {node_id}
+            current = cause.get(node_id)
+            while current is not None:
+                if current in seen:
+                    return True
+                seen.add(current)
+                current = cause.get(current)
+            return False
+
+        enqueue_dependents(changed_id, 1)
+        while queue:
+            dep_id = queue.popleft()
+            g = generation.pop(dep_id)
+            dep = nodes[dep_id]
+            metadata = dep.metadata
+            if metadata.get("_retracted"):
+                continue
+            # len(initial) + 1 counts changed_id with the nodes changed so far
+            if g > len(initial) + 1 or metadata.get("_unsettled"):
+                return False
+            new_value = self._compute_truth(dep)
+            if new_value == dep.truth_value:
+                continue
+            if dep_id in initial:
+                if closes_a_cycle(dep_id):
+                    return False
+            else:
+                initial[dep_id] = dep.truth_value
+            dep.truth_value = new_value
+            enqueue_dependents(dep_id, g + 1)
+        return True
+
+    def _relabel(self, seeds: list[str], initial: dict[str, str]) -> None:
+        """Label the seeds and every node resting on them, transitively.
+
+        The region is split into strongly connected components (of the
+        graph from each node to its dependents; a retracted node is a
+        constant and leads nowhere), and the components are labelled in
+        dependency order, so each sees final values for everything it rests
+        on outside itself. Each node is in one component and each component
+        is labelled once, so the pass ends; its cost is linear in the
+        region, apart from the search inside a component with an outlist
+        edge (_solve_component), which SEARCH_BOUND limits.
+        """
+        region: list[str] = []
+        members: set[str] = set()
+        seed_set = {s for s in seeds if s in self.nodes}
+        stack = sorted(seed_set, reverse=True)
+        while stack:
+            nid = stack.pop()
+            if nid in members:
+                continue
+            members.add(nid)
+            region.append(nid)
+            if nid not in seed_set and self.nodes[nid].metadata.get("_retracted"):
+                continue
+            stack.extend(sorted((d for d in self.nodes[nid].dependents
+                                 if d in self.nodes and d not in members), reverse=True))
+        for component in self._components(region, members):
+            self._label_component(component, initial)
+
+    def _successors(self, node_id: str, members: set[str]) -> list[str]:
+        node = self.nodes[node_id]
+        if node.metadata.get("_retracted"):
+            return []
+        return sorted(d for d in node.dependents if d in members)
+
+    def _components(self, region: list[str], members: set[str]) -> list[list[str]]:
+        """Strongly connected components of the region (Tarjan, without
+        recursion), the components a node rests on before it."""
+        index: dict[str, int] = {}
+        low: dict[str, int] = {}
+        on_stack: set[str] = set()
+        stack: list[str] = []
+        components: list[list[str]] = []
+        counter = 0
+        for root in region:
+            if root in index:
+                continue
+            index[root] = low[root] = counter
+            counter += 1
+            stack.append(root)
+            on_stack.add(root)
+            work = [(root, iter(self._successors(root, members)))]
+            while work:
+                v, successors = work[-1]
+                descended = False
+                for w in successors:
+                    if w not in index:
+                        index[w] = low[w] = counter
+                        counter += 1
+                        stack.append(w)
+                        on_stack.add(w)
+                        work.append((w, iter(self._successors(w, members))))
+                        descended = True
+                        break
+                    if w in on_stack:
+                        low[v] = min(low[v], index[w])
+                if descended:
+                    continue
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[v])
+                if low[v] == index[v]:
+                    component = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.discard(w)
+                        component.append(w)
+                        if w == v:
+                            break
+                    components.append(component)
+        components.reverse()  # Tarjan emits a component after those resting on it
+        return components
+
+    def _label_component(self, component: list[str], initial: dict[str, str]) -> None:
+        """Label one component, everything outside it it rests on final.
+
+        - A retracted node is OUT; a premise keeps its value.
+        - A single node not referring to itself takes its justifications'
+          value.
+        - A cycle through antecedents only: nodes IN without a valid
+          justification go OUT, repeatedly, then nodes OUT with one go IN,
+          repeatedly. Inside the component a node going OUT can only take
+          support away and a node going IN only give it, so each step moves
+          each node at most once and ends at a consistent labelling; one
+          that was consistent already is kept, as is a cycle that supports
+          itself.
+        - A cycle through an outlist may have several labellings or none:
+          the present one is kept if it is consistent, else the first found
+          by a search over the nodes in order of id, trying each node's
+          present value first (_solve_component). With none (an odd cycle
+          through an outlist) or none found within SEARCH_BOUND, its nodes
+          are set OUT, marked unsettled, logged once and listed in
+          self.unsettled; any later operation that reaches one of them
+          labels the component again.
+        """
+        def set_value(nid: str, value: str) -> None:
+            node = self.nodes[nid]
+            if node.truth_value != value:
+                initial.setdefault(nid, node.truth_value)
+                node.truth_value = value
+
+        variables = []
+        for nid in sorted(component):
+            node = self.nodes[nid]
+            if node.metadata.get("_retracted"):
+                set_value(nid, "OUT")
+                self._clear_unsettled(nid)
+            elif not node.justifications:
+                self._clear_unsettled(nid)
+            else:
+                variables.append(nid)
+        if not variables:
+            return
+        inside = set(variables)
+        refs = {
+            v: {r for j in self.nodes[v].justifications
+                for r in (*j.antecedents, *j.outlist) if r in inside}
+            for v in variables
+        }
+        if len(variables) == 1 and variables[0] not in refs[variables[0]]:
+            v = variables[0]
+            set_value(v, self._compute_truth(self.nodes[v]))
+            self._clear_unsettled(v)
+            return
+
+        through_outlist = any(
+            o in inside for v in variables
+            for j in self.nodes[v].justifications for o in j.outlist)
+        stopped = False
+        if through_outlist:
+            solution, stopped = self._solve_component(variables, refs)
+        else:
+            solution = self._settle_antecedent_cycle(variables, inside)
+        if solution is None:
+            for v in variables:
+                set_value(v, "OUT")
+                self.nodes[v].supporting_justification = None
+                self.nodes[v].metadata["_unsettled"] = True
+                self._unsettled_marks().add(v)
+            names = sorted(variables)
+            if stopped:
+                self.undecided.append(names)
+                self._log("warn", names[0],
+                          f"search stopped after {self.SEARCH_BOUND} checks before a labelling "
+                          f"was found for {', '.join(names)}; left OUT")
+            else:
+                self.unsettled.append(names)
+                self._log("warn", names[0],
+                          f"no consistent value for {', '.join(names)} (a cycle through an "
+                          f"outlist); left OUT")
+            return
+        for v in variables:
+            set_value(v, solution[v])
+        for v in variables:
+            self._compute_truth(self.nodes[v])  # the supporting justification
+            self._clear_unsettled(v)
+
+    def _clear_unsettled(self, node_id: str) -> None:
+        if self.nodes[node_id].metadata.pop("_unsettled", None):
+            self._unsettled_marks().discard(node_id)
+
+    def _settle_antecedent_cycle(self, variables: list[str], inside: set[str]) -> dict[str, str]:
+        present = {v: self.nodes[v].truth_value for v in variables}
+        for direction, start in (("OUT", "IN"), ("IN", "OUT")):
+            queue = deque(v for v in variables if self.nodes[v].truth_value == start)
+            while queue:
+                v = queue.popleft()
+                node = self.nodes[v]
+                if node.truth_value == start and self._compute_truth(node) == direction:
+                    node.truth_value = direction
+                    queue.extend(d for d in sorted(node.dependents)
+                                 if d in inside and self.nodes[d].truth_value == start)
+        solution = {v: self.nodes[v].truth_value for v in variables}
+        for v in variables:
+            self.nodes[v].truth_value = present[v]
+        return solution
+
+    def _solve_component(self, variables: list[str],
+                         refs: dict[str, set[str]]) -> tuple[dict[str, str] | None, bool]:
+        """A consistent labelling of a component with an outlist edge, and
+        whether the search stopped at SEARCH_BOUND checks before deciding.
+
+        Tried in turn, each check of a node counting against the bound:
+        - the present values (the values before the operation);
+        - the values the work-list reached before it handed over, if any;
+        - re-evaluation inside the component from the present values, one
+          node at a time, as long as the bound allows;
+        - a depth-first search over the nodes, those with the most
+          dependents inside the component first (then by id), each node's
+          present value tried first. A node's own check runs as soon as it
+          and everything it refers to inside the component have a value, so
+          a node that many others rest on, assigned early, lets their checks
+          cut a wrong partial assignment at once.
+        None with stopped False means no labelling exists. The values in the
+        network are restored before returning.
+        """
+        nodes = self.nodes
+        present = {v: nodes[v].truth_value for v in variables}
+        budget = [self.SEARCH_BOUND]
+
+        def consistent(names) -> bool:
+            for w in names:
+                budget[0] -= 1
+                if self._compute_truth(nodes[w]) != nodes[w].truth_value:
+                    return False
+            return True
+
+        def restore() -> None:
+            for v in variables:
+                nodes[v].truth_value = present[v]
+
+        candidates = [present]
+        reached = {v: self._reached.get(v, present[v]) for v in variables}
+        if reached != present:
+            candidates.append(reached)
+        for candidate in candidates:
+            for v in variables:
+                nodes[v].truth_value = candidate[v]
+            if consistent(variables):
+                restore()
+                return candidate, False
+            if budget[0] < 0:
+                restore()
+                return None, True
+
+        restore()
+        dependents_inside = {v: 0 for v in variables}
+        for v in variables:
+            for r in refs[v]:
+                dependents_inside[r] += 1
+        queue = deque(sorted(variables))
+        queued = set(variables)
+        # Re-evaluation is a cheap first attempt, not the search: it gets a
+        # few evaluations per node, so that an odd cycle, on which it never
+        # settles, leaves the bound to the search.
+        steps = 4 * len(variables) + 16
+        while queue and steps > 0:
+            v = queue.popleft()
+            queued.discard(v)
+            steps -= 1
+            budget[0] -= 1
+            value = self._compute_truth(nodes[v])
+            if value != nodes[v].truth_value:
+                nodes[v].truth_value = value
+                for d in sorted(nodes[v].dependents):
+                    if d in present and d not in queued:
+                        queued.add(d)
+                        queue.append(d)
+        if not queue and consistent(variables):
+            solution = {v: nodes[v].truth_value for v in variables}
+            restore()
+            return solution, False
+        restore()
+
+        order = sorted(variables, key=lambda v: (-dependents_inside[v], v))
+        position = {v: i for i, v in enumerate(order)}
+        check_at: list[list[str]] = [[] for _ in order]
+        for v in order:
+            check_at[max([position[v]] + [position[r] for r in refs[v]])].append(v)
+        flip = {"IN": "OUT", "OUT": "IN"}
+        tried = [0] * len(order)  # 0: present value next, 1: the other, 2: both done
+        i = 0
+        while 0 <= i < len(order):
+            if tried[i] == 2:
+                tried[i] = 0
+                i -= 1
+                if i >= 0:
+                    tried[i] += 1
+                continue
+            v = order[i]
+            nodes[v].truth_value = present[v] if tried[i] == 0 else flip[present[v]]
+            if consistent(check_at[i]):
+                i += 1
+            else:
+                tried[i] += 1
+            if budget[0] < 0:
+                break
+        solution = {v: nodes[v].truth_value for v in order} if i == len(order) else None
+        restore()
+        return solution, solution is None and budget[0] < 0
+
+    def _evaluate(self, node: Node) -> str:
+        """The value the definition gives a node after an edit of it.
+
+        A node a user has retracted is OUT, whatever its justifications
+        say, until it is asserted, and has no supporting justification; a
+        premise is otherwise IN; a derived node is IN where some
+        justification is valid.
+        """
+        if node.metadata.get("_retracted"):
+            node.supporting_justification = None
+            return "OUT"
+        if not node.justifications:
+            return "IN"
+        return self._compute_truth(node)
 
     def _compute_truth(self, node: Node) -> str:
         """Compute truth value from justifications.

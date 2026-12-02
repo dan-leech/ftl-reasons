@@ -463,6 +463,15 @@ class Storage:
             )
             network.nodes[nid] = node
 
+        # A node stored IN with the retraction mark was written by an earlier
+        # version, which kept the mark when a justification was added to,
+        # removed from or superseded on a retracted node, or when it became a
+        # premise; its users saw it IN. It is read as not retracted, so that
+        # propagation evaluates it again instead of holding it IN.
+        for node in network.nodes.values():
+            if node.truth_value == "IN" and node.metadata.pop("_retracted", None):
+                node.retracted_at = ""
+
         # Rebuild dependent index from justifications (canonical method)
         network._rebuild_dependents()
 

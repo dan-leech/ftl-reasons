@@ -32,6 +32,16 @@ def cmd_init(args):
         sys.exit(1)
 
 
+def _warn_unsettled(result):
+    """Print the components an operation left without a consistent value."""
+    for names in result.get("unsettled", []):
+        print(f"  Warning: no consistent value for {', '.join(names)} "
+              f"(a cycle through an outlist); left OUT")
+    for names in result.get("undecided", []):
+        print(f"  Warning: search stopped before a labelling was found for "
+              f"{', '.join(names)}; left OUT")
+
+
 def _warn_multi_premise(premise_count, any_mode):
     """Print a tip when an SL has 3+ premises and --any was not used."""
     if premise_count >= 3 and not any_mode:
@@ -62,6 +72,7 @@ def cmd_add(args):
             **_backend_kwargs(args),
         )
         print(f"Added {result['node_id']} [{result['truth_value']}] ({result['type']})")
+        _warn_unsettled(result)
         _warn_multi_premise(result.get("premise_count", 0), getattr(args, "any", False))
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -84,6 +95,7 @@ def cmd_add_justification(args):
         print(f"  Truth value: {result['old_truth_value']} → {result['new_truth_value']}")
         if result["changed"]:
             print(f"  Cascade: {', '.join(result['changed'])}")
+        _warn_unsettled(result)
         _warn_multi_premise(result.get("premise_count", 0), getattr(args, "any", False))
     except (KeyError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -106,6 +118,7 @@ def cmd_remove_justification(args):
         print(f"  Remaining justifications: {result['remaining']}")
         if result["changed"]:
             print(f"  Cascade: {', '.join(result['changed'])}")
+        _warn_unsettled(result)
     except (KeyError, ValueError, IndexError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -150,6 +163,7 @@ def cmd_retract(args):
         _print_cascade(result)
         if result.get("restoration_hints"):
             _print_restoration_hints(result["restoration_hints"])
+    _warn_unsettled(result)
 
 
 def cmd_mark_duplicate(args):
@@ -363,11 +377,14 @@ def cmd_assert(args):
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    if not result["changed"]:
+    if not result["changed"] and result.get("truth_value") == "OUT":
+        print(f"{args.node_id} stays OUT: no justification of it is valid")
+    elif not result["changed"]:
         print(f"{args.node_id} is already IN")
     else:
         print(f"Asserted {args.node_id}")
         _print_cascade(result)
+    _warn_unsettled(result)
 
 
 def _print_what_if_results(result, action, node_id):
@@ -696,6 +713,7 @@ def cmd_convert_to_premise(args):
     print(f"Converted {result['node_id']} to premise (stripped {result['old_justifications']} justification(s))")
     if result["changed"]:
         print(f"Changed: {', '.join(result['changed'])}")
+    _warn_unsettled(result)
 
 
 def cmd_summarize(args):
@@ -743,6 +761,7 @@ def cmd_supersede(args):
     print(f"Superseded {result['old_id']} by {result['new_id']}")
     if result["changed"]:
         print(f"Changed: {', '.join(result['changed'])}")
+    _warn_unsettled(result)
 
 
 def cmd_set_metadata(args):
@@ -791,6 +810,7 @@ def cmd_challenge(args):
     print(f"Challenged {result['target_id']} with {result['challenge_id']}")
     if result["changed"]:
         print(f"Changed: {', '.join(result['changed'])}")
+    _warn_unsettled(result)
 
 
 def cmd_defend(args):
@@ -807,6 +827,7 @@ def cmd_defend(args):
     print(f"Defended {result['target_id']} against {result['challenge_id']} with {result['defense_id']}")
     if result["changed"]:
         print(f"Changed: {', '.join(result['changed'])}")
+    _warn_unsettled(result)
 
 
 def cmd_nogood(args):
@@ -821,6 +842,7 @@ def cmd_nogood(args):
         print(f"Backtracked to premise: {result['backtracked_to']}")
     if result["changed"]:
         print(f"Retracted: {', '.join(result['changed'])}")
+    _warn_unsettled(result)
 
 
 def cmd_trace_access_tags(args):
@@ -876,6 +898,7 @@ def cmd_propagate(args):
         print(f"Updated: {', '.join(changed)}")
     else:
         print("All truth values are current.")
+    _warn_unsettled(result)
 
 
 def cmd_log(args):
@@ -3388,7 +3411,7 @@ def main():
     p.add_argument("--reason", help="Why this node is being retracted")
 
     # assert
-    p = sub.add_parser("assert", help="Assert a node (mark IN + cascade)")
+    p = sub.add_parser("assert", help="Assert a node (end its retraction + cascade)")
     p.add_argument("node_id", help="Node to assert")
 
     # mark-duplicate

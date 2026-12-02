@@ -149,3 +149,43 @@ class TestRoundTrip:
         loaded = store.load()
         assert set(loaded.nodes.keys()) == {"a", "b"}
         store.close()
+
+
+class TestRetractionMarkOnANodeStoredIn:
+    """An earlier version kept the retraction mark when a retracted node was
+    given a justification or made a premise, and showed the node IN. Such a
+    node is read as not retracted, keeps its value, and follows its
+    justifications from then on."""
+
+    def test_marked_node_stored_in_is_read_as_not_retracted(self, db_path):
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("d", "D", justifications=[Justification(type="SL", antecedents=["p"])])
+        net.add_node("e", "E", justifications=[Justification(type="SL", antecedents=["d"])])
+        net.nodes["d"].metadata["_retracted"] = True  # as the earlier version left it
+        net.nodes["d"].retracted_at = "2026-01-01T00:00:00+00:00"
+        store = Storage(db_path)
+        store.save(net)
+        store.close()
+        store = Storage(db_path)
+        loaded = store.load()
+        store.close()
+        assert "_retracted" not in loaded.nodes["d"].metadata
+        assert loaded.nodes["d"].truth_value == "IN"
+        assert loaded.recompute_all() == []
+        loaded.retract("p")
+        assert (loaded.nodes["d"].truth_value, loaded.nodes["e"].truth_value) == ("OUT", "OUT")
+
+    def test_marked_node_stored_out_stays_retracted(self, db_path):
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("d", "D", justifications=[Justification(type="SL", antecedents=["p"])])
+        net.retract("d")
+        store = Storage(db_path)
+        store.save(net)
+        store.close()
+        store = Storage(db_path)
+        loaded = store.load()
+        store.close()
+        assert loaded.nodes["d"].metadata.get("_retracted") is True
+        assert loaded.nodes["d"].truth_value == "OUT"

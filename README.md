@@ -166,7 +166,7 @@ reasons list --challenged
 | `reasons add ID "text" --sl a --unless y` | Add with outlist (must be OUT for justification to hold) |
 | `reasons add ID "text" --cp a,b` | Add with CP justification (assumptions must be consistent) |
 | `reasons retract ID` | Mark OUT + cascade to dependents |
-| `reasons assert ID` | Mark IN + cascade restoration |
+| `reasons assert ID` | End a retraction + cascade restoration (a derived node follows its justifications) |
 | `reasons status` | Show all nodes with truth values |
 | `reasons show ID` | Show node details, justifications, dependents |
 | `reasons explain ID` | Trace why a node is IN or OUT |
