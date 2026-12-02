@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import Justification
 from . import pubsub
-from .model_calls import refuses_model_calls
+from .model_calls import EMBEDDING, refuses_model_calls
 from .metadata import build_meta
 from .network import Network
 from .storage import PROPOSALS_SCHEMA, Storage
@@ -3730,6 +3730,9 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
             return _format_markdown(net, matched_ids, neighbor_ids)
 
 
+# PostgreSQL is not supported here (NotImplementedError), so only SQLite is read.
+@refuses_model_calls(kind=EMBEDDING,
+                     when=lambda a: a["embedder"] is None and not a["pg_conninfo"])
 def embed_nodes(
     url: str | None = None,
     model: str | None = None,
@@ -3803,6 +3806,9 @@ def _embedding_texts(net, status: str, visible_to: list[str] | None) -> dict[str
     }
 
 
+# PostgreSQL is not supported here (NotImplementedError), so only SQLite is read.
+@refuses_model_calls(kind=EMBEDDING,
+                     when=lambda a: a["embedder"] is None and not a["pg_conninfo"])
 def embed_check(
     url: str | None = None,
     model: str | None = None,
@@ -3839,6 +3845,9 @@ def embed_check(
     return {**check, "model": model, "source": source}
 
 
+# PostgreSQL is not supported here (NotImplementedError), so only SQLite is read.
+@refuses_model_calls(kind=EMBEDDING,
+                     when=lambda a: a["embedder"] is None and not a["pg_conninfo"])
 def similar(
     query: str,
     top: int = 10,

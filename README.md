@@ -223,6 +223,8 @@ Modes that call no model keep working: `derive --dry-run` and `verify --dry-run`
 | `reasons model-calls refuse` | Sets the store's level to `refuse`: every model call on this store is refused, embeddings included, until `reasons model-calls allow` |
 | `reasons model-calls refuse --except-embeddings` | Sets the level to `refuse-language-models`: language-model calls are refused, embedding calls go to their configured endpoint |
 
+`embed`, `embed --check` and `similar` send node text (or the query) to an embedding endpoint: they are refused by `REASONS_NO_MODEL` and by `refuse`, and left to run by `refuse --except-embeddings`; the level is read again before every request. `api.embed_nodes`, `api.embed_check` and `api.similar` raise `ModelCallsRefused` likewise unless handed an `embedder` of their own.
+
 Any other value refuses every model call; `status` prints it and says it is not a known level. Only a missing level allows.
 
 In SQLite the level lives in a table of its own, `model_call_refusal`, written and read by single statements, so no save of the network, by this version or by an older one that does not know the table, touches it. In PostgreSQL it is the key `model_calls` of `rms_network_meta`, which no writer clears. After a write the level is checkpointed into the main database file: a copy of the main `.db` file carries it once the command has reported it written, and a copy taken with its `-wal` and `-shm` files beside it always does. When another connection holds the store and keeps the level from reaching the main file, the command says so on stderr and exits with code 4.

@@ -3576,7 +3576,10 @@ _MODEL_CALLING_COMMANDS = {
 # Commands that send store text to an embedding endpoint, in the same form.
 # They are refused by REASONS_NO_MODEL and by the key at level refuse (or an
 # unknown value), not at refuse-language-models.
-_EMBEDDING_CALLING_COMMANDS = {}
+_EMBEDDING_CALLING_COMMANDS = {
+    "embed": lambda a: True,
+    "similar": lambda a: True,
+}
 
 # Of the model-calling commands, the ones that run on PostgreSQL; the rest
 # refuse --pg themselves.

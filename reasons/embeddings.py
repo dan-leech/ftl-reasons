@@ -110,8 +110,11 @@ def http_embedder(url: str, model: str, timeout: float = DEFAULT_TIMEOUT,
     """Return a function that embeds a list of texts through the endpoint at url.
 
     An API key, if given (or set in $REASONS_EMBED_API_KEY), is sent as a
-    bearer token.
+    bearer token. Refuses (ModelCallsRefused) when REASONS_NO_MODEL is set
+    or the store in use refuses embedding calls, here and at each request.
     """
+    from .model_calls import check_embedding_calls
+    check_embedding_calls()
     endpoint = endpoint_url(resolve_url(url))
     api_key = api_key if api_key is not None else os.environ.get(ENV_API_KEY, "")
     headers = {"Content-Type": "application/json"}
@@ -119,6 +122,7 @@ def http_embedder(url: str, model: str, timeout: float = DEFAULT_TIMEOUT,
         headers["Authorization"] = f"Bearer {api_key}"
 
     def embed(texts: list[str]) -> list[list[float]]:
+        check_embedding_calls()
         body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
         request = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
         try:
