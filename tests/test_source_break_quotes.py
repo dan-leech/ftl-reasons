@@ -168,7 +168,7 @@ class TestRebuiltStoreWithAQuotation:
         _commit(repo, "second write")
         db_b = self._build(repo, "b.db", record_args)
         out, _, code = run_cli("check-sources", "--retract", db_path=db_b)
-        assert code == 0
+        assert code == 3
         assert (_tv(db_b, "cache"), _tv(db_b, "fast")) == ("OUT", "OUT")
         assert _meta(db_b, "cache")["source_break"]["evidence"][0]["kind"] == \
             "quotation_missing"

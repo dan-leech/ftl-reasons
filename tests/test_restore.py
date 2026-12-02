@@ -45,6 +45,13 @@ class TestRestore:
         assert net.restore("p", "t1") == []
         assert net.nodes["p"].truth_value == "OUT"
 
+    def test_retract_of_an_out_node_stores_the_newer_reason(self):
+        # A change from 0.59, where retracting a node already OUT kept the old reason.
+        net = _chain()
+        net.retract("p", reason="first")
+        net.retract("p", reason="second")
+        assert net.nodes["p"].metadata["retract_reason"] == "second"
+
     def test_a_retraction_without_reason_of_an_out_node_also_drops_the_token(self):
         net = _chain()
         net.retract("p", reason="broken", token="t1")
