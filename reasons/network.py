@@ -212,12 +212,17 @@ class Network:
             referrers.append(referrer)
         return referrers
 
-    def retract(self, node_id: str, reason: str = "") -> list[str]:
+    def retract(self, node_id: str, reason: str = "", token: str = "") -> list[str]:
         """Mark a node OUT and propagate the retraction cascade.
 
         Args:
             node_id: Node to retract
-            reason: Why this node is being retracted (stored in metadata)
+            reason: Why this node is being retracted (stored in metadata,
+                also when the node is already OUT)
+            token: Names this retraction, so that restore() can undo it and
+                only it (stored as metadata ``retract_token``). Every
+                retraction replaces the token, so a later one, made in the
+                same second too, keeps restore() from undoing it.
 
         Returns list of all node IDs whose truth value changed.
         """
@@ -228,13 +233,17 @@ class Network:
         self.unsettled, self.undecided = [], []
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         old_value = node.truth_value
+        if token:
+            node.metadata["retract_token"] = token
+        else:
+            node.metadata.pop("retract_token", None)
         node.metadata["_retracted"] = True
         node.retracted_at = now
         node.updated_at = now
+        if reason:
+            node.metadata["retract_reason"] = reason
         if old_value == "IN":
             node.truth_value = "OUT"
-            if reason:
-                node.metadata["retract_reason"] = reason
             self._log("retract", node_id, reason or "OUT")
         return self._settle(node_id, old_value)
 
@@ -253,6 +262,7 @@ class Network:
         node = self.nodes[node_id]
         self.unsettled, self.undecided = [], []
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        node.metadata.pop("retract_token", None)
         if node.metadata.pop("_retracted", None):
             node.retracted_at = ""
             node.updated_at = now
@@ -280,9 +290,41 @@ class Network:
 
     @staticmethod
     def _clear_retraction(node: Node) -> None:
-        """Clear a node's retraction mark and its retraction time together."""
+        """Clear a node's retraction mark and its retraction time together,
+        and with them the token that named the retraction (see retract)."""
         node.metadata.pop("_retracted", None)
+        node.metadata.pop("retract_token", None)
         node.retracted_at = ""
+
+    def restore(self, node_id: str, token: str) -> list[str]:
+        """Undo the retraction made with token, and only that one.
+
+        Does nothing (returns []) unless the node is retracted and its
+        latest retraction carries token (see retract). Otherwise the
+        retraction is lifted: a premise is IN again, a derived node takes
+        the value its justifications give; dependents follow by the
+        cascade. Returns the node IDs whose truth value changed.
+        """
+        if node_id not in self.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        node = self.nodes[node_id]
+        if (not token or not node.metadata.get("_retracted")
+                or node.metadata.get("retract_token") != token):
+            return []
+        node.metadata.pop("_retracted", None)
+        node.metadata.pop("retract_token", None)
+        node.retracted_at = ""
+        node.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        new_value = self._compute_truth(node) if node.justifications else "IN"
+        self._log("restore", node_id, new_value)
+        if new_value == node.truth_value:
+            return []
+        node.truth_value = new_value
+        return [node_id] + self._propagate(node_id)
+
+    def record_event(self, action: str, target: str, value: str) -> None:
+        """Append an event to the propagation log (shown by `reasons log`)."""
+        self._log(action, target, value)
 
     def _inherit_access_tags(self, node: "Node") -> None:
         """Merge access_tags from all justification antecedents into this node."""
@@ -1189,12 +1231,25 @@ class Network:
         node = self.nodes[node_id]
         steps = []
 
+        # A break by check-sources (or a review that kept the node out): the evidence.
+        record = node.metadata.get("source_break")
+        if not (node.truth_value == "OUT" and record and record.get("status") != "reviewed"):
+            record = None
+
         if not node.justifications:
-            steps.append({
+            step = {
                 "node": node_id,
                 "truth_value": node.truth_value,
                 "reason": "premise" if node.truth_value == "IN" else "retracted premise",
-            })
+            }
+            if record:
+                step["source_break"] = record
+            steps.append(step)
+            return steps
+
+        if record and node.metadata.get("_retracted"):
+            steps.append({"node": node_id, "truth_value": "OUT", "reason": "retracted",
+                          "source_break": record})
             return steps
 
         if node.truth_value == "IN":

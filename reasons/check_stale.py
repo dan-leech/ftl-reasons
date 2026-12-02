@@ -34,14 +34,18 @@ def _split_lines(data: bytes) -> list[bytes]:
 
 
 def _text_lines(data: bytes) -> list[bytes] | None:
-    """The lines of data, or None when it is binary (holds a NUL) or not UTF-8."""
+    """The lines of data, or None when it is binary (holds a NUL) or not UTF-8.
+
+    A CRLF line ending is read as LF, so that a checkout that converts line
+    endings (core.autocrlf) does not change the hash of any line.
+    """
     if b"\0" in data:
         return None
     try:
         data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return _split_lines(data)
+    return [line[:-1] if line.endswith(b"\r") else line for line in _split_lines(data)]
 
 
 def _hash_slice(lines: list[bytes], line_start: int, line_end: int) -> str:
@@ -62,8 +66,9 @@ def count_lines(path: Path) -> int:
 def hash_lines(path: Path, line_start: int, line_end: int) -> str | None:
     """SHA-256 of the text of lines line_start..line_end (1-based, inclusive).
 
-    Line terminators are left out, so appending to a file that ends
-    without a newline does not change the hash of its last line.
+    Line terminators are left out (CRLF read as LF), so appending to a
+    file that ends without a newline does not change the hash of its last
+    line, and neither does converting line endings.
     Returns None when the range runs past the end of the file or the
     file is binary or not UTF-8; such a pin has no lines hash and is
     checked against the whole file.
@@ -711,6 +716,8 @@ def pin_lines(
     line_end: int,
     repos: dict[str, Path] | None = None,
     db_dir: Path | None = None,
+    lines_hash: str | None = None,
+    sha: str | None = None,
 ) -> dict:
     """Set pinned_lines on a node, auto-pinning SHA if not already set.
 
@@ -718,6 +725,15 @@ def pin_lines(
     runs past its end. Stores the file's hash and pinned_lines_hash, the
     hash of the lines' current text, which check_stale compares against
     (no lines hash for a binary or non-UTF-8 file: see hash_lines).
+
+    With lines_hash (and optionally sha) the pin is stored as given, from
+    data written when the lines were read, and the current file is not
+    read for it: a store rebuilt from such data keeps the old pin, so that
+    a later check finds it stale when the lines' text has changed since.
+    lines_hash must have the form hash_lines gives (64 lowercase hex
+    characters; ValueError otherwise). A sha that the source's repository
+    does not hold, or that cannot be checked, is kept with metadata
+    ``pinned_sha_unverified`` and "sha_verified" False in the result.
     """
     if line_start < 1:
         raise ValueError(f"line_start must be >= 1, got {line_start}")
@@ -737,6 +753,8 @@ def pin_lines(
         node.metadata = {}
     agent = node.metadata.get("agent")
     path = resolve_source_path(node.source, repos, db_dir, agent=agent)
+    if lines_hash is not None:
+        return _pin_from_data(node, line_start, line_end, lines_hash, sha, path)
     if path is not None:
         total = count_lines(path)
         if line_end > total:
@@ -761,4 +779,50 @@ def pin_lines(
         "pinned_sha": node.metadata.get("pinned_sha", ""),
         "auto_pinned": auto_pinned,
         "lines_hash": bool(node.metadata.get("pinned_lines_hash")),
+        "pinned_lines_hash": node.metadata.get("pinned_lines_hash", ""),
+    }
+
+
+_LINES_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+def commit_exists(path: Path, sha: str) -> bool:
+    """Whether the git repository holding path has commit sha (False on any error)."""
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True, cwd=str(path.parent), timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
+
+
+def _pin_from_data(node, line_start, line_end, lines_hash, sha, path) -> dict:
+    """Store a pin given in data, without reading the lines (see pin_lines)."""
+    if not _LINES_HASH.fullmatch(lines_hash):
+        raise ValueError(f"lines hash must be 64 lowercase hex characters "
+                         f"(a SHA-256 as pin-lines prints it), got {lines_hash!r}")
+    node.metadata["pinned_lines"] = f"{line_start}-{line_end}"
+    node.metadata["pinned_lines_hash"] = lines_hash
+    verified = True
+    sha_missing = False
+    if not sha and path is not None:
+        sha_missing = any((d / ".git").exists() for d in (path.resolve().parent,
+                                                         *path.resolve().parent.parents))
+    if sha:
+        node.metadata["pinned_sha"] = sha
+        verified = path is not None and commit_exists(path, sha)
+        if verified:
+            node.metadata.pop("pinned_sha_unverified", None)
+        else:
+            node.metadata["pinned_sha_unverified"] = True
+    return {
+        "node_id": node.id,
+        "pinned_lines": node.metadata["pinned_lines"],
+        "pinned_sha": node.metadata.get("pinned_sha", ""),
+        "auto_pinned": False,
+        "lines_hash": True,
+        "pinned_lines_hash": lines_hash,
+        "sha_verified": verified,
+        "sha_missing": sha_missing,
     }

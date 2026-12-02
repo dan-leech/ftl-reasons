@@ -619,6 +619,11 @@ def cmd_show(args):
     if node["metadata"].get("retract_reason"):
         print(f"\nRetract reason: {node['metadata']['retract_reason']}")
 
+    record = node["metadata"].get("source_break")
+    if record and record.get("status") != "reviewed":
+        print(f"\nSource break ({record['status'].replace('_', ' ')}):")
+        _print_source_break(record, node["id"], "  ")
+
     if node["metadata"].get("example"):
         indented = node["metadata"]["example"].replace("\n", "\n  ")
         print(f"\nExample:\n  {indented}")
@@ -735,6 +740,28 @@ def cmd_explain(args):
         if step.get("label"):
             line += f" [{step['label']}]"
         print(line)
+        if "source_break" in step:
+            _print_source_break(step["source_break"], nid, "        ")
+
+
+def _print_source_break(record, node_id, indent):
+    """The evidence of a break by check-sources, and where its review stands."""
+    from .source_break import describe
+    for e in record.get("evidence", []):
+        print(f"{indent}{describe(e)}")
+        if e["kind"] == "pinned_text_changed":
+            new = e.get("new_hash") or "(lines past the end of the file)"
+            print(f"{indent}  lines hash {e['old_hash']} -> {new}")
+        elif e["kind"] == "source_gone" and e.get("old_hash"):
+            print(f"{indent}  file hash was {e['old_hash']}")
+    if record.get("broken_at"):
+        print(f"{indent}commit seen: {record.get('commit_seen') or '(not in git)'}; "
+              f"retracted {record['broken_at']}")
+    if record.get("status") == "awaiting_review":
+        print(f"{indent}awaiting review: reasons review-source {node_id}")
+    elif record.get("reviewed_by"):
+        print(f"{indent}{record['status'].replace('_', ' ')} by {record['reviewed_by']} "
+              f"at {record.get('reviewed_at', '')}")
 
 
 def cmd_convert_to_premise(args):
@@ -1254,6 +1281,194 @@ def cmd_check_stale(args):
         sys.exit(1)
 
 
+def cmd_check_sources(args):
+    _require_sqlite(args, "check-sources")
+    try:
+        result = api.check_sources(node_id=args.node, repo=args.repo,
+                                   retract=args.retract, db_path=args.db)
+    except KeyError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.format == "json":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        from .source_break import describe
+        repinned = {p["node_id"]: p for p in result["repinned"]}
+        for v in result["broken"]:
+            print(f"  BROKEN  {v['node_id']}")
+            for e in v["evidence"]:
+                print(f"          {describe(e)}")
+        for v in result["moved"]:
+            if v["node_id"] in repinned:
+                done = f"re-pinned at {v['head'][:12]}"
+            elif not v["committed"]:
+                done = "not re-pinned: the file differs from HEAD"
+            else:
+                done = "text unchanged; --retract re-pins"
+            print(f"  MOVED   {v['node_id']}  {v['source']} lines "
+                  f"{v['old_lines']} -> {v['new_lines']} ({done})")
+            if v["node_id"] in repinned:
+                print(f"          new pin: {_pin_command(repinned[v['node_id']])}")
+        for v in result["drifted"]:
+            print(f"  DRIFTED {v['node_id']}  {v['source']} lines {v['old_lines']} -> "
+                  f"{v['new_lines']} (unverified: may be a change; the pinned text stands "
+                  f"once elsewhere, but {v['why']}; not broken, not re-pinned)")
+            now = v.get("text_at_old_lines")
+            if now is None:
+                print(f"          now at lines {v['old_lines']}: (past the end of the file)")
+            else:
+                for i, line in enumerate(now.split("\n")):
+                    label = f"now at lines {v['old_lines']}:" if i == 0 else " " * (
+                        len(v["old_lines"]) + 14)
+                    print(f"          {label} | {line}")
+            print(f"          proposed pin: {_pin_command(v['pin'])}")
+            print(f"          accept it with: reasons review-source {v['node_id']} --accept")
+        by_why = {}
+        for v in result["unresolved"]:
+            by_why.setdefault(v["why"], []).append(v["node_id"])
+        for why, ids in sorted(by_why.items()):
+            shown = ", ".join(ids[:5]) + (f", ... ({len(ids)} in all)" if len(ids) > 5 else "")
+            print(f"  UNRESOLVED  {why}: {shown}")
+        for v in result.get("unverified", []):
+            print(f"  UNVERIFIED {v['node_id']}  quotation never found, so never broken: "
+                  + "; ".join(f'"{q}"' for q in v["quotes"]))
+        for v in result["file_changed"]:
+            print(f"  CHANGED {v['node_id']}  {v['source']} (whole file; no pinned lines "
+                  "to judge, not broken)")
+        for pin in result.get("advanced", []):
+            print(f"  ADVANCED {pin['node_id']}  new pin: {_pin_command(pin)}")
+        if args.retract:
+            broken = {v["node_id"] for v in result["broken"]}
+            for nid in sorted(broken):
+                print(f"Retracted {nid}")
+            for nid in result["went_out"]:
+                if nid not in broken:
+                    print(f"  [-] {nid}")
+            for nid in result["went_in"]:
+                print(f"  [+] {nid}")
+        kinds = [e["kind"] for v in result["broken"] for e in v["evidence"][:1]]
+        print(f"{result['checked']} checked: {len(result['broken'])} broken "
+              f"({kinds.count('quotation_missing')} quotation gone, "
+              f"{kinds.count('pinned_text_changed')} pinned text changed, "
+              f"{kinds.count('source_gone')} gone), {len(result['moved'])} moved, "
+              f"{len(result['drifted'])} drifted (unverified), "
+              f"{len(result.get('unverified', []))} quotation(s) never seen, "
+              f"{len(result['unresolved'])} unresolved, {len(result['file_changed'])} "
+              "changed (whole file)")
+        if result["unresolved"]:
+            print("Unresolved sources are never broken: register their repository "
+                  "(reasons add-repo NAME PATH), or narrow the check with --repo.")
+        if result["broken"] and not args.retract:
+            print("Run 'reasons check-sources --retract' to retract the broken; "
+                  "'reasons review-source ID' shows one and brings it back.")
+    if result["broken"]:
+        sys.exit(CHECK_SOURCES_BROKEN)
+    if result["unresolved"] or result["drifted"]:
+        sys.exit(CHECK_SOURCES_NOT_JUDGED)
+
+
+# Exit codes of check-sources beyond 0 (all judged, nothing broken). They
+# keep clear of 1 (an error) and 2 (a usage error), so that a build can stop
+# on a broken ground alone.
+CHECK_SOURCES_BROKEN = 3
+CHECK_SOURCES_NOT_JUDGED = 4  # nothing broken; something unresolved or drifted
+
+
+def _print_text(label, text):
+    print(f"  {label}")
+    if text is None:
+        return
+    for line in text.split("\n"):
+        print(f"    | {line}")
+
+
+def cmd_review_source(args):
+    _require_sqlite(args, "review-source")
+    if args.pending:
+        pending = api.awaiting_review(db_path=args.db)
+        if not pending:
+            print("Nothing awaits review.")
+            return
+        print(f"Awaiting review ({len(pending)}):")
+        for item in pending:
+            print(f"  {item['node_id']} [{item['truth_value']}] since {item['broken_at']}")
+            print(f"      {item['reason']}")
+        return
+    if not args.node_id:
+        print("Error: give a node id, or --pending", file=sys.stderr)
+        sys.exit(1)
+    if args.lines and (args.lines[0] < 1 or args.lines[1] < args.lines[0]):
+        print("Error: --lines START END with 1 <= START <= END", file=sys.stderr)
+        sys.exit(1)
+    import getpass
+    try:
+        reviewer = args.by or getpass.getuser()
+    except Exception:
+        reviewer = "unknown"
+    try:
+        result = api.review_source(
+            args.node_id, accept=args.accept, keep_out=args.keep_out,
+            lines=tuple(args.lines) if args.lines else None,
+            reviewer=reviewer, note=args.note or "", db_path=args.db)
+    except (KeyError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    from .source_break import describe
+    status = result["status"]
+    if status == "preview":
+        print(f"PREVIEW  {result['node_id']}  (nothing changed)")
+    elif status == "kept_out":
+        print(f"KEPT OUT  {result['node_id']}  by {reviewer}")
+    else:
+        print(f"REVIEWED  {result['node_id']}  by {reviewer}")
+    for e in result["evidence"]:
+        print(f"  evidence: {describe(e)}")
+    if result.get("drifted"):
+        print("  DRIFTED (unverified: may be a change). Three texts:")
+        _print_text("pinned text:", result["old_text"])
+        _print_text(f"now at the old lines {result['pinned_lines']}:",
+                    result["text_at_old_lines"])
+        _print_text(f"at the proposed lines {result['pin']['pinned_lines']}:",
+                    result["new_text"])
+    elif result["old_text"] is not None:
+        _print_text("old text (as pinned):", result["old_text"])
+    elif result["old_text_why"]:
+        print(f"  old text: not available ({result['old_text_why']})")
+    if result["new_text"] is not None and not result.get("drifted"):
+        _print_text(f"new text (lines {result['pin']['pinned_lines']} now):",
+                    result["new_text"])
+    if status == "kept_out":
+        print(f"  {result['node_id']} is kept OUT: it no longer holds.")
+        _print_cascade(result)
+        return
+    if status == "preview":
+        if result["pin"]:
+            print(f"  pin on --accept: {_pin_command(result['pin'])}")
+        else:
+            print("  no lines to pin: read the file and give --accept --lines START END")
+        if result["would_restore"]:
+            print(f"  --accept re-pins and restores {result['node_id']}; "
+                  "--keep-out if it no longer holds")
+        else:
+            print(f"  --accept re-pins only; it would not restore: "
+                  f"{result['not_restored_why']}")
+        return
+    if result["restored"]:
+        print(f"Restored {result['node_id']}")
+        _print_cascade(result)
+    elif result["not_restored_why"]:
+        print(f"Not restored: {result['not_restored_why']}.")
+    if "quotations_seen" in result:
+        print(f"  new record: {_record_command(result['node_id'], result['quotations_seen'])}")
+    if result["pin"]:
+        print(f"  new pin: {_pin_command(result['pin'])}")
+        if result["uncommitted"]:
+            print("  NOTE: the file differs from the commit the pin names; that commit "
+                  "does not hold this text. Commit, then review again for a pin to keep.")
+
+
 def cmd_check_quotes(args):
     _require_sqlite(args, "check-quotes")
     try:
@@ -1304,6 +1519,36 @@ def cmd_check_quotes(args):
 
     if counts["MISSING"] or (args.strict and counts["UNRESOLVED"]):
         sys.exit(1)
+
+
+def _record_command(node_id, seen):
+    """The quotations record as a record-quotes command, to keep with the data."""
+    import shlex
+    if not seen:
+        return f"reasons record-quotes {node_id} --none"
+    parts = []
+    for quote in seen:
+        if any(ch in quote for ch in '"\\$`'):
+            parts.append(f"--quote {shlex.quote(quote)}")
+        else:
+            parts.append(f'--quote "{quote}"')
+    return f"reasons record-quotes {node_id} --was-seen " + " ".join(parts)
+
+
+def cmd_record_quotes(args):
+    _require_sqlite(args, "record-quotes")
+    quotes = [] if args.none else args.quote
+    try:
+        result = api.record_quotes(args.node_id, quotes=quotes, was_seen=args.was_seen,
+                                   db_path=args.db)
+    except (KeyError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    how = "as given" if quotes is not None else "found now"
+    print(f"  RECORDED  {args.node_id}  {len(result['quotations_seen'])} quotation(s), {how}")
+    for quote in result["never_found"]:
+        print(f'  never found, so never breaks the node: "{quote}"')
+    print(f"  data:   {_record_command(args.node_id, result['quotations_seen'])}")
 
 
 def cmd_check_integrity(args):
@@ -1451,11 +1696,16 @@ def cmd_pin_update(args):
 
 def cmd_pin_lines(args):
     _require_sqlite(args, "pin-lines")
+    if args.sha and not args.lines_hash:
+        print("Error: --sha is taken only with --lines-hash", file=sys.stderr)
+        sys.exit(1)
     try:
         result = api.pin_lines(
             node_id=args.node_id,
             line_start=args.start,
             line_end=args.end,
+            lines_hash=args.lines_hash,
+            sha=args.sha,
             db_path=args.db,
         )
     except (KeyError, ValueError) as e:
@@ -1466,9 +1716,29 @@ def cmd_pin_lines(args):
     sha = result["pinned_sha"][:12] if result.get("pinned_sha") else "(none)"
     auto = " (auto-pinned SHA)" if result.get("auto_pinned") else ""
     print(f"  PINNED  {result['node_id']}  lines {lines}  sha {sha}{auto}")
+    if result.get("sha_verified") is False:
+        print(f"  WARNING: commit {result['pinned_sha']} was not found in the repository "
+              "of the source (or the source was not found); kept as unverified, so the "
+              "pinned text cannot be read back from git")
+    if result.get("sha_missing"):
+        print("  WARNING: pinned without --sha while the file is in a git repository; "
+              "with no commit a move cannot be told from a change, so moved text is "
+              "only reported as drifted")
     if not result.get("lines_hash"):
         print("  (no lines hash: source not found, binary or not UTF-8; "
               "check-stale checks the whole file)")
+    else:
+        print(f"  data:   {_pin_command(result)}")
+
+
+def _pin_command(pin):
+    """The pin as a pin-lines command, to keep with the data a store is built from."""
+    start, end = pin["pinned_lines"].split("-")
+    command = (f"reasons pin-lines {pin['node_id']} {start} {end} "
+               f"--lines-hash {pin['pinned_lines_hash']}")
+    if pin.get("pinned_sha"):
+        command += f" --sha {pin['pinned_sha']}"
+    return command
 
 
 def cmd_compact(args):
@@ -4131,6 +4401,66 @@ def main():
     p.add_argument("--git", action="store_true",
                    help="Use git commit SHA for faster staleness detection")
 
+    # check-sources
+    p = sub.add_parser(
+        "check-sources",
+        help="Judge what nodes rest on in their source files; --retract breaks the broken",
+        description="Judge the ground of IN nodes. A node breaks when the text of its "
+                    "pinned lines is not at its lines and has not moved, or when its source "
+                    "file is gone from a trusted root: not there, and removed by a commit "
+                    "since the pinned commit (a file merely absent is UNRESOLVED). "
+                    "MOVED: git's line mapping from the "
+                    "pinned commit to the working tree leaves the pinned lines unchanged at "
+                    "other numbers; --retract re-pins them at HEAD when the file is as "
+                    "committed. DRIFTED: the pinned commit cannot be read and the text "
+                    "stands once elsewhere; reported with a proposed pin, never broken or "
+                    "re-pinned (review-source --accept takes it). A root (the store's "
+                    "directory or a registered repository) is trusted when it holds at "
+                    "least one of the sources cited under it; under any other root a "
+                    "source is UNRESOLVED and never broken. A node without pinned lines "
+                    "is reported when its whole file changed, never broken. Report only "
+                    "unless --retract. Exit codes: "
+                    "0 all judged and nothing broken; 3 a ground is broken (retracted "
+                    "with --retract); 4 nothing broken, something not judged (a source "
+                    "unresolved, or a pin drifted); "
+                    "1 an error; 2 a usage error.")
+    p.add_argument("--retract", action="store_true",
+                   help="Retract each node whose ground is broken, recording the evidence; "
+                        "dependents follow by the cascade")
+    p.add_argument("--node", metavar="ID", help="Judge only this node")
+    p.add_argument("--repo", metavar="NAME",
+                   help="Judge only nodes whose source is in this registered repository")
+    p.add_argument("--format", choices=["text", "json"], default="text",
+                   help="Output format (default: text)")
+
+    # review-source
+    p = sub.add_parser(
+        "review-source",
+        help="Show a node's pinned text, old and new; --accept re-pins and restores",
+        description="Show what a node rests on: the evidence of its break, the old text "
+                    "of its pinned lines (from git at the pinned commit) and the text "
+                    "there now, and the pin --accept would take. Changes nothing unless "
+                    "--accept (re-pin at the file's current commit, and restore the node "
+                    "if check-sources --retract retracted it and nothing retracted it "
+                    "since) or --keep-out (the node no longer holds). The new pin is "
+                    "printed as a pin-lines command, to keep with the data a store is "
+                    "built from.")
+    p.add_argument("node_id", nargs="?", help="Node to review")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--accept", action="store_true",
+                       help="Re-pin to the text shown and restore the node if this check "
+                            "retracted it. The quotations record becomes the quotations "
+                            "found now: a gone one is dropped, as the text holds without it")
+    group.add_argument("--keep-out", action="store_true",
+                       help="Re-read, and the node no longer holds: retract it with that "
+                            "reason; it no longer awaits review")
+    p.add_argument("--lines", nargs=2, type=int, metavar=("START", "END"),
+                   help="Pin these lines instead of the pinned numbers")
+    p.add_argument("--by", metavar="NAME", help="Who reviewed (default: the login name)")
+    p.add_argument("--note", help="A note kept with the review")
+    p.add_argument("--pending", action="store_true",
+                   help="List the nodes check-sources retracted that await review")
+
     # check-quotes
     p = sub.add_parser("check-quotes",
                        help="Check that quotations in belief text stand in their source files (no LLM)")
@@ -4144,6 +4474,26 @@ def main():
                    help="Also exit 1 when a quotation's source cannot be resolved to a file")
     p.add_argument("--visible-to", metavar="TAG,TAG",
                    help="Only check nodes whose access_tags are a subset of these tags")
+
+    # record-quotes
+    p = sub.add_parser(
+        "record-quotes",
+        help="Record which quotations of a node stand in its sources",
+        description="Record the quotations of a node's text found in its sources now, "
+                    "or, with --quote / --none, the record as given from data. A --quote "
+                    "not found now is refused unless --was-seen says it was found at an "
+                    "earlier read. "
+                    "check-sources breaks a node only on a recorded quotation that is "
+                    "gone. Prints the record as a command to keep with the data.")
+    p.add_argument("node_id", help="Node whose quotations to record")
+    p.add_argument("--quote", action="append", metavar="TEXT",
+                   help="A quotation recorded as found (repeatable): the record from data")
+    p.add_argument("--none", action="store_true",
+                   help="Record that no quotation was found (from data)")
+    p.add_argument("--was-seen", action="store_true",
+                   help="A --quote not found now was found at an earlier read (as in data "
+                        "kept from an earlier build); checked against the file at the "
+                        "node's pinned commit where git has it")
 
     # check-integrity
     p = sub.add_parser("check-integrity", help="Verify Merkle hashes for text mutation detection")
@@ -4181,6 +4531,11 @@ def main():
     p.add_argument("node_id", help="Belief ID to pin")
     p.add_argument("start", type=int, help="Start line number (1-based)")
     p.add_argument("end", type=int, help="End line number (inclusive)")
+    p.add_argument("--lines-hash", metavar="HASH",
+                   help="Store this hash of the lines' text as given, without reading "
+                        "the file (a pin carried in data from an earlier read)")
+    p.add_argument("--sha", metavar="SHA",
+                   help="With --lines-hash: the commit the lines were read at")
 
     # compact
     p = sub.add_parser("compact", help="Token-budgeted belief state summary")
@@ -4702,6 +5057,9 @@ def main():
         "export-card": cmd_export_card,
         "hash-sources": cmd_hash_sources,
         "check-stale": cmd_check_stale,
+        "check-sources": cmd_check_sources,
+        "record-quotes": cmd_record_quotes,
+        "review-source": cmd_review_source,
         "check-quotes": cmd_check_quotes,
         "check-integrity": cmd_check_integrity,
         "backfill-hashes": cmd_backfill_hashes,

@@ -2364,10 +2364,12 @@ def _restore_retraction(net, nid: str, ndata: dict) -> None:
     they are added. Any other node is not retracted: a derived node
     exported OUT without a retraction takes the value its justifications
     give, and the exported labelling is restored after all nodes are
-    added."""
+    added. The retraction keeps the token the export holds for it
+    (metadata ``retract_token``, see Network.retract), so that the review
+    of a break by check-sources can still restore the node."""
     node = net.nodes[nid]
     if not node.metadata.get("_retracted") and _exported_retraction(ndata):
-        net.retract(nid)
+        net.retract(nid, token=(ndata.get("metadata") or {}).get("retract_token", ""))
 
 
 def _restore_exported_labelling(net, nodes_data: dict) -> None:
@@ -3045,6 +3047,163 @@ def check_stale(
         }
 
 
+def _extra_sources(db_path: str) -> dict[str, list[tuple[str, str]]]:
+    """node_id -> [(source_ref, pinned_lines)] of the sources added with add-source."""
+    sources: dict[str, list[tuple[str, str]]] = {}
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        conn.close()
+    for nid, ref, pinned in rows:
+        sources.setdefault(nid, []).append((ref or "", pinned or ""))
+    return sources
+
+
+def _repo_paths(repos: dict[str, str] | None, net) -> dict[str, Path] | None:
+    repo_paths = repos
+    if repo_paths is None and net.repos:
+        repo_paths = net.repos
+    if repo_paths:
+        repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+    return repo_paths
+
+
+def check_sources(
+    node_id: str | None = None,
+    repo: str | None = None,
+    retract: bool = False,
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Judge what IN nodes rest on in their source files; with retract, break the broken.
+
+    A node's ground is broken when the text of its pinned lines no longer
+    stands there and has not moved, or when its source file, once read, is
+    gone from a trusted root: not there, with its removal recorded by git
+    (absence alone is unresolved). Text that moved (unique in the file at the
+    pinned commit and now) is listed under "moved" and, with retract and a
+    file as committed, re-pinned at HEAD ("repinned"). A source whose root
+    cannot be resolved is listed under "unresolved" and never broken. A node
+    with only a whole-file hash is listed under "file_changed", never broken.
+
+    With retract, each broken node is retracted with metadata
+    ``source_break`` (evidence, commit seen, break id) and a retraction
+    token; dependents fall or rise by the normal cascade ("went_out",
+    "went_in"). Without it nothing is written.
+
+    Returns: {"broken", "moved", "unresolved", "file_changed": list[dict],
+              "checked": int, "repinned": list[dict], "went_out": list[str],
+              "went_in": list[str]}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("check_sources is not supported with PostgreSQL")
+    from .source_break import check_sources as _check
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=retract) as net:
+        if node_id is not None and node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        return _check(net, repos=_repo_paths(repos, net), db_dir=db_dir,
+                      node_ids=[node_id] if node_id is not None else None,
+                      repo=repo, retract=retract, sources=_extra_sources(db_path))
+
+
+def review_source(
+    node_id: str,
+    accept: bool = False,
+    keep_out: bool = False,
+    lines: tuple[int, int] | None = None,
+    reviewer: str = "",
+    note: str = "",
+    repos: dict[str, str] | None = None,
+    db_path: str = DEFAULT_DB,
+    pg_conninfo=None, domain_id=None,
+) -> dict:
+    """Show what a node rests on, as pinned and as it stands; act only when asked.
+
+    Without accept or keep_out nothing is written. accept re-pins the node
+    (to ``lines``, or to its pinned numbers when the old text can be read)
+    at the file's current commit and restores it when check-sources
+    --retract retracted it and nothing retracted it since; otherwise
+    "not_restored_why" says why. keep_out records that the node no longer
+    holds and retracts it with that reason. See source_break.review_source.
+
+    Returns: {"node_id", "status", "evidence", "old_text", "old_text_why",
+              "new_text", "pin", "would_restore", "not_restored_why",
+              "restored", "uncommitted", "went_in", "went_out"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("review_source is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _quotes
+    from .source_break import review_source as _review
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=accept or keep_out) as net:
+        if node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        repo_paths = _repo_paths(repos, net)
+        quoted = _quotes(net, sources=_extra_sources(db_path), repos=repo_paths,
+                         db_dir=db_dir, node_ids=[node_id])
+        before = {nid: n.truth_value for nid, n in net.nodes.items()}
+        result = _review(net, node_id, repos=repo_paths, db_dir=db_dir,
+                         lines=lines, accept=accept, keep_out=keep_out,
+                         reviewer=reviewer, note=note,
+                         quotations=quoted["nodes"][0]["quotations"] if quoted["nodes"] else [])
+        result.pop("changed")
+        after = {nid: n.truth_value for nid, n in net.nodes.items()}
+        result["went_in"] = sorted(n for n in after if before[n] == "OUT" and after[n] == "IN")
+        result["went_out"] = sorted(n for n in after if before[n] == "IN" and after[n] == "OUT")
+        return result
+
+
+def record_quotes(node_id: str, quotes: list[str] | None = None, was_seen: bool = False,
+                  db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> dict:
+    """Record which quotations of a node were found in its sources.
+
+    With quotes=None the record is what is found now; with a list it is
+    that list as given (from data), [] for none. A given quotation must be
+    found now, or, with was_seen, have been found at an earlier read (it is
+    checked against the file at the node's pinned commit where git has
+    it). check-sources breaks a node only on a recorded quotation that is
+    gone.
+
+    Returns: {"node_id", "quotations_seen", "never_found"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("record_quotes is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _quotes
+    from .source_break import record_quotes as _record
+
+    db_dir = Path(db_path).resolve().parent
+    with _with_network(db_path, write=True) as net:
+        if node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        quoted = _quotes(net, sources=_extra_sources(db_path), repos=_repo_paths(None, net),
+                         db_dir=db_dir, node_ids=[node_id])
+        quotations = quoted["nodes"][0]["quotations"] if quoted["nodes"] else []
+        return _record(net, node_id, quotations, given=quotes, was_seen=was_seen,
+                       repos=_repo_paths(None, net), db_dir=db_dir)
+
+
+def awaiting_review(db_path: str = DEFAULT_DB, pg_conninfo=None, domain_id=None) -> list[dict]:
+    """Nodes retracted by check-sources --retract and not reviewed since, by id.
+
+    Returns: list of {"node_id", "truth_value", "broken_at", "reason"}
+    """
+    if pg_conninfo:
+        raise NotImplementedError("awaiting_review is not supported with PostgreSQL")
+    from .source_break import awaiting_review as _awaiting
+
+    with _with_network(db_path) as net:
+        return _awaiting(net)
+
+
 def check_quotes(
     node_id: str | None = None,
     include_out: bool = False,
@@ -3096,23 +3255,8 @@ def check_quotes(
             ]
         else:
             node_ids = None
-        sources: dict[str, list[tuple[str, str]]] = {}
-        conn = sqlite3.connect(db_path)
-        try:
-            rows = conn.execute(
-                "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        finally:
-            conn.close()
-        for nid, ref, pinned in rows:
-            sources.setdefault(nid, []).append((ref or "", pinned or ""))
-        repo_paths = repos
-        if repo_paths is None and net.repos:
-            repo_paths = net.repos
-        if repo_paths:
-            repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+        sources = _extra_sources(db_path)
+        repo_paths = _repo_paths(repos, net)
         return _check(
             net,
             sources=sources,
@@ -3345,13 +3489,19 @@ def pin_lines(
     line_start: int,
     line_end: int,
     repos: dict[str, str] | None = None,
+    lines_hash: str | None = None,
+    sha: str | None = None,
     db_path: str = DEFAULT_DB,
 ) -> dict:
     """Set pinned_lines metadata on a node.
 
-    If the node doesn't have a pinned_sha yet, auto-pins it.
+    If the node doesn't have a pinned_sha yet, auto-pins it. With
+    lines_hash (and optionally sha) the pin is stored as given, without
+    reading the source file: a pin carried in data from an earlier read
+    (see check_stale.pin_lines for the checks made on it).
 
-    Returns: {"node_id", "pinned_lines", "pinned_sha", "auto_pinned"}
+    Returns: {"node_id", "pinned_lines", "pinned_sha", "auto_pinned",
+              "lines_hash", "pinned_lines_hash"[, "sha_verified"]}
     """
     from pathlib import Path as P
     from .check_stale import pin_lines as _pin_lines
@@ -3366,7 +3516,8 @@ def pin_lines(
             repo_paths = {k: P(v) for k, v in repo_paths.items()}
 
         return _pin_lines(net, node_id, line_start, line_end,
-                          repos=repo_paths, db_dir=db_dir)
+                          repos=repo_paths, db_dir=db_dir,
+                          lines_hash=lines_hash, sha=sha)
 
 
 def compact(budget: int = 500, truncate: bool = True, visible_to: list[str] | None = None,
