@@ -1819,13 +1819,40 @@ class TestStoreGoneDuringARun:
         (["review-justifications", "--parallel", "2"], 2),
     ])
     def test_store_moved_between_batches(self, argv, width, run_store,
-                                         transport, cwd):
-        code, calls, err = self.run_with(
-            argv, run_store, transport,
-            lambda: os.rename(run_store, run_store + ".moved"))
-        assert code == REFUSED_EXIT, err[-300:]
-        assert 1 <= len(calls) <= width
-        assert "no longer" in err
+                                         transport, cwd, monkeypatch):
+        # The first call moves the store. A call whose level read began
+        # before the move was complete may still be sent (with two workers,
+        # any number of them); one whose read began after it must not be.
+        # Each call is therefore marked by where its level read began: the
+        # move is complete once the new name exists. A call that no level
+        # read preceded counts as begun after the move.
+        from reasons.model_calls import _Record
+        moved_to = run_store + ".moved"
+        first = _threading.Lock()
+        mine = _threading.local()
+        reads, calls = [], []  # for each: did its read begin after the move?
+        real_read = _Record.read
+
+        def read(record):
+            mine.read_after_move = os.path.exists(moved_to)
+            reads.append(mine.read_after_move)
+            return real_read(record)
+
+        def hook(_name):
+            calls.append(getattr(mine, "read_after_move", True))
+            if first.acquire(blocking=False):
+                os.rename(run_store, moved_to)
+
+        monkeypatch.setattr(_Record, "read", read)
+        transport.hook = hook
+        out, err, code = run_cli(*argv, db_path=run_store)
+        assert calls and not any(calls), calls
+        if width == 1:
+            assert calls == [False]
+            assert any(reads)
+        if any(reads):  # a read begun after the move refuses the run
+            assert code == REFUSED_EXIT, err[-300:]
+            assert "no longer" in err
 
     def test_store_replaced_by_another_file(self, run_store, tmp_path,
                                             transport, cwd):
