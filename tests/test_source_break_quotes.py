@@ -12,7 +12,8 @@ from reasons import api
 from tests.test_cli import run_cli
 from reasons.check_stale import hash_lines
 from tests.test_source_break import (
-    GUIDE, _commit, _edit, _git, _insert, _keep_root_trusted, _meta, _premise, _tv, _write,
+    ANOTHER_FILE, GUIDE, NO_REMOVAL, _commit, _edit, _git, _insert, _keep_root_trusted, _meta,
+    _premise, _tv, _write,
 )
 
 
@@ -347,7 +348,7 @@ class TestTrustByQuotation:
         assert "pinned_lines" not in _meta(db, "a")
         (root / "b.md").unlink()
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 4 and "b.md is absent from" in out
+        assert code == 4 and "b.md is absent from" in out and NO_REMOVAL in out
         result = api.check_sources(retract=True, db_path=db)
         assert result["broken"] == [] and result["went_out"] == []
         assert [u["node_id"] for u in result["unresolved"]] == ["b"]
@@ -373,7 +374,7 @@ class TestTrustByQuotation:
         assert not api.show_node("other", db_path=db)["source_hash"]
         (repo / "f.md").unlink()
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 4 and "f.md is absent from" in out
+        assert code == 4 and "f.md is absent from" in out and ANOTHER_FILE in out
         result = api.check_sources(retract=True, db_path=db)
         assert result["broken"] == [] and result["went_out"] == []
         assert [u["node_id"] for u in result["unresolved"]] == ["n"]
@@ -391,5 +392,5 @@ class TestTrustByQuotation:
         _commit(repo, "remove the guide")
         out, err, code = run_cli("check-sources", "--retract", db_path=db)
         assert code == 4, err
-        assert "guide.md is absent from" in out
+        assert "guide.md is absent from" in out and ANOTHER_FILE in out
         assert (_tv(db, "cache"), _tv(db, "other")) == ("IN", "IN")
