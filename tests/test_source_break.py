@@ -110,6 +110,14 @@ def _insert(repo, index, text):
 H = "ab" * 32
 
 
+def _keep_root_trusted(repo, db):
+    """Cite one more file under the store's directory, so that the root stays
+    trusted (it holds a cited source) when guide.md goes."""
+    _write(repo / "other.md", ["kept"])
+    _commit(repo)
+    _premise(db, "other", "claim on other.md", source="other.md")
+
+
 # --- The pin is settable from data ---
 
 
@@ -278,26 +286,29 @@ class TestJudgeAndBreak:
         result = api.check_sources(retract=True, db_path=db)
         assert _broken_ids(result) == ["cache"]
 
-    def test_a_move_with_the_pinned_commit_absent_is_changed(self, repo, db):
+    def test_a_move_with_the_pinned_commit_absent_drifts(self, repo, db):
         api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
         api.pin_lines("strict", 3, 4, lines_hash=hash_lines(repo / "guide.md", 3, 4),
                       sha="deadbeef" * 5, db_path=db)
         _insert(repo, 1, "Title")
         _commit(repo)
         result = api.check_sources(retract=True, db_path=db)
-        assert _broken_ids(result) == ["strict"]
-        assert "cannot be read" in result["broken"][0]["evidence"][0]["note"]
+        assert result["broken"] == [] and result["repinned"] == []
+        assert [(d["node_id"], d["new_lines"]) for d in result["drifted"]] == [("strict", "4-5")]
+        assert _meta(db, "strict")["pinned_lines"] == "3-4"
+        assert _tv(db, "strict") == "IN"
 
     def test_a_pin_past_the_end_says_so(self, repo, db):
         api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
         api.hash_sources(db_path=db)
         api.pin_lines("strict", 300, 301, lines_hash=H, db_path=db)
         out, _, code = run_cli("check-sources", db_path=db)
-        assert code == 1
+        assert code == 3
         assert "lines 300-301 are past the end of guide.md (8 lines)" in out
 
     def test_a_gone_file_breaks(self, repo, db):
         _strict_network(db)
+        _keep_root_trusted(repo, db)
         _git(repo, "rm", "-q", "guide.md")
         result = api.check_sources(retract=True, db_path=db)
         assert _broken_ids(result) == ["cache", "strict"]
@@ -351,21 +362,23 @@ class TestJudgeAndBreak:
         assert _tv(db, "lenient") == "OUT"
         _edit(repo, 3, "The parser accepts lenient mode input.")
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 0
+        assert code == 3
         assert "[+] lenient" in out and "[-] parser-safe" in out
         assert _tv(db, "lenient") == "IN"
 
-    def test_cli_report_counts_by_kind_and_exits_1(self, repo, db):
+    def test_cli_report_counts_by_kind_and_exits_3_on_broken(self, repo, db):
         _strict_network(db)
         _edit(repo, 3, "The parser accepts lenient mode input.")
         out, _, code = run_cli("check-sources", db_path=db)
-        assert code == 1
+        assert code == 3
         assert "BROKEN  strict" in out
         assert "2 checked: 1 broken (1 pinned text changed, 0 gone), 0 moved, " \
-               "0 unresolved, 0 changed (whole file)" in out
+               "0 drifted, 0 unresolved, 0 changed (whole file)" in out
         assert _tv(db, "strict") == "IN"
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 0 and "Retracted strict" in out
+        assert code == 3 and "Retracted strict" in out
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 0
 
     def test_cli_refuses_pg(self, repo, db):
         _, err, code = run_cli("--pg", "postgresql://localhost/none", "check-sources")
@@ -396,7 +409,7 @@ class TestUnresolved:
     def test_an_unregistered_repository_breaks_nothing(self, repo, registered):
         self._set_repos(registered, {})
         out, _, code = run_cli("check-sources", "--retract", db_path=registered)
-        assert code == 1
+        assert code == 4
         assert "UNRESOLVED" in out and "repository docs is not registered" in out
         assert [_tv(registered, n) for n in ("strict", "cache", "dep")] == ["IN"] * 3
         result = api.check_sources(db_path=registered)
@@ -417,13 +430,14 @@ class TestUnresolved:
         result = api.check_sources(retract=True, db_path=registered)
         assert result["broken"] == [] and len(result["unresolved"]) == 2
 
-    def test_retract_breaks_the_resolved_and_exits_1_on_the_unresolved(
+    def test_retract_breaks_the_resolved_and_exits_3_beside_the_unresolved(
             self, repo, registered):
         _premise(registered, "local", "a local claim", 3, 4)
         _edit(repo, 3, "The parser accepts lenient mode input.")
         self._set_repos(registered, {})
         out, _, code = run_cli("check-sources", "--retract", db_path=registered)
-        assert code == 1
+        assert code == 3
+        assert "UNRESOLVED" in out
         assert _tv(registered, "local") == "OUT"
         assert _tv(registered, "strict") == "IN"
 
@@ -434,6 +448,144 @@ class TestUnresolved:
         assert _broken_ids(result) == ["strict"]
         out, _, _ = run_cli("check-sources", "--repo", "docs", db_path=registered)
         assert "local" not in out
+
+
+# --- Which roots are trusted: a store away from its sources breaks nothing ---
+
+
+class TestRoots:
+
+    def test_a_store_copied_away_from_its_sources_retracts_nothing(
+            self, repo, db, tmp_path_factory):
+        for i in range(5):
+            _premise(db, f"n{i}", f"claim {i}", 3, 4)
+        copy = tmp_path_factory.mktemp("backup") / "reasons.db"
+        copy.write_bytes((repo / "reasons.db").read_bytes())
+        result = api.check_sources(retract=True, db_path=str(copy))
+        assert result["broken"] == [] and result["went_out"] == []
+        assert len(result["unresolved"]) == 5
+        assert "none of the sources cited under" in result["unresolved"][0]["why"]
+
+    def test_a_root_holding_four_of_five_cited_files_reports_the_fifth_gone(self, repo, db):
+        for name in "abcde":
+            _write(repo / f"{name}.md", [f"text of {name}"])
+        _commit(repo)
+        for name in "abcde":
+            _premise(db, name, f"claim {name}", 1, 1, source=f"{name}.md")
+        _git(repo, "rm", "-q", "e.md")
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["e"] and result["unresolved"] == []
+        assert _evidence(db, "e")[0]["kind"] == "source_gone"
+
+    def test_a_one_part_source_is_not_looked_up_in_the_current_directory(
+            self, repo, db, tmp_path_factory, monkeypatch):
+        _strict_network(db)
+        _write(repo / "other.md", ["a line of its own"])
+        _commit(repo)
+        _premise(db, "other", "claim on other.md", 1, 1, source="other.md")
+        _git(repo, "rm", "-q", "other.md")
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _write(elsewhere / "other.md", ["a line of its own"])
+        monkeypatch.chdir(elsewhere)
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["other"]
+        assert _evidence(db, "other")[0]["kind"] == "source_gone"
+
+
+class TestRootOutsideGit:
+    """A registered root that holds its files but is no git repository is judged."""
+
+    @pytest.fixture
+    def notes(self, tmp_path_factory):
+        root = tmp_path_factory.mktemp("notes")
+        _write(root / "n.md", ["Notes", "", "The rule is alpha.", "Keep it.", "", "End"])
+        store = tmp_path_factory.mktemp("store")
+        db = str(store / "reasons.db")
+        api.init_db(db_path=db)
+        api.add_repo("notes", str(root), db_path=db)
+        api.add_node("rule", "The rule is alpha", source="notes/n.md", db_path=db)
+        api.add_node("loose", "The notes exist", source="notes/n.md", db_path=db)
+        api.add_node("dep", "derived", sl="rule", db_path=db)
+        api.hash_sources(db_path=db)
+        api.pin_lines("rule", 3, 3, db_path=db)
+        return root, db
+
+    def test_an_untouched_root_outside_git_is_judged_fresh(self, notes):
+        root, db = notes
+        result = api.check_sources(db_path=db)
+        assert result["unresolved"] == [] and result["checked"] == 2
+        _, _, code = run_cli("check-sources", db_path=db)
+        assert code == 0
+
+    def test_a_changed_pin_outside_git_breaks(self, notes):
+        root, db = notes
+        _write(root / "n.md", ["Notes", "", "The rule is beta.", "Keep it.", "", "End"])
+        result = api.check_sources(retract=True, db_path=db)
+        assert _broken_ids(result) == ["rule"]
+        assert [v["node_id"] for v in result["file_changed"]] == ["loose"]
+        assert (_tv(db, "rule"), _tv(db, "dep")) == ("OUT", "OUT")
+
+    def test_a_line_inserted_above_outside_git_drifts(self, notes):
+        root, db = notes
+        _write(root / "n.md", ["Title", "Notes", "", "The rule is alpha.", "Keep it.", "", "End"])
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 0
+        assert "DRIFTED rule" in out and "lines 3-3 -> 4-4" in out
+        assert "proposed pin: reasons pin-lines rule 4 4" in out
+        assert _meta(db, "rule")["pinned_lines"] == "3-3" and _tv(db, "rule") == "IN"
+        preview = api.review_source("rule", db_path=db)
+        assert preview["pin"]["pinned_lines"] == "4-4"
+        assert preview["old_text"] == "The rule is alpha."
+        api.review_source("rule", accept=True, reviewer="alice", db_path=db)
+        assert _meta(db, "rule")["pinned_lines"] == "4-4"
+        assert api.check_sources(db_path=db)["drifted"] == []
+
+    def test_a_drifted_text_found_twice_is_changed(self, notes):
+        root, db = notes
+        _write(root / "n.md", ["The rule is alpha.", "Notes", "", "The rule is alpha.",
+                               "Keep it.", "", "End"])
+        result = api.check_sources(db_path=db)
+        assert _broken_ids(result) == ["rule"] and result["drifted"] == []
+
+
+class TestMoveByLineMapping:
+
+    CODE_A = ["def f(x):", "    if x:", "        return None", "    return x", "",
+              "def g(y):", "    if y:", "        return y", "    return y"]
+
+    def test_a_replaced_line_whose_text_appears_elsewhere_is_changed(self, repo, db):
+        _write(repo / "code.py", self.CODE_A)
+        _commit(repo)
+        _premise(db, "f-none", "f returns None for a true x", 3, 3, source="code.py")
+        code = list(self.CODE_A)
+        code[2] = "        raise ValueError(x)"
+        code[7] = "        return None"
+        _write(repo / "code.py", code)
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["moved"] == [] and result["repinned"] == []
+        assert _broken_ids(result) == ["f-none"]
+        assert _meta(db, "f-none")["pinned_lines"] == "3-3"
+
+    def test_retract_advances_a_fresh_pin_to_head(self, repo, db):
+        _strict_network(db)
+        _edit(repo, 8, "Reads flush nothing.")
+        sha = _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["advanced"] == 2
+        assert _meta(db, "strict")["pinned_sha"] == sha
+        _edit(repo, 1, "Handbook")
+        assert api.check_sources(retract=True, db_path=db)["advanced"] == 0  # not committed
+
+    def test_a_pin_from_data_without_sha_drifts_on_an_insert(self, repo, db):
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=db)
+        out, _, code = run_cli("pin-lines", "strict", "3", "4", "--lines-hash",
+                               hash_lines(repo / "guide.md", 3, 4), db_path=db)
+        assert code == 0 and "without --sha" in out and "drifted" in out
+        _insert(repo, 1, "Title")
+        _commit(repo)
+        result = api.check_sources(retract=True, db_path=db)
+        assert result["broken"] == [] and [d["node_id"] for d in result["drifted"]] == ["strict"]
 
 
 # --- Review: shown first, acted on only when asked ---
@@ -560,6 +712,7 @@ class TestReview:
 
     def test_accept_is_refused_for_a_gone_file(self, repo, db):
         _strict_network(db)
+        _keep_root_trusted(repo, db)
         _git(repo, "rm", "-q", "guide.md")
         api.check_sources(retract=True, db_path=db)
         with pytest.raises(ValueError, match="not found"):
@@ -572,6 +725,7 @@ class TestReview:
         api.pin_lines("strict", 3, 4, lines_hash=hash_lines(repo / "guide.md", 3, 4),
                       sha="deadbeef" * 5, db_path=db)
         _insert(repo, 1, "Title")
+        _edit(repo, 4, LENIENT)
         _commit(repo)
         api.check_sources(retract=True, db_path=db)
         preview = api.review_source("strict", db_path=db)
@@ -729,7 +883,7 @@ class TestRebuiltStore:
         sha_b = _commit(repo, "lenient")
         db_b = self._build(repo, "b.db", pin_args)
         out, _, code = run_cli("check-sources", "--retract", db_path=db_b)
-        assert code == 0
+        assert code == 3
         assert (_tv(db_b, "strict"), _tv(db_b, "parser-safe")) == ("OUT", "OUT")
         record = _meta(db_b, "strict")["source_break"]
         assert record["evidence"][0]["kind"] == "pinned_text_changed"
@@ -837,55 +991,72 @@ def test_random_edits_and_reviews_match_the_oracle(tmp_path, seed):
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "config", "user.email", "test@example.com")
     _git(tmp_path, "config", "user.name", "Test")
-    words = [f"word {i}" for i in range(10)]
-    lines = [rng.choice(words) for _ in range(8)]
+    fresh = iter(f"line {n}" for n in range(10**6))
+    lines = [next(fresh) for _ in range(10)]
     _write(tmp_path / "s.md", lines)
     _commit(tmp_path)
     db = str(tmp_path / "reasons.db")
     api.init_db(db_path=db)
 
-    # Oracle, apart from the implementation: each premise has the text it was
-    # pinned to, its line, the file at its pinned commit, and a state: "in",
-    # "broken" (by check-sources) or "out" (by a person, never restored).
-    # The text moved when it stood once in the pinned file and stands once now.
+    # Oracle, apart from the implementation. Every line of the file is
+    # distinct, so git's line mapping has one answer: a pinned line that an
+    # edit replaces or deletes is changed, any other pinned line has moved to
+    # where its text stands (re-pinned, since every edit is committed). The
+    # "false move" replaces a pinned line and puts its old text at least two
+    # lines away: changed, though the text stands once elsewhere. Each premise
+    # has its pinned text and line and a state: "in", "broken" (by
+    # check-sources) or "out" (by a person, never restored).
     pin, state, pending = {}, {}, set()
     for i in range(3):
         k = rng.randrange(len(lines)) + 1
         api.add_node(f"p{i}", f"Premise {i}", source="s.md", db_path=db)
         api.pin_lines(f"p{i}", k, k, db_path=db)
-        pin[f"p{i}"] = (lines[k - 1], k, list(lines))
+        pin[f"p{i}"] = (lines[k - 1], k)
         state[f"p{i}"] = "in"
     api.add_node("d", "Both", sl="p0,p1", db_path=db)
     api.add_node("e", "All", sl="d,p2", db_path=db)
 
     for _ in range(25):
-        op = rng.choice(["edit", "edit", "edit", "review", "preview", "keep_out", "retract"])
+        op = rng.choice(["edit", "edit", "edit", "false_move", "review", "preview",
+                         "keep_out", "retract"])
         p = f"p{rng.randrange(3)}"
-        if op == "edit":
-            kind = rng.choice(["replace", "insert", "delete"])
+        if op in ("edit", "false_move"):
+            touched = None
             k = rng.randrange(len(lines))
-            if kind == "replace":
-                lines[k] = rng.choice(words)
+            kind = "false_move" if op == "false_move" else rng.choice(
+                ["replace", "insert", "delete"])
+            if kind == "false_move" and state[p] == "in":
+                k = pin[p][1] - 1
+                old_text = lines[k]
+                lines[k] = next(fresh)
+                # At least two unchanged lines between the old and the new place,
+                # so that no line mapping keeps the old line.
+                far = [j for j in range(len(lines) + 1) if j >= k + 3 or j <= k - 2]
+                if far:
+                    lines.insert(rng.choice(far), old_text)
+                touched = old_text
+            elif kind == "replace" or kind == "false_move":
+                touched, lines[k] = lines[k], next(fresh)
             elif kind == "insert":
-                lines.insert(k, rng.choice(words))
+                lines.insert(k, next(fresh))
             elif len(lines) > 1:
-                del lines[k]
+                touched = lines.pop(k)
             _write(tmp_path / "s.md", lines)
             _commit(tmp_path)
             api.check_sources(retract=True, db_path=db)
             for q in state:
-                text, k, old = pin[q]
-                if state[q] != "in" or (k <= len(lines) and lines[k - 1] == text):
+                text, k = pin[q]
+                if state[q] != "in":
                     continue
-                if lines.count(text) == 1 and old.count(text) == 1:
-                    pin[q] = (text, lines.index(text) + 1, list(lines))
-                else:
+                if text == touched:
                     state[q] = "broken"
                     pending.add(q)
+                else:
+                    pin[q] = (text, lines.index(text) + 1)
         elif op == "review":
             k = rng.randrange(len(lines)) + 1
             api.review_source(p, accept=True, lines=(k, k), reviewer="r", db_path=db)
-            pin[p] = (lines[k - 1], k, list(lines))
+            pin[p] = (lines[k - 1], k)
             if state[p] == "broken":
                 state[p] = "in"
             pending.discard(p)

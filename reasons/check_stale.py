@@ -805,6 +805,10 @@ def _pin_from_data(node, line_start, line_end, lines_hash, sha, path) -> dict:
     node.metadata["pinned_lines"] = f"{line_start}-{line_end}"
     node.metadata["pinned_lines_hash"] = lines_hash
     verified = True
+    sha_missing = False
+    if not sha and path is not None:
+        sha_missing = any((d / ".git").exists() for d in (path.resolve().parent,
+                                                         *path.resolve().parent.parents))
     if sha:
         node.metadata["pinned_sha"] = sha
         verified = path is not None and commit_exists(path, sha)
@@ -820,4 +824,5 @@ def _pin_from_data(node, line_start, line_end, lines_hash, sha, path) -> dict:
         "lines_hash": True,
         "pinned_lines_hash": lines_hash,
         "sha_verified": verified,
+        "sha_missing": sha_missing,
     }

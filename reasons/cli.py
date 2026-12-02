@@ -1250,6 +1250,12 @@ def cmd_check_sources(args):
                   f"{v['old_lines']} -> {v['new_lines']} ({done})")
             if v["node_id"] in repinned:
                 print(f"          new pin: {_pin_command(repinned[v['node_id']])}")
+        for v in result["drifted"]:
+            print(f"  DRIFTED {v['node_id']}  {v['source']} lines {v['old_lines']} -> "
+                  f"{v['new_lines']} (text found once elsewhere; {v['why']}; not broken, "
+                  "not re-pinned)")
+            print(f"          proposed pin: {_pin_command(v['pin'])}")
+            print(f"          accept it with: reasons review-source {v['node_id']} --accept")
         by_why = {}
         for v in result["unresolved"]:
             by_why.setdefault(v["why"], []).append(v["node_id"])
@@ -1272,6 +1278,7 @@ def cmd_check_sources(args):
         print(f"{result['checked']} checked: {len(result['broken'])} broken "
               f"({kinds.count('pinned_text_changed')} pinned text changed, "
               f"{kinds.count('source_gone')} gone), {len(result['moved'])} moved, "
+              f"{len(result['drifted'])} drifted, "
               f"{len(result['unresolved'])} unresolved, {len(result['file_changed'])} "
               "changed (whole file)")
         if result["unresolved"]:
@@ -1280,8 +1287,17 @@ def cmd_check_sources(args):
         if result["broken"] and not args.retract:
             print("Run 'reasons check-sources --retract' to retract the broken; "
                   "'reasons review-source ID' shows one and brings it back.")
-    if result["unresolved"] or (result["broken"] and not args.retract):
-        sys.exit(1)
+    if result["broken"]:
+        sys.exit(CHECK_SOURCES_BROKEN)
+    if result["unresolved"]:
+        sys.exit(CHECK_SOURCES_UNRESOLVED)
+
+
+# Exit codes of check-sources beyond 0 (all judged, nothing broken). They
+# keep clear of 1 (an error) and 2 (a usage error), so that a build can stop
+# on a broken ground alone.
+CHECK_SOURCES_BROKEN = 3
+CHECK_SOURCES_UNRESOLVED = 4
 
 
 def _print_text(label, text):
@@ -1475,6 +1491,10 @@ def cmd_pin_lines(args):
         print(f"  WARNING: commit {result['pinned_sha']} was not found in the repository "
               "of the source (or the source was not found); kept as unverified, so the "
               "pinned text cannot be read back from git")
+    if result.get("sha_missing"):
+        print("  WARNING: pinned without --sha while the file is in a git repository; "
+              "with no commit a move cannot be told from a change, so moved text is "
+              "only reported as drifted")
     if not result.get("lines_hash"):
         print("  (no lines hash: source not found, binary or not UTF-8; "
               "check-stale checks the whole file)")
@@ -3912,16 +3932,22 @@ def main():
     p = sub.add_parser(
         "check-sources",
         help="Judge what nodes rest on in their source files; --retract breaks the broken",
-        description="Judge the ground of IN nodes. The text of its pinned lines changed "
-                    "(not standing there, and not moved), or its source file gone from "
-                    "a root that exists, breaks a node. Text moved when it stood once in "
-                    "the file at the pinned commit and stands once now, at other lines; "
-                    "--retract re-pins it at HEAD when the file is as committed. A source "
-                    "whose repository is not registered, or whose registered path is "
-                    "missing or not a git repository, is UNRESOLVED and never broken. A "
-                    "node without pinned lines is reported when its whole file "
-                    "changed, never broken. Report only unless --retract. Exits 1 on an "
-                    "unresolved source, and on a broken one without --retract.")
+        description="Judge the ground of IN nodes. A node breaks when the text of its "
+                    "pinned lines is not at its lines and has not moved, or when its source "
+                    "file is gone from a trusted root. MOVED: git's line mapping from the "
+                    "pinned commit to the working tree leaves the pinned lines unchanged at "
+                    "other numbers; --retract re-pins them at HEAD when the file is as "
+                    "committed. DRIFTED: the pinned commit cannot be read and the text "
+                    "stands once elsewhere; reported with a proposed pin, never broken or "
+                    "re-pinned (review-source --accept takes it). A root (the store's "
+                    "directory or a registered repository) is trusted when it holds at "
+                    "least one of the sources cited under it; under any other root a "
+                    "source is UNRESOLVED and never broken. A node without pinned lines "
+                    "is reported when its whole file changed, never broken. Report only "
+                    "unless --retract. Exit codes: "
+                    "0 all judged and nothing broken; 3 a ground is broken (retracted "
+                    "with --retract); 4 nothing broken, but a source is unresolved; "
+                    "1 an error; 2 a usage error.")
     p.add_argument("--retract", action="store_true",
                    help="Retract each node whose ground is broken, recording the evidence; "
                         "dependents follow by the cascade")

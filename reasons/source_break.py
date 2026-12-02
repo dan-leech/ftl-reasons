@@ -7,35 +7,48 @@ The ground of a node is what it rests on in its source file:
     file    the node's source file, once it was read (the node has a
             source hash or a lines hash)
 
-A ground is broken when the pinned text no longer stands at its lines and
-has not moved, or when the file is gone. The text has moved only when it
-stood exactly once in the file at the pinned commit and stands exactly once
-in the file now, at other lines; where the pinned commit cannot be read, or
-the text is not unique in either version, it is changed. A node with only a
-whole-file hash is reported when the file changed, never broken: any edit
-of the file changes that hash.
+Verdicts on a pinned node whose text no longer stands at its lines:
 
-A source is gone only when the root it resolves against exists and the file
-is absent under it. Where the root itself cannot be resolved (a repository
-not registered, a registered path missing or not a git repository) the
-source is unresolved: reported, never broken.
+    moved     the pinned commit can be read, and git's line mapping from
+              that commit to the file as it is now (the working tree) leaves
+              every pinned line unchanged at other numbers, where the text
+              stands; re-pinned under --retract when the file is as
+              committed at HEAD
+    drifted   the pinned commit cannot be read (no commit, a commit the
+              repository does not hold, a file outside git), and the text
+              stands exactly once elsewhere in the file; reported with the
+              pin it would take, never broken and never re-pinned by itself
+    broken    a pinned line was touched by the mapping, or the text stands
+              nowhere or more than once without a readable commit
+
+A source is resolved only through the store's directory and the registered
+repositories. A root is trusted when it holds at least one of the sources
+the store cites under it. A missing file under a trusted root is gone (a
+break); under an untrusted or missing root every source is unresolved:
+reported, never broken. A node with only a whole-file hash is reported when
+the file changed, never broken: any edit of the file changes that hash.
 
 ``check_sources(retract=True)`` retracts each IN node whose ground is
 broken, with the evidence recorded in metadata ``source_break`` and a
-retraction token (see Network.restore); dependents fall by the normal
-cascade. A move is re-pinned when the file is as committed at HEAD.
-``review_source`` shows the old and new text; with accept it re-pins the
-node and restores it if this module retracted it and nothing retracted it
-since.
+retraction token (see Network.restore); dependents follow by the normal
+cascade. ``review_source`` shows the old and new text; with accept it
+re-pins the node and restores it if this module retracted it and nothing
+retracted it since.
 """
 
 import hashlib
+import re
 import subprocess
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .check_stale import _text_lines, parse_pinned_lines
+from .check_stale import (
+    _text_lines,
+    map_lines_through_hunks,
+    parse_diff_hunks_full,
+    parse_pinned_lines,
+)
 from .network import Network
 
 AWAITING = "awaiting_review"
@@ -47,66 +60,81 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-# --- Where a source is ---
+# --- Where a source is, and which roots are trusted ---
 
 
-def _is_git_root(path: Path) -> bool:
-    return (path / ".git").exists()
+def source_root(
+    source: str,
+    repos: dict[str, Path] | None,
+    db_dir: Path | None,
+    agent: str | None = None,
+) -> tuple[Path | None, Path | None, str]:
+    """The root a source resolves against and the file it names there.
+
+    Only the store's directory and the registered repositories are roots;
+    the current directory is not. Returns (root, path, why), root None (with
+    why) when no root can be named.
+    """
+    repos = repos or {}
+    if agent and agent in repos and (Path(repos[agent]) / source).is_file():
+        return Path(repos[agent]), Path(repos[agent]) / source, ""
+    parts = source.split("/", 1)
+    if len(parts) < 2:
+        if db_dir is None:
+            return None, None, "the store's directory is not known"
+        return db_dir, db_dir / source, ""
+    name, rel = parts
+    if name in repos:
+        root = Path(repos[name])
+        if not root.is_dir():
+            return None, None, f"registered path of repository {name} is missing: {root}"
+        return root, root / rel, ""
+    if db_dir is not None and (db_dir / name).is_dir():
+        return db_dir / name, db_dir / source, ""
+    return None, None, f"repository {name} is not registered"
+
+
+def trusted_roots(network: Network, repos: dict[str, Path] | None,
+                  db_dir: Path | None) -> set[Path]:
+    """Roots that hold at least one of the sources the store cites under them."""
+    trusted: set[Path] = set()
+    for node in network.nodes.values():
+        if not node.source:
+            continue
+        root, path, _ = source_root(node.source, repos, db_dir,
+                                    (node.metadata or {}).get("agent"))
+        if root is not None and root not in trusted and path.is_file():
+            trusted.add(root)
+    return trusted
 
 
 def locate_source(
     source: str,
     repos: dict[str, Path] | None,
     db_dir: Path | None,
-    agent: str | None = None,
+    agent: str | None,
+    trusted: set[Path],
 ) -> tuple[str, Path | None, str]:
-    """Resolve a source as check_stale.resolve_source_path does, and say how.
+    """("found", file, ""), ("gone", root, why) or ("unresolved", None, why).
 
-    Returns (state, path, why): ("found", file, ""), ("gone", root, why)
-    when the root the source resolves against exists and the file is absent
-    under it, or ("unresolved", None, why) when no root can be resolved.
+    Gone only under a trusted root (see trusted_roots); a missing file under
+    any other root is unresolved, as is a source with no root.
     """
-    repos = repos or {}
-    if agent and agent in repos:
-        root = Path(repos[agent])
-        if (root / source).is_file():
-            return "found", root / source, ""
-        if not root.is_dir():
-            return "unresolved", None, f"registered path of repository {agent} is missing: {root}"
-    if db_dir and (db_dir / source).is_file():
-        return "found", db_dir / source, ""
-
-    parts = source.split("/", 1)
-    if len(parts) < 2:
-        if Path(source).is_file():
-            return "found", Path(source), ""
-        if db_dir and db_dir.is_dir():
-            return "gone", db_dir, f"{source} is not in {db_dir}"
-        return "unresolved", None, "the store's directory is not known"
-
-    name, rel = parts
-    if name in repos:
-        root = Path(repos[name])
-        if not root.is_dir():
-            return "unresolved", None, f"registered path of repository {name} is missing: {root}"
-        if not _is_git_root(root):
-            return "unresolved", None, f"registered path of repository {name} is not a git repository: {root}"
-        if (root / rel).is_file():
-            return "found", root / rel, ""
-        return "gone", root, f"{rel} is not in repository {name} ({root})"
-    if db_dir and (db_dir / name).is_dir():
-        return "gone", db_dir, f"{source} is not in {db_dir}"
-    fallback = Path.home() / "git" / name / rel
-    if fallback.is_file():
-        return "found", fallback, ""
-    return "unresolved", None, f"repository {name} is not registered"
+    root, path, why = source_root(source, repos, db_dir, agent)
+    if root is None:
+        return "unresolved", None, why
+    if path.is_file():
+        return "found", path, ""
+    if root in trusted:
+        return "gone", root, f"{path.name} is not in {path.parent}"
+    return "unresolved", None, f"none of the sources cited under {root} is there"
 
 
-# --- Reading files and git, once per file and once per repository ---
+# --- Reading files and git, once per file and once per repository and commit ---
 
 
 class _Reader:
-    """Files read once per run, and git asked once per repository."""
+    """Files read once per run, and git asked once per repository and commit."""
 
     def __init__(self):
         self._bytes: dict[Path, bytes] = {}
@@ -161,29 +189,78 @@ class _Reader:
         return self._heads[root]
 
     @staticmethod
-    def blobs(root: Path, requests: list[str]) -> dict[str, bytes | None]:
-        """Contents of "rev:path" objects, by one git cat-file --batch process."""
-        found: dict[str, bytes | None] = {r: None for r in requests}
-        if not requests:
-            return found
+    def _batch(root: Path, mode: str, requests: list[str]) -> bytes | None:
         try:
-            result = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root),
+            result = subprocess.run(["git", "cat-file", mode], cwd=str(root),
                                     input="".join(r + "\n" for r in requests).encode(),
                                     capture_output=True, timeout=300)
         except (subprocess.TimeoutExpired, OSError):
+            return None
+        return result.stdout
+
+    def commits(self, root: Path, shas: list[str]) -> set[str]:
+        """Those of shas that name a commit the repository holds (one git process)."""
+        shas = sorted(set(shas))
+        out = self._batch(root, "--batch-check", [f"{s}^{{commit}}" for s in shas]) if shas else b""
+        valid = set()
+        for sha, line in zip(shas, (out or b"").decode(errors="replace").splitlines()):
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == "commit":
+                valid.add(sha)
+        return valid
+
+    def blobs(self, root: Path, requests: list[str]) -> dict[str, bytes | None]:
+        """Contents of "rev:path" objects, by one git cat-file --batch process."""
+        found: dict[str, bytes | None] = {r: None for r in requests}
+        out = self._batch(root, "--batch", requests) if requests else None
+        if out is None:
             return found
-        out, pos = result.stdout, 0
+        pos = 0
         for request in requests:
             end = out.find(b"\n", pos)
             if end < 0:
                 break
             header = out[pos:end].split()
             pos = end + 1
-            if len(header) == 3 and header[1] != b"missing":
+            if len(header) == 3 and header[1] not in (b"missing", b"ambiguous"):
                 size = int(header[2])
                 found[request] = out[pos:pos + size] if header[1] == b"blob" else None
                 pos += size + 1
         return found
+
+    @staticmethod
+    def diffs(root: Path, sha: str, rels: list[str]) -> dict[str, list | None] | None:
+        """Hunks of each file between commit sha and the working tree (git diff -U0).
+
+        A file the diff does not list is unchanged ([]); a file added since
+        sha, deleted, or binary has None. None for all when git fails.
+        """
+        result: dict[str, list | None] = {rel: [] for rel in rels}
+        for i in range(0, len(rels), 500):
+            chunk = rels[i:i + 500]
+            try:
+                run = subprocess.run(
+                    ["git", "-c", "core.quotepath=false", "diff", "--no-color",
+                     "--no-ext-diff", "--no-renames", "-U0", sha, "--", *chunk],
+                    cwd=str(root), capture_output=True, timeout=300)
+            except (subprocess.TimeoutExpired, OSError):
+                return None
+            if run.returncode != 0:
+                return None
+            text = run.stdout.decode("utf-8", errors="replace")
+            for section in re.split(r"^diff --git ", text, flags=re.MULTILINE)[1:]:
+                first, _, body = section.partition("\n")
+                # With --no-renames the line is "a/<rel> b/<rel>".
+                rel = first[2:2 + (len(first) - 5) // 2]
+                if rel not in result:
+                    continue
+                header = body.split("\n@@", 1)[0]
+                if ("new file mode" in header or "deleted file mode" in header
+                        or "Binary files" in header):
+                    result[rel] = None
+                else:
+                    result[rel] = parse_diff_hunks_full(body)
+        return result
 
 
 # --- Judging a ground ---
@@ -198,22 +275,24 @@ def _rel(root: Path, path: Path) -> str:
 
 
 def judge_ground(node, located: tuple[str, Path | None, str], reader: _Reader) -> dict:
-    """Judge a node's ground, all but the move rule's look at the pinned commit.
+    """Judge a node's ground, all but the move rule, which judge_pins decides.
 
     Returns {"node_id", "source", "status", ...}, status one of "broken"
-    (with "evidence"), "candidate" (the pinned text stands exactly once at
-    other lines now: judge_move decides), "unresolved" (with "why"),
-    "file_changed", "fresh", or "none" (a source never read).
+    (with "evidence"), "candidate" (the pinned text is not at its lines:
+    judge_pins decides), "unresolved" (with "why"), "file_changed", "fresh",
+    or "none" (a source never read).
     """
     meta = node.metadata or {}
     pinned = parse_pinned_lines(meta.get("pinned_lines"))
     lines_hash = meta.get("pinned_lines_hash") if pinned else None
     verdict = {"node_id": node.id, "source": node.source, "status": "fresh",
                "evidence": []}
+    state, path, why = located
+    if state == "found":
+        verdict["path"] = path
     if not node.source or not (node.source_hash or lines_hash):
         verdict["status"] = "none"
         return verdict
-    state, path, why = located
     if state == "unresolved":
         verdict.update({"status": "unresolved", "why": why})
         return verdict
@@ -225,28 +304,21 @@ def judge_ground(node, located: tuple[str, Path | None, str], reader: _Reader) -
             "old_lines_hash": lines_hash or ""})
         return verdict
 
-    verdict["path"] = path
     lines = reader.lines(path) if lines_hash else None
     if lines is not None:
         start, end = pinned
         width = end - start + 1
         if end <= len(lines) and start in reader.starts(path, lines, width, lines_hash):
+            verdict["pinned_fresh"] = True
             return verdict
-        found = reader.starts(path, lines, width, lines_hash)
-        evidence = {
+        verdict.update({"status": "candidate", "evidence": [{
             "kind": "pinned_text_changed", "source": node.source,
             "lines": f"{start}-{end}", "old_hash": lines_hash,
             "new_hash": _window_hash(lines, start, end) if end <= len(lines) else None,
-            "pinned_sha": meta.get("pinned_sha", ""), "found": len(found),
+            "pinned_sha": meta.get("pinned_sha", ""),
+            "found": len(reader.starts(path, lines, width, lines_hash)),
             "file_lines": len(lines), "note": "",
-        }
-        if len(found) == 1:
-            verdict.update({"status": "candidate", "new_start": found[0],
-                            "evidence": [evidence]})
-            return verdict
-        if found:
-            evidence["note"] = f"the text stands {len(found)} times in the file now"
-        verdict.update({"status": "broken", "evidence": [evidence]})
+        }]})
         return verdict
 
     current = hashlib.sha256(reader.data(path)).hexdigest()
@@ -256,58 +328,80 @@ def judge_ground(node, located: tuple[str, Path | None, str], reader: _Reader) -
     return verdict
 
 
-def judge_moves(candidates: list[dict], network: Network, reader: _Reader) -> None:
-    """Decide moved or changed for each candidate, by the file at its pinned commit.
+def judge_pins(candidates: list[dict], reader: _Reader) -> None:
+    """Decide moved, drifted or broken for each candidate (see the module docstring).
 
-    Moved only when the pinned text stood exactly once in the file at the
-    pinned commit (and, by being a candidate, stands exactly once now, at
-    other lines). Reads the old files with one git process per repository.
-    Updates each verdict in place: status "moved" (with "old_lines",
-    "new_lines", "path", "committed") or "broken".
+    Git is asked once per repository for the commits, once per repository
+    and pinned commit for the diff, and once per repository for HEAD's
+    files. Updates each verdict in place.
     """
     by_root: dict[Path | None, list[dict]] = {}
     for v in candidates:
         by_root.setdefault(reader.root(v["path"].parent), []).append(v)
     for root, group in by_root.items():
-        requests = []
+        mapping: dict[tuple[str, str], list | None] = {}
+        head_blobs: dict[str, bytes | None] = {}
         if root is not None:
             for v in group:
+                v["_rel"] = _rel(root, v["path"])
+            valid = reader.commits(root, [v["evidence"][0]["pinned_sha"] for v in group
+                                          if v["evidence"][0]["pinned_sha"]])
+            by_sha: dict[str, set[str]] = {}
+            for v in group:
                 sha = v["evidence"][0]["pinned_sha"]
-                rel = _rel(root, v["path"])
-                v["_old"] = f"{sha}:{rel}" if sha else None
-                v["_head"] = f"HEAD:{rel}"
-                requests += [r for r in (v["_old"], v["_head"]) if r]
-        blobs = reader.blobs(root, sorted(set(requests))) if root is not None else {}
+                if sha in valid:
+                    by_sha.setdefault(sha, set()).add(v["_rel"])
+            for sha, rels in sorted(by_sha.items()):
+                hunks = reader.diffs(root, sha, sorted(rels))
+                for rel in rels:
+                    mapping[(sha, rel)] = hunks[rel] if hunks is not None else "unread"
+            head_blobs = reader.blobs(root, sorted({f"HEAD:{v['_rel']}" for v in group}))
+        head = reader.head(root)
         for v in group:
-            evidence = v["evidence"][0]
-            old = blobs.get(v.pop("_old", None) or "")
-            head = blobs.get(v.pop("_head", None) or "")
-            old_lines = _text_lines(old) if old is not None else None
-            start, end = (int(x) for x in evidence["lines"].split("-"))
-            width = end - start + 1
-            if old_lines is None:
-                why = ("no pinned commit" if not evidence["pinned_sha"]
-                       else f"the pinned commit {evidence['pinned_sha'][:12]} cannot be read")
-                evidence["note"] = f"the text stands once at other lines, but {why}"
-                v["status"] = "broken"
-                continue
-            count = len(reader.index_of(old_lines, width).get(evidence["old_hash"], []))
-            if count != 1:
-                evidence["note"] = (f"the text stands once at other lines now, but "
-                                    f"{count} times at the pinned commit")
-                v["status"] = "broken"
-                continue
-            new_start = v.pop("new_start")
-            v.update({
-                "status": "moved", "old_lines": evidence["lines"],
-                "new_lines": f"{new_start}-{new_start + width - 1}",
-                "lines_hash": evidence["old_hash"],
-                "committed": head is not None and head == reader.data(v["path"]),
-                "head": reader.head(root),
-            })
-            v["evidence"] = []
-        for v in group:
-            v.pop("new_start", None)
+            _decide(v, root, mapping, head_blobs, head, reader)
+            v.pop("_rel", None)
+
+
+def _decide(v, root, mapping, head_blobs, head, reader) -> None:
+    evidence = v["evidence"][0]
+    path = v["path"]
+    lines = reader.lines(path)
+    start, end = (int(x) for x in evidence["lines"].split("-"))
+    width, lines_hash, sha = end - start + 1, evidence["old_hash"], evidence["pinned_sha"]
+    committed = (root is not None
+                 and head_blobs.get(f"HEAD:{v.get('_rel')}") == reader.data(path))
+    key = (sha, v.get("_rel"))
+    if key in mapping and mapping[key] != "unread":
+        hunks = mapping[key]
+        mapped = None if hunks is None else map_lines_through_hunks(hunks, start, end)
+        if mapped is None:
+            evidence["note"] = f"lines changed since {sha[:12]}"
+            v["status"] = "broken"
+            return
+        if mapped[1] <= len(lines) and _window_hash(lines, *mapped) == lines_hash:
+            v.update({"status": "moved", "old_lines": evidence["lines"],
+                      "new_lines": f"{mapped[0]}-{mapped[1]}", "lines_hash": lines_hash,
+                      "committed": committed, "head": head, "evidence": []})
+            return
+        why = f"the pinned lines do not number the file at {sha[:12]}"
+    elif root is None:
+        why = "the file is not in a git repository"
+    elif not sha:
+        why = "the pin has no commit"
+    else:
+        why = f"the pinned commit {sha[:12]} cannot be read"
+    found = reader.starts(path, lines, width, lines_hash)
+    if len(found) == 1:
+        new = f"{found[0]}-{found[0] + width - 1}"
+        v.update({"status": "drifted", "old_lines": evidence["lines"], "new_lines": new,
+                  "why": why, "evidence": [],
+                  "pin": {"node_id": v["node_id"], "pinned_lines": new,
+                          "pinned_lines_hash": lines_hash,
+                          "pinned_sha": head if committed else ""}})
+        return
+    evidence["note"] = (f"{why}, and the text stands {len(found)} times in the file"
+                        if found else f"{why}, and the text stands nowhere in the file")
+    v["status"] = "broken"
 
 
 def describe(evidence: dict) -> str:
@@ -352,7 +446,7 @@ def break_ground(network: Network, verdict: dict, commit_seen: str = "") -> list
 
 
 def repin_moved(network: Network, verdict: dict) -> dict:
-    """Move a node's pin to the lines its text stands at now, at HEAD; log it."""
+    """Move a node's pin to the lines git maps it to, at HEAD; log it."""
     node = network.nodes[verdict["node_id"]]
     node.metadata["pinned_lines"] = verdict["new_lines"]
     node.metadata["pinned_lines_hash"] = verdict["lines_hash"]
@@ -364,9 +458,55 @@ def repin_moved(network: Network, verdict: dict) -> dict:
             "pinned_lines_hash": verdict["lines_hash"], "pinned_sha": verdict["head"]}
 
 
+def _advance_fresh_pins(network: Network, fresh: list[dict], reader: _Reader) -> int:
+    """Set the commit of fresh pins to HEAD where the file is as committed there.
+
+    The pinned text stands at its lines and HEAD holds the file as it is, so
+    HEAD holds the pin; the next line mapping then spans only the changes
+    since this check, not every commit since the pin was taken (over many
+    commits git's mapping can match an old line to a later copy). One git
+    process per repository. Returns how many pins advanced.
+    """
+    by_root: dict[Path, list[dict]] = {}
+    for v in fresh:
+        root = reader.root(v["_path"].parent)
+        if root is not None:
+            by_root.setdefault(root, []).append(v)
+    advanced = 0
+    for root, group in by_root.items():
+        head = reader.head(root)
+        if not head:
+            continue
+        rels = {v["node_id"]: _rel(root, v["_path"]) for v in group}
+        blobs = reader.blobs(root, sorted({f"HEAD:{r}" for r in rels.values()}))
+        for v in group:
+            meta = network.nodes[v["node_id"]].metadata
+            if (meta.get("pinned_sha") != head
+                    and blobs.get(f"HEAD:{rels[v['node_id']]}") == reader.data(v["_path"])):
+                meta["pinned_sha"] = head
+                meta.pop("pinned_sha_unverified", None)
+                advanced += 1
+    return advanced
+
+
 def _in_repo(node, name: str) -> bool:
     agent = (node.metadata or {}).get("agent")
     return agent == name or node.source.split("/", 1)[0] == name
+
+
+def judge_nodes(network: Network, ids: list[str], repos: dict[str, Path] | None,
+                db_dir: Path | None, reader: _Reader) -> list[dict]:
+    """Verdicts for the given nodes, whatever their truth value, in the given order."""
+    trusted = trusted_roots(network, repos, db_dir)
+    verdicts = []
+    for nid in ids:
+        node = network.nodes[nid]
+        located = (locate_source(node.source, repos, db_dir,
+                                 (node.metadata or {}).get("agent"), trusted)
+                   if node.source else ("unresolved", None, "the node has no source"))
+        verdicts.append(judge_ground(node, located, reader))
+    judge_pins([v for v in verdicts if v["status"] == "candidate"], reader)
+    return verdicts
 
 
 def check_sources(
@@ -384,9 +524,11 @@ def check_sources(
         repo: judge only nodes whose source lies in this registered repository
             (its first path component, or the node's agent)
 
-    Returns {"broken", "moved", "unresolved", "file_changed": list[dict],
-             "checked": int, "repinned": list[dict], "went_out": list[str],
-             "went_in": list[str]}, each list in node id order.
+    Returns {"broken", "moved", "drifted", "unresolved", "file_changed":
+             list[dict], "checked": int, "repinned": list[dict], "advanced":
+             int, "went_out": list[str], "went_in": list[str]}, each list in
+    node id order. With retract, a fresh pin whose file is as committed has
+    its commit advanced to HEAD ("advanced"; see _advance_fresh_pins).
     """
     if repos is None and network.repos:
         repos = {k: Path(v) for k, v in network.repos.items()}
@@ -394,35 +536,33 @@ def check_sources(
     ids = [nid for nid in ids if network.nodes[nid].truth_value == "IN"
            and (repo is None or _in_repo(network.nodes[nid], repo))]
     reader = _Reader()
-    result = {"broken": [], "moved": [], "unresolved": [], "file_changed": [],
-              "checked": 0, "repinned": [], "went_out": [], "went_in": []}
-
-    verdicts = []
-    for nid in ids:
-        node = network.nodes[nid]
-        if not node.source:
-            continue
-        agent = (node.metadata or {}).get("agent")
-        verdict = judge_ground(node, locate_source(node.source, repos, db_dir, agent), reader)
-        if verdict["status"] != "none":
-            verdicts.append(verdict)
-    judge_moves([v for v in verdicts if v["status"] == "candidate"], network, reader)
+    result = {"broken": [], "moved": [], "drifted": [], "unresolved": [],
+              "file_changed": [], "checked": 0, "repinned": [], "advanced": 0,
+              "went_out": [], "went_in": []}
+    verdicts = [v for v in judge_nodes(network, ids, repos, db_dir, reader)
+                if v["status"] != "none"]
 
     before = {nid: n.truth_value for nid, n in network.nodes.items()}
     for verdict in verdicts:
         result["checked"] += 1
         status = verdict["status"]
         path = verdict.pop("path", None)
-        if status == "broken":
-            result["broken"].append(verdict)
+        verdict["_path"] = path
+        if status in ("broken", "drifted", "unresolved", "file_changed"):
+            result[status].append(verdict)
         elif status == "moved":
             result["moved"].append(verdict)
             if retract and verdict["committed"] and verdict["head"]:
                 result["repinned"].append(repin_moved(network, verdict))
-        elif status in ("unresolved", "file_changed"):
-            result[status].append(verdict)
         if status == "broken" and retract:
-            break_ground(network, verdict, reader.head(reader.root(path.parent)))
+            root = reader.root(path.parent) if path is not None else None
+            break_ground(network, verdict, reader.head(root))
+    if retract:
+        result["advanced"] = _advance_fresh_pins(
+            network, [v for v in verdicts if v.get("pinned_fresh")], reader)
+    for verdict in verdicts:
+        verdict.pop("pinned_fresh", None)
+        verdict.pop("_path", None)
     for verdict in result["moved"]:
         verdict.pop("lines_hash", None)
     after = {nid: n.truth_value for nid, n in network.nodes.items()}
@@ -527,19 +667,26 @@ def review_source(
     meta = node.metadata
     record = meta.get("source_break")
     reader = _Reader()
-    state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"))
+    trusted = trusted_roots(network, repos, db_dir)
+    state, path, where = (locate_source(node.source, repos, db_dir, meta.get("agent"), trusted)
                           if node.source else ("unresolved", None, "the node has no source"))
     if state != "found":
         path = None
     pinned = parse_pinned_lines(meta.get("pinned_lines"))
     lines_hash = meta.get("pinned_lines_hash") if pinned else None
+    current = reader.lines(path) if path is not None else None
 
     old_text, old_why = None, ""
-    if pinned and lines_hash and path is not None:
-        old_text, old_why = old_pinned_text(reader, path, meta.get("pinned_sha", ""),
-                                            *pinned, lines_hash)
-    target = lines or (pinned if old_text is not None else None)
-    current = reader.lines(path) if path is not None else None
+    drift = None
+    if pinned and lines_hash and current is not None:
+        [verdict] = judge_nodes(network, [node_id], repos, db_dir, reader)
+        if verdict["status"] == "drifted":
+            drift = parse_pinned_lines(verdict["new_lines"])
+            old_text = b"\n".join(current[drift[0] - 1:drift[1]]).decode("utf-8")
+        else:
+            old_text, old_why = old_pinned_text(reader, path, meta.get("pinned_sha", ""),
+                                                *pinned, lines_hash)
+    target = lines or drift or (pinned if old_text is not None else None)
     new_text = None
     if target and current is not None and target[1] <= len(current):
         new_text = b"\n".join(current[target[0] - 1:target[1]]).decode("utf-8")
