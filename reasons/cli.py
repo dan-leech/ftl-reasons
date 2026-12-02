@@ -36,7 +36,7 @@ def _warn_multi_premise(premise_count, any_mode):
     """Print a tip when an SL has 3+ premises and --any was not used."""
     if premise_count >= 3 and not any_mode:
         print(f"  Tip: This SL requires ALL {premise_count} premises to be IN. If any single")
-        print(f"  premise is sufficient, use --any to create separate justifications.")
+        print("  premise is sufficient, use --any to create separate justifications.")
 
 
 def cmd_add(args):
@@ -132,7 +132,7 @@ def _print_restoration_hints(hints):
         print(f"  Note: {hint['node_id']} went OUT because its justification required ALL of")
         print(f"    {hint['all_premises']}")
         print(f"    Surviving premises still IN: {surviving}")
-        print(f"    If any single premise is sufficient, restore with:")
+        print("    If any single premise is sufficient, restore with:")
         print(f"      reasons add-justification {hint['node_id']} --sl {surviving} --any")
 
 
@@ -1853,7 +1853,7 @@ def cmd_propose_retract(args):
     impact = result.get("impact", {})
     affected = impact.get("total_affected", 0)
     print(f"  Target: {result['target_id']}")
-    print(f"  Action: retract")
+    print("  Action: retract")
     print(f"  Impact: {affected} node(s) affected")
     if result.get("staled"):
         print(f"  Staled: {', '.join(result['staled'])}")
@@ -1881,7 +1881,7 @@ def cmd_propose_supersede(args):
     impact = result.get("impact", {})
     affected = impact.get("total_affected", 0)
     print(f"  Target: {result['target_id']} → {result['new_id']}")
-    print(f"  Action: supersede")
+    print("  Action: supersede")
     print(f"  Impact: {affected} node(s) affected")
     if result.get("staled"):
         print(f"  Staled: {', '.join(result['staled'])}")
@@ -1910,7 +1910,7 @@ def cmd_propose_add(args):
 
     print(f"Created proposal: {result['proposal_id']}")
     print(f"  Node: {result['node_id']}")
-    print(f"  Action: add")
+    print("  Action: add")
     if result.get("staled"):
         print(f"  Staled: {', '.join(result['staled'])}")
 
@@ -1932,7 +1932,7 @@ def cmd_propose_nogood(args):
 
     print(f"Created proposal: {result['proposal_id']}")
     print(f"  Nodes: {', '.join(result['node_ids'])}")
-    print(f"  Action: nogood")
+    print("  Action: nogood")
     if result.get("staled"):
         print(f"  Staled: {', '.join(result['staled'])}")
 
@@ -2565,8 +2565,6 @@ def cmd_review_beliefs(args):
         return
 
     invalid = [r for r in reviews if not r.get("valid", True)]
-    insufficient = [r for r in reviews if not r.get("sufficient", True)]
-    unnecessary = [r for r in reviews if not r.get("necessary", True)]
 
     for r in reviews:
         flags = []
@@ -2790,8 +2788,6 @@ def cmd_review_premises(args):
         return
 
     inaccurate = [r for r in reviews if not r.get("accurate", True)]
-    overgeneralized = [r for r in reviews
-                       if r.get("accurate", True) and not r.get("well_scoped", True)]
 
     for r in reviews:
         flags = []
