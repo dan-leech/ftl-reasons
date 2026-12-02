@@ -981,7 +981,7 @@ class TestManifestContainment:
     def test_case_variant_of_a_page_is_ignored(self, tmp_path):
         out = tmp_path / "wiki"
         out.mkdir()
-        page = self._build(out)
+        self._build(out)
         content = (out / "alpha.md").read_bytes()
         _manifest_with(out, {"ALPHA.md": content, "alpha.md": content})
         self._build(out)
