@@ -359,7 +359,7 @@ class _Record:
         if _file_identity(path) != self.file:
             raise moved
         try:
-            return _read_sqlite_level(path, as_store=True)
+            level = _read_sqlite_level(path, as_store=True)
         except Exception:
             # Another worker of the run can move the file between the check
             # above and the read; the read then fails with an I/O error.
@@ -367,6 +367,15 @@ class _Record:
             if _file_identity(path) != self.file:
                 raise moved from None
             raise
+        # A read that succeeded may have opened another file, put at the path
+        # after the check above: its level is used only if the path holds the
+        # run's file now as well. A file put there later meets the next
+        # call's check. Not seen: another file there only while the read
+        # opened it, the run's file back by now (two replacements within one
+        # read); sqlite3 does not tell which file it opened.
+        if _file_identity(path) != self.file:
+            raise moved
+        return level
 
 
 _record = contextvars.ContextVar("reasons_store_in_use", default=None)

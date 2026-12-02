@@ -1838,6 +1838,44 @@ class TestStoreGoneDuringARun:
         assert code == REFUSED_EXIT, err[-300:]
         assert len(calls) == 1
 
+    def test_store_replaced_between_the_check_and_the_read(
+            self, run_store, tmp_path, transport, cwd, monkeypatch):
+        # The first call sets the store's level to refuse. The next call's
+        # read finds the store's own file at the path, and the path is then
+        # replaced by a copy without a level just before the read opens it.
+        # The level the read finds is not the store's: no call is sent.
+        from reasons import model_calls
+        other = tmp_path / "other.db"
+        shutil.copyfile(run_store, other)  # the same store, without a level
+        written, armed, swapped = [], [], []
+
+        class Sqlite3:
+            """sqlite3 as model_calls sees it; once armed, the next connect
+            to the store replaces the file at its path first."""
+
+            def __getattr__(self, name):
+                return getattr(sqlite3, name)
+
+            def connect(self, path, *args, **kwargs):
+                if armed and path == run_store:
+                    armed.clear()
+                    os.replace(other, run_store)
+                    swapped.append(True)
+                return sqlite3.connect(path, *args, **kwargs)
+
+        def refuse_then_arm():
+            written.append(model_calls.write_sqlite_key(run_store, "refuse"))
+            armed.append(True)
+
+        monkeypatch.setattr(model_calls, "sqlite3", Sqlite3())
+        code, calls, err = self.run_with(
+            ["review-beliefs"], run_store, transport, refuse_then_arm)
+        assert written == [True]  # the level is in the store's main file
+        assert swapped == [True]
+        assert code == REFUSED_EXIT, err[-300:]
+        assert len(calls) == 1
+        assert "no longer" in err
+
     def test_overwritten_in_place_the_file_at_the_path_is_obeyed(
             self, run_store, tmp_path, transport, cwd):
         # A copy written over the store file, in place, cannot be told from
