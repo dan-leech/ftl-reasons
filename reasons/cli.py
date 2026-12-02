@@ -1450,7 +1450,8 @@ def cmd_record_quotes(args):
     except (KeyError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    print(f"  RECORDED  {args.node_id}  {len(result['quotations_seen'])} quotation(s) found")
+    how = "as given" if quotes is not None else "found now"
+    print(f"  RECORDED  {args.node_id}  {len(result['quotations_seen'])} quotation(s), {how}")
     for quote in result["never_found"]:
         print(f'  never found, so never breaks the node: "{quote}"')
     print(f"  data:   {_record_command(args.node_id, result['quotations_seen'])}")
