@@ -1487,12 +1487,23 @@ def cmd_search(args):
     limit = getattr(args, "limit", None)
     offset = getattr(args, "offset", 0)
     regex = getattr(args, "regex", False)
+    out_hidden: list[str] = []
     result = api.search(args.query, visible_to=_parse_visible_to(args), format=fmt,
                         include_out=include_out, sort=sort, namespace=namespace,
                         tag=_parse_tag_filters(args),
                         limit=limit, offset=offset, regex=regex,
+                        out_hidden=out_hidden,
                         **_backend_kwargs(args))
     print(result)
+    _print_out_hidden(out_hidden)
+
+
+def _print_out_hidden(out_hidden):
+    """Say on stderr how many matching OUT nodes were left out (stdout unchanged)."""
+    n = len(set(out_hidden))
+    if n:
+        verb = "node is" if n == 1 else "nodes are"
+        print(f"{n} matching {verb} OUT; add --show-out", file=sys.stderr)
 
 
 def cmd_embed(args):
@@ -1582,10 +1593,13 @@ def cmd_similar(args):
 def cmd_lookup(args):
     include_out = getattr(args, "show_out", False)
     fmt = getattr(args, "format", "full")
+    out_hidden: list[str] = []
     result = api.lookup(args.query, visible_to=_parse_visible_to(args),
                         include_out=include_out, format=fmt,
+                        out_hidden=out_hidden,
                         **_backend_kwargs(args))
     print(result)
+    _print_out_hidden(out_hidden)
 
 
 def cmd_search_sources(args):
@@ -3989,7 +4003,9 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="Maximum number of matched results")
     p.add_argument("--offset", type=int, default=0, help="Number of matched results to skip")
     p.add_argument("--visible-to", metavar="TAG,TAG", help="Only show nodes whose access_tags are a subset of these tags")
-    p.add_argument("--show-out", action="store_true", help="Include OUT (retracted) beliefs in results")
+    p.add_argument("--show-out", action="store_true",
+                   help="Include OUT (retracted) beliefs in results (without it, "
+                        "stderr says how many matching beliefs are OUT)")
     p.add_argument("--regex", action="store_true", help="Treat query as a regex pattern (experimental, may be slow)")
     p.add_argument("--topic", action="append", metavar="TOPIC", help="Filter by topic tag (can repeat)")
     p.add_argument("--workflow-status", action="append", metavar="STATUS", help="Filter by workflow status tag (can repeat)")
@@ -4045,7 +4061,9 @@ def main():
     p.add_argument("--format", choices=["full", "names-only"], default="full",
                    help="Output format (default: full)")
     p.add_argument("--visible-to", metavar="TAG,TAG", help="Only show nodes whose access_tags are a subset of these tags")
-    p.add_argument("--show-out", action="store_true", help="Include OUT (retracted) beliefs in results")
+    p.add_argument("--show-out", action="store_true",
+                   help="Include OUT (retracted) beliefs in results (without it, "
+                        "stderr says how many matching beliefs are OUT)")
 
     # ask
     p = sub.add_parser("ask", help="Ask a question about beliefs (FTS5 search + LLM synthesis)")

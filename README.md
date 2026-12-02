@@ -193,7 +193,8 @@ reasons list --challenged
 | `reasons hash-sources` | Backfill source hashes for unhashed nodes (`--force` to re-hash all) |
 | `reasons propagate` | Recompute all truth values |
 | `reasons log` | Show propagation audit trail |
-| `reasons search QUERY` | Search nodes by text or ID (case-insensitive) |
+| `reasons search QUERY` | Search nodes by text or ID (case-insensitive); OUT nodes are left out unless `--show-out`, and stderr says how many matched |
+| `reasons lookup QUERY` | Keyword lookup; nodes whose ID the query names (the ID, or a run of its hyphen- or colon-separated parts) come first; OUT nodes as for `search` |
 | `reasons embed` | Compute embedding vectors for nodes with none or a changed text (`--url`, `--model`, `--force`, `--check`, `--status`, `--visible-to`) |
 | `reasons similar QUERY` | List nodes nearest in meaning to a query, with scores (`--top N`, `--show-out`, `--format`) |
 | `reasons list` | List with filters (`--status`, `--premises`, `--has-dependents`, `--challenged`) |
