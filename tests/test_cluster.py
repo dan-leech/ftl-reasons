@@ -8,7 +8,7 @@ import pytest
 
 try:
     from reasons.cluster import (
-        cluster_beliefs, list_clusters, ClusterCache, _require_cluster_deps,
+        cluster_beliefs, list_clusters, ClusterCache,
         _auto_k, HAS_CLUSTER_DEPS,
     )
 except ImportError:

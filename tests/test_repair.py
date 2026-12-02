@@ -3,9 +3,8 @@
 import json
 import sys
 from io import StringIO
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
-import pytest
 
 from reasons.repair import (
     parse_extract_response,

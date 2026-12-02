@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from reasons import api, Nogood
+from reasons import api
 from reasons.network import Network
 from reasons.storage import Storage
 

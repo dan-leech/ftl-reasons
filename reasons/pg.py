@@ -14,7 +14,6 @@ from itertools import combinations
 
 try:
     import psycopg
-    from psycopg.rows import dict_row
 except ImportError:
     psycopg = None  # type: ignore[assignment]
 
@@ -2123,14 +2122,11 @@ class PgApi:
         return {"culprits": culprits}
 
     def explain_node(self, node_id, visible_to=None):
-        pid = self.domain_id
-
         with self.conn.cursor() as cur:
             steps = self._explain_recursive(cur, node_id, visible_to, set())
         return {"steps": steps}
 
     def trace_assumptions(self, node_id, visible_to=None):
-        pid = self.domain_id
         premises = []
         visited = set()
 

@@ -547,7 +547,7 @@ def ask(question, db_path="reasons.db", timeout=300, no_synth=False, format=None
             return response.strip()
 
         if iteration == max_iters - 1:
-            print(f"Synthesizing (final)...", file=sys.stderr)
+            print("Synthesizing (final)...", file=sys.stderr)
             ctx = _full_context()
             prompt = build_final_prompt(question, ctx, tool_history, natural=natural)
             try:

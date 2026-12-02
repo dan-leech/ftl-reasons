@@ -4705,7 +4705,6 @@ def list_negative(
         return _pg_dispatch(pg_conninfo, domain_id, "list_negative",
                             visible_to=visible_to, model=model,
                             skip_llm=skip_llm)
-    from . import ask
 
     with _with_network(db_path) as net:
         in_nodes = []

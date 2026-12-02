@@ -672,7 +672,7 @@ class TestAskNatural:
 
         with patch("reasons.ask.invoke_model",
                     return_value="Natural answer.") as mock_llm:
-            result = ask("propagation", db_path=db_path, simple=True, natural=True)
+            ask("propagation", db_path=db_path, simple=True, natural=True)
         prompt = mock_llm.call_args[0][0]
         assert "**Status:**" not in prompt
         assert "### " not in prompt
@@ -705,7 +705,7 @@ class TestAskNatural:
 
         with patch("reasons.ask.invoke_model",
                     return_value="Answer from full mode.") as mock_llm:
-            result = ask("alpha", db_path=db_path, natural=True)
+            ask("alpha", db_path=db_path, natural=True)
         prompt = mock_llm.call_args[0][0]
         assert "**Status:**" not in prompt
         assert "### " not in prompt
@@ -742,7 +742,7 @@ class TestAskWithSources:
 
         with patch("reasons.ask.invoke_model",
                     return_value="Answer with sources.") as mock_llm:
-            result = ask("Summit", db_path=db_path, simple=True,
+            ask("Summit", db_path=db_path, simple=True,
                          sources_db=sources_db)
         prompt = mock_llm.call_args[0][0]
         assert "Source Documents" in prompt
@@ -753,7 +753,7 @@ class TestAskWithSources:
         run_cli("init", db_path=db_path)
 
         with patch("reasons.ask.invoke_model",
-                    return_value="Answer from sources only.") as mock_llm:
+                    return_value="Answer from sources only."):
             result = ask("Summit", db_path=db_path, simple=True,
                          sources_db=sources_db)
         assert result == "Answer from sources only."
@@ -834,6 +834,6 @@ class TestAskDual:
                 return "Merged answer."
 
         with patch("reasons.ask.invoke_model", side_effect=mock_invoke):
-            result = ask("alpha", db_path=db_path, simple=True, dual=True,
+            ask("alpha", db_path=db_path, simple=True, dual=True,
                          sources_db=sources_db, natural=True)
         assert calls[0] == 3
