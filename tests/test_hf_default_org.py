@@ -2,7 +2,7 @@
 
 import json
 from io import BytesIO
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
 import pytest
@@ -212,7 +212,7 @@ class TestPullCommand:
 
 class TestCLIDispatch:
     def test_pull_dispatches(self):
-        from reasons.cli import cmd_pull, cmd_import_hf
+        from reasons.cli import cmd_pull
         # cmd_pull delegates to cmd_import_hf — verify it's callable
         assert callable(cmd_pull)
 
@@ -223,11 +223,10 @@ class TestCLIDispatch:
     def test_commands_registered(self):
         """pull and publish are in the CLI dispatch table."""
         import argparse
-        from reasons.cli import main
         # Just verify the subparser accepts the commands
         from reasons import cli
         parser = argparse.ArgumentParser()
-        sub = parser.add_subparsers(dest="command")
+        parser.add_subparsers(dest="command")
         # Smoke test: the commands exist by checking the dispatch dict
         # We access it indirectly by verifying the module defines the handlers
         assert hasattr(cli, "cmd_pull")

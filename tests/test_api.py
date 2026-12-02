@@ -890,7 +890,7 @@ class TestListNegative:
     def test_issue_false_positive_excluded(self, db_path):
         api.add_node("jira-ref", "The child issue was closed last sprint", db_path=db_path)
         api.add_node("real-neg", "There is a known issue in the auth module", db_path=db_path)
-        with patch("reasons.llm.invoke_model", return_value='["real-neg"]') as mock_llm:
+        with patch("reasons.llm.invoke_model", return_value='["real-neg"]'):
             result = api.list_negative(db_path=db_path)
             assert result["candidates"] == 1
             assert result["negative"][0]["id"] == "real-neg"
@@ -1456,7 +1456,7 @@ class TestProposeAddition:
         assert snapshot["source_url"] == "https://example.com"
 
     def test_different_actions_independent(self, db_path):
-        r1 = api.propose_retraction("a", db_path=db_path)
+        api.propose_retraction("a", db_path=db_path)
         r2 = api.propose_addition("new-belief", "new", db_path=db_path)
         assert r2["staled"] == []
         result = api.list_proposals(db_path=db_path)

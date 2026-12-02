@@ -93,7 +93,7 @@ def test_external_modification_invalidates_cache():
         time.sleep(0.05)
         os.utime(db, None)
 
-        with _with_network(db) as net:
+        with _with_network(db):
             pass
 
         assert _network_cache[db][0] != cached_mtime

@@ -1,9 +1,7 @@
 """Tests for check-stale."""
 
 import hashlib
-from pathlib import Path
 
-import pytest
 
 from reasons.network import Network
 from reasons.check_stale import check_stale, hash_file, hash_sources, resolve_source_path

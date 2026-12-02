@@ -10,7 +10,6 @@ from reasons.contradictions import (
     format_beliefs_for_contradiction_check,
     parse_contradiction_response,
     detect_contradictions,
-    CONTRADICTION_BATCH_SIZE,
 )
 from reasons import api
 from reasons.cli import main

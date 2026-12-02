@@ -16,13 +16,12 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
 
 from reasons import api
 from reasons.metadata import build_meta, SCHEMA_VERSION, _get_generator
 from reasons.network import Network
 from reasons.export_markdown import export_markdown
-from reasons.import_beliefs import strip_frontmatter, import_into_network
+from reasons.import_beliefs import strip_frontmatter
 from reasons.storage import Storage
 
 

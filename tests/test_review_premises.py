@@ -252,7 +252,5 @@ class TestCliDispatch:
         assert hasattr(cli, "cmd_review_premises")
 
     def test_dispatch_table(self):
-        from reasons.cli import main
-        import argparse
         from reasons import cli
         assert callable(cli.cmd_review_premises)

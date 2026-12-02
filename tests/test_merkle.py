@@ -2,14 +2,9 @@
 
 import hashlib
 
-import pytest
 from reasons import api
 from reasons.merkle import (
     compute_text_hash,
-    compute_merkle_hash,
-    compute_content_hash,
-    verify_all,
-    backfill_hashes,
 )
 
 
@@ -39,12 +34,8 @@ def test_content_hash_incorporates_antecedents(tmp_path):
     api.add_node("p2", "P2 text", db_path=str(db))
     api.add_node("d1", "D1 text", sl="p1,p2", db_path=str(db))
 
-    d1 = api.show_node("d1", db_path=str(db))
-    original_hash = d1["justifications"][0]["content_hash"]
-
     # Simulate unauthorized text mutation via Storage layer
     from reasons.storage import Storage
-    from reasons.merkle import compute_text_hash
     store = Storage(str(db))
     net = store.load()
     net.nodes["p1"].text = "P1 CHANGED"
@@ -72,7 +63,6 @@ def test_merkle_transitive(tmp_path):
 
     # Simulate unauthorized text mutation via Storage layer
     from reasons.storage import Storage
-    from reasons.merkle import compute_text_hash
     store = Storage(str(db))
     net = store.load()
     net.nodes["c"].text = "C CHANGED"
@@ -123,7 +113,6 @@ def test_verify_chain_mutation(tmp_path):
 
     # Simulate text mutation with updated text_hash (e.g. direct SQL)
     from reasons.storage import Storage
-    from reasons.merkle import compute_text_hash
     store = Storage(str(db))
     net = store.load()
     net.nodes["p1"].text = "P1 CHANGED"

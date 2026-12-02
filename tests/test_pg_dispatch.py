@@ -32,7 +32,7 @@ class TestPgDispatch:
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)
-            result = _pg_dispatch("postgresql://...", "proj-1", "show_node", node_id="a")
+            _pg_dispatch("postgresql://...", "proj-1", "show_node", node_id="a")
         mock_pg.show_node.assert_called_once_with(node_id="a")
 
 
@@ -301,7 +301,7 @@ class TestImportAgentDispatch:
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)
-            result = import_agent("remote", str(json_file),
+            import_agent("remote", str(json_file),
                                   pg_conninfo="postgresql://...", domain_id="test")
         mock_pg.import_agent.assert_called_once()
         call_kwargs = mock_pg.import_agent.call_args[1]
@@ -434,7 +434,7 @@ class TestLookupDispatch:
         with patch("reasons.pg.PgApi") as MockPgApi:
             MockPgApi.return_value.__enter__ = MagicMock(return_value=mock_pg)
             MockPgApi.return_value.__exit__ = MagicMock(return_value=False)
-            result = lookup("secret", visible_to=["admin"],
+            lookup("secret", visible_to=["admin"],
                             pg_conninfo="postgresql://...", domain_id="test")
         mock_pg.lookup.assert_called_once_with(query="secret", visible_to=["admin"],
                                                   include_out=False)

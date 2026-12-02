@@ -3,7 +3,7 @@
 import json
 import sys
 from io import StringIO
-from unittest.mock import patch, call
+from unittest.mock import patch
 
 import pytest
 
@@ -11,7 +11,6 @@ from reasons.review import (
     format_belief_for_review,
     parse_review_response,
     review_beliefs,
-    REVIEW_BATCH_SIZE,
 )
 from reasons import api
 from reasons.cli import main
@@ -288,7 +287,7 @@ class TestReviewBeliefs:
         mock_result = type("R", (), {"returncode": 0, "stdout": mock_response, "stderr": ""})()
         with patch("reasons.llm.shutil.which", return_value="/usr/bin/claude"), \
              patch("reasons.llm.subprocess.run", return_value=mock_result) as mock_run:
-            results = review_beliefs(nodes, batch_size=1)
+            review_beliefs(nodes, batch_size=1)
         # 2 derived IN beliefs (derived-ab, derived-deep) = 2 batches
         assert mock_run.call_count == 2
 
@@ -559,7 +558,6 @@ class TestCmdReviewBeliefs:
 
     def test_partial_report_on_batch(self, db_path, tmp_path):
         """on_batch callback writes partial report after each batch."""
-        report_dir = str(tmp_path / "reports")
         batch_results = []
 
         def capture_on_batch(results):
