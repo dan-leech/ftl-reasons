@@ -4182,19 +4182,25 @@ def build_wiki(
 ) -> dict:
     """Export beliefs as interlinked markdown wiki pages grouped by topic or cluster.
 
-    Returns: {"output_dir": str, "pages": int, "total_nodes": int}
+    Pages an earlier build wrote into output_dir and this build does not
+    write are removed; other files in output_dir are left alone (see
+    build_wiki.write_pages). A build that finds no beliefs writes only
+    the index and removes nothing.
+
+    Returns: {"output_dir": str, "pages": int, "total_nodes": int,
+              "removed": list[str], "kept": list[str],
+              "overwritten": list[str], "left": list[str]}
     """
-    from .build_wiki import _assign_topics, build_wiki as _build_wiki
+    from .build_wiki import _assign_topics, build_wiki as _build_wiki, write_pages
 
     nodes_result = list_nodes(status=status, visible_to=visible_to, db_path=db_path)
     node_ids = [n["id"] for n in nodes_result["nodes"]]
 
     if not node_ids:
-        import os
-        os.makedirs(output_dir, exist_ok=True)
-        with open(os.path.join(output_dir, "index.md"), "w") as f:
-            f.write("# Belief Wiki\n\n*No beliefs found.*\n")
-        return {"output_dir": output_dir, "pages": 0, "total_nodes": 0}
+        cleanup = write_pages(
+            output_dir, {"index.md": "# Belief Wiki\n\n*No beliefs found.*\n"},
+            remove_stale=False)
+        return {"output_dir": output_dir, "pages": 0, "total_nodes": 0, **cleanup}
 
     node_details = {}
     for nid in node_ids:

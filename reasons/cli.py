@@ -2740,6 +2740,19 @@ def cmd_build_wiki(args):
     )
     print(f"Wiki written to {result['output_dir']}/")
     print(f"  {result['total_nodes']} beliefs across {result['pages']} pages")
+    if result.get("removed"):
+        print(f"  Removed {len(result['removed'])} page(s) of an earlier build: "
+              f"{', '.join(result['removed'])}")
+    if result.get("kept"):
+        print(f"  Kept {len(result['kept'])} page(s) of an earlier build edited since: "
+              f"{', '.join(result['kept'])}")
+    if result.get("left"):
+        print(f"  No pages written, so nothing was removed: {len(result['left'])} "
+              f"page(s) of an earlier build left in place: {', '.join(result['left'])}")
+    if result.get("overwritten"):
+        print(f"  Overwrote {len(result['overwritten'])} file(s) no earlier build "
+              f"recorded: {', '.join(result['overwritten'])} (not recorded, so no "
+              "later build removes them)")
     if model:
         from .llm import format_cost_summary
         cost = format_cost_summary()
@@ -4202,8 +4215,19 @@ def main():
     p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
 
     # build-wiki
-    p = sub.add_parser("build-wiki", help="Export beliefs as interlinked markdown wiki pages")
-    p.add_argument("-o", "--output", default="wiki", help="Output directory (default: wiki)")
+    p = sub.add_parser(
+        "build-wiki", help="Export beliefs as interlinked markdown wiki pages",
+        description="Export beliefs as interlinked markdown wiki pages. Each build "
+                    "records the files it creates in DIR/.build-wiki-manifest and "
+                    "removes the pages an earlier build created that this build no "
+                    "longer writes. It never removes a file it did not create, a "
+                    "page edited since it was written, or anything outside DIR; a "
+                    "build that finds no beliefs removes nothing. A file of yours "
+                    "at a page's name is overwritten, reported, and not recorded; "
+                    "a file that already holds the same bytes the build writes "
+                    "there counts as the tool's output.")
+    p.add_argument("-o", "--output", default="wiki", metavar="DIR",
+                   help="Output directory (default: wiki)")
     p.add_argument("-m", "--model", default=None,
                    help="LLM model for page generation (e.g. claude, gemini). Without this, pages are structured dumps")
     p.add_argument("--timeout", type=int, default=300, help="LLM timeout in seconds (default: 300)")
