@@ -1793,3 +1793,147 @@ class TestMcpTool:
         assert answer.get("model_calls_refused") is True
         assert "refused" in answer["error"]
         assert transport == []
+
+
+# Fourth round: a store file gone or replaced during a run, and two level
+# writes at once.
+
+class TestStoreGoneDuringARun:
+    """T1: a store that was a file when its record was made refuses, at a
+    later model call, when it is gone or replaced by another file."""
+
+    def run_with(self, argv, run_store, transport, change):
+        done = []
+
+        def hook(_name):
+            if not done:
+                done.append(True)
+                change()
+
+        transport.hook = hook
+        out, err, code = run_cli(*argv, db_path=run_store)
+        return code, [t for t in transport if t.startswith("subprocess")], err
+
+    @pytest.mark.parametrize("argv,width", [
+        (["review-beliefs"], 1),
+        (["review-justifications", "--parallel", "2"], 2),
+    ])
+    def test_store_moved_between_batches(self, argv, width, run_store,
+                                         transport, cwd):
+        code, calls, err = self.run_with(
+            argv, run_store, transport,
+            lambda: os.rename(run_store, run_store + ".moved"))
+        assert code == REFUSED_EXIT, err[-300:]
+        assert 1 <= len(calls) <= width
+        assert "no longer" in err
+
+    def test_store_replaced_by_another_file(self, run_store, tmp_path,
+                                            transport, cwd):
+        other = tmp_path / "other.db"
+        shutil.copyfile(run_store, other)  # the same store, without a level
+
+        code, calls, err = self.run_with(
+            ["review-beliefs"], run_store, transport,
+            lambda: os.replace(other, run_store))
+        assert code == REFUSED_EXIT, err[-300:]
+        assert len(calls) == 1
+
+    def test_overwritten_in_place_the_file_at_the_path_is_obeyed(
+            self, run_store, tmp_path, transport, cwd):
+        # A copy written over the store file, in place, cannot be told from
+        # the store: its level is the one obeyed.
+        refusing = tmp_path / "refusing.db"
+        shutil.copyfile(run_store, refusing)
+        set_store_key(str(refusing), "refuse")
+        code, calls, err = self.run_with(
+            ["review-beliefs"], run_store, transport,
+            lambda: shutil.copyfile(refusing, run_store))
+        assert code == REFUSED_EXIT, err[-300:]
+        assert len(calls) == 1
+
+    def test_store_file_no_longer_a_store(self, run_store, transport, cwd):
+        def empty_in_place():
+            with open(run_store, "wb"):
+                pass
+
+        code, calls, err = self.run_with(
+            ["review-beliefs"], run_store, transport, empty_in_place)
+        assert code == REFUSED_EXIT, err[-300:]
+        assert len(calls) == 1
+
+    def test_embedding_check_after_the_store_is_moved(self, store):
+        from reasons.model_calls import check_embedding_calls, using_store
+        with using_store(store):
+            check_embedding_calls()
+            os.rename(store, store + ".moved")
+            with pytest.raises(BaseException) as exc_info:
+                check_embedding_calls()
+        assert refused_type_name(exc_info) == "ModelCallsRefused"
+
+    def test_store_not_there_when_the_record_was_made(self, tmp_path,
+                                                      transport):
+        from reasons.llm import invoke_model
+        from reasons.model_calls import using_store
+        with using_store(str(tmp_path / "not-yet.db")):
+            with pytest.raises(TransportReached):
+                invoke_model("a prompt", model="claude")
+
+
+PAUSED_WRITER = """
+import sys
+from reasons import model_calls
+
+def update(current):
+    print("inside", flush=True)
+    sys.stdin.readline()
+    return sys.argv[2] or None
+
+in_main_file, new = model_calls.update_sqlite_level(sys.argv[1], update)
+print("written", new, flush=True)
+"""
+
+
+class TestTwoLevelWrites:
+    """T2: two writes of the level at once, from two processes. One pauses
+    inside its transaction, after reading the level; the other is the CLI.
+    Both succeed, and the level is the one written last."""
+
+    @pytest.mark.parametrize("first,second", [
+        ("refuse", ["allow"]),
+        ("", ["refuse"]),
+        ("refuse", ["refuse", "--except-embeddings"]),
+        (LANG_ONLY, ["refuse"]),
+    ])
+    def test_second_write_waits_and_lands_last(self, first, second, store,
+                                               cwd):
+        run_cli("model-calls", "allow", db_path=store)  # the table exists
+        env = {k: v for k, v in os.environ.items() if k != ENV}
+        writer = _REAL_POPEN(
+            [sys.executable, "-c", PAUSED_WRITER, store, first],
+            stdin=_subprocess.PIPE, stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE, text=True, env=env)
+        try:
+            assert writer.stdout.readline().strip() == "inside"
+            code = ("import sys; from reasons.cli import main; "
+                    "sys.argv = ['reasons', '--db'] + sys.argv[1:]; main()")
+            cli = _REAL_POPEN(
+                [sys.executable, "-c", code, store, "model-calls", *second],
+                stdout=_subprocess.PIPE, stderr=_subprocess.PIPE, text=True,
+                env=env)
+            import time
+            time.sleep(0.5)  # the CLI is now waiting for the writer, or not
+            writer.stdin.write("\n")
+            writer.stdin.flush()
+            w_out, w_err = writer.communicate(timeout=30)
+            c_out, c_err = cli.communicate(timeout=30)
+        finally:
+            for proc in (writer,):
+                if proc.poll() is None:
+                    proc.kill()
+        assert writer.returncode == 0, w_err[-400:]
+        assert cli.returncode == 0, c_err[-400:]
+        assert "Traceback" not in c_err
+        expected = {"allow": None, "refuse": "refuse"}[second[0]]
+        if "--except-embeddings" in second:
+            expected = LANG_ONLY
+        assert level_of(store) == expected
