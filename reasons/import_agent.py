@@ -83,9 +83,15 @@ def _update_node_justifications(network, node_id, new_justifications):
 
     Link fingerprints of the replaced list are carried to the new one
     (Network._carry_links): a fingerprint is replaced only by review-link.
+    The supporting justification is an index into the list, so it is
+    computed again from the new list (none for a retracted node).
     """
-    network._carry_links(network.nodes[node_id].justifications, new_justifications)
-    network.nodes[node_id].justifications = new_justifications
+    node = network.nodes[node_id]
+    network._carry_links(node.justifications, new_justifications)
+    node.justifications = new_justifications
+    node.supporting_justification = None
+    if new_justifications and not node.metadata.get("_retracted"):
+        network._compute_truth(node)
     network._rebuild_dependents()
     network.stamp_links([node_id])
 

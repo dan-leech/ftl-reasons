@@ -633,3 +633,58 @@ class TestSyncRegistersRepo:
         assert "test-agent" in repos
         from pathlib import Path
         assert repos["test-agent"] == str(Path(str(p)).resolve().parent)
+
+
+class TestSyncReplacedListSupport:
+    """A sync that replaces a node's justification list recomputes which
+    justification supports it; an index into the old list is not kept."""
+
+    def _setup(self, db, tmp_path):
+        first = tmp_path / "first.json"
+        first.write_text(json.dumps({"nodes": {
+            "c3": {"text": "C3", "truth_value": "IN", "justifications": []},
+        }}))
+        api.sync_agent("ag", str(first), db_path=db)
+        api.add_node("n4", "N4", db_path=db)
+        # A local reason for the agent's claim; with the agent's kill switch
+        # on, it is the justification that holds the claim IN.
+        api.add_justification("ag:c3", sl="n4", db_path=db)
+        api.retract_node("ag:active", db_path=db)
+        assert api.show_node("ag:c3", db_path=db)["truth_value"] == "IN"
+        second = tmp_path / "second.json"
+        second.write_text(json.dumps({"nodes": {
+            "c3": {"text": "C3", "truth_value": "IN", "justifications": []},
+            "c0": {"text": "C0", "truth_value": "IN",
+                   "justifications": [{"type": "SL", "antecedents": ["c3"], "outlist": []}]},
+        }}))
+        return second
+
+    def test_sync_after_a_local_justification_completes(self, db, tmp_path):
+        second = self._setup(db, tmp_path)
+        result = api.sync_agent("ag", str(second), db_path=db)
+        assert result["beliefs_added"] == 1
+        c3 = api.show_node("ag:c3", db_path=db)
+        c0 = api.show_node("ag:c0", db_path=db)
+        # The agent's list replaced the local one; the kill switch is on.
+        assert len(c3["justifications"]) == 1
+        assert c3["truth_value"] == "OUT"
+        assert c0["truth_value"] == "OUT"
+        assert api.propagate(db_path=db)["changed"] == []
+
+    def test_supporting_index_points_into_the_new_list(self, db, tmp_path):
+        from reasons.import_agent import _update_node_justifications
+        from reasons.storage import Storage
+        from reasons import Justification
+
+        self._setup(db, tmp_path)
+        store = Storage(db)
+        net = store.load()
+        store.close()
+        assert net.nodes["ag:c3"].supporting_justification == 1
+        _update_node_justifications(net, "ag:c3", [
+            Justification(type="SL", antecedents=[], outlist=["ag:inactive"]),
+        ])
+        si = net.nodes["ag:c3"].supporting_justification
+        assert si is None or 0 <= si < len(net.nodes["ag:c3"].justifications)
+        from reasons.merkle import compute_merkle_hash
+        compute_merkle_hash("ag:c3", net)
