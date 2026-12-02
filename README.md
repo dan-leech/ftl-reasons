@@ -195,8 +195,8 @@ it stays OUT until someone re-reads it with `review-source`.
   pinned text. Under a trusted root a file that is not there is gone only
   where git records its removal: its path is a file in the tree of the pinned
   commit (without a pinned commit, of some ancestor of HEAD, and that file has
-  the recorded whole-file hash or holds the pinned text), that commit is an
-  ancestor of HEAD, and the path is not in HEAD's tree. Absence alone (a root
+  the recorded whole-file hash), that commit is an ancestor of HEAD, and the
+  path is not in HEAD's tree. Absence alone (a root
   outside git, a file deleted but not in a commit, a path the history reachable
   from HEAD never held) is UNRESOLVED, never broken. Under any other
   root (a store copied away from its sources, even beside an unrelated file

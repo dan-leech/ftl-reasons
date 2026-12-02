@@ -575,17 +575,22 @@ def _store_copied_to(repo, directory):
     return str(copy)
 
 
-def _assert_absent_are_unresolved(db, absent, nodes):
+NO_REMOVAL = "no commit reachable from HEAD records its removal"
+ANOTHER_FILE = ("a commit removed a file at that path, but the node's record does not show "
+                "it was this file")
+
+
+def _assert_absent_are_unresolved(db, absent, nodes, why=NO_REMOVAL):
     """check-sources --retract exits 4, the nodes on absent files are unresolved
-    as absent, and every node is still IN."""
+    as absent, for the reason why, and every node is still IN."""
     out, _, code = run_cli("check-sources", "--retract", db_path=db)
     assert code == 4
     assert "is absent from" in out
-    assert "no commit reachable from HEAD records its removal" in out
+    assert why in out
     result = api.check_sources(retract=True, db_path=db)
     assert result["broken"] == [] and result["went_out"] == []
     assert [u["node_id"] for u in result["unresolved"]] == absent
-    assert all("is absent from" in u["why"] for u in result["unresolved"])
+    assert all("is absent from" in u["why"] and why in u["why"] for u in result["unresolved"])
     assert [_tv(db, nid) for nid in nodes] == ["IN"] * len(nodes)
     return result
 
@@ -730,7 +735,25 @@ class TestAbsentFile:
             _premise(db, "n", "claim on the new file", source="f.md")
         assert "pinned_sha" not in _meta(db, "n")
         (repo / "f.md").unlink()
-        _assert_absent_are_unresolved(db, ["n"], ["n", "other"])
+        _assert_absent_are_unresolved(db, ["n"], ["n", "other"], ANOTHER_FILE)
+
+    def test_a_one_character_pin_agreeing_with_a_removed_file_by_accident_is_unresolved(
+            self, repo, db):
+        # The removed f.md and the file written there afterwards share a "}"
+        # line, and the node is pinned to it from data, without a commit:
+        # pinned text standing in a removed file does not make it the node's.
+        _write(repo / "f.md", ["old content", "}"])
+        _commit(repo, "a file")
+        _git(repo, "rm", "-q", "f.md")
+        _commit(repo, "removed long ago")
+        _keep_root_trusted(repo, db)
+        _write(repo / "f.md", ["new content", "}"])
+        api.add_node("n", "claim on the new file", source="f.md", db_path=db)
+        api.pin_lines("n", 2, 2, lines_hash=hash_lines(repo / "f.md", 2, 2), db_path=db)
+        assert _meta(db, "n")["pinned_lines_hash"] == hashlib.sha256(b"}").hexdigest()
+        assert "pinned_sha" not in _meta(db, "n")
+        (repo / "f.md").unlink()
+        _assert_absent_are_unresolved(db, ["n"], ["n", "other"], ANOTHER_FILE)
 
     def _hashed_then_pinned_from_data(self, repo, db):
         """notes.md committed; a node with its whole-file hash and a pin from data
@@ -742,17 +765,16 @@ class TestAbsentFile:
         api.pin_lines("rule", 2, 2, lines_hash=hash_lines(repo / "notes.md", 2, 2), db_path=db)
         assert "pinned_sha" not in _meta(db, "rule")
 
-    def test_a_removed_file_that_held_the_pinned_text_is_gone_though_its_hash_is_older(
+    def test_a_removed_file_that_held_the_pinned_text_is_unresolved_when_its_hash_is_older(
             self, repo, db):
+        # The cost of judging by the whole-file hash alone: the file was the
+        # node's and a commit removed it, but the hash is of an older version.
         self._hashed_then_pinned_from_data(repo, db)
         _write(repo / "notes.md", ["Notes, revised", "", "The rule is alpha.", "End"])
         _commit(repo, "revise around the rule")
         _git(repo, "rm", "-q", "notes.md")
         _commit(repo, "remove the notes")
-        out, _, code = run_cli("check-sources", "--retract", db_path=db)
-        assert code == 3 and "notes.md is gone" in out
-        assert _evidence(db, "rule")[0]["kind"] == "source_gone"
-        assert _tv(db, "rule") == "OUT"
+        _assert_absent_are_unresolved(db, ["rule"], ["rule", "other"], ANOTHER_FILE)
 
     def test_a_removed_file_agreeing_in_neither_hash_nor_pinned_text_is_unresolved(
             self, repo, db):
@@ -761,7 +783,7 @@ class TestAbsentFile:
         _commit(repo, "change the rule")
         _git(repo, "rm", "-q", "notes.md")
         _commit(repo, "remove the notes")
-        _assert_absent_are_unresolved(db, ["rule"], ["rule", "other"])
+        _assert_absent_are_unresolved(db, ["rule"], ["rule", "other"], ANOTHER_FILE)
 
 
 class TestRootOutsideGit:
