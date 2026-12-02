@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Refusing model calls: `REASONS_NO_MODEL` or `reasons model-calls refuse [--except-embeddings]` (a store metadata key, carried by export and import-json) makes every model-calling command exit 3 before anything is sent; the API raises `ModelCallsRefused`
+- Refusing model calls: `REASONS_NO_MODEL` or `reasons model-calls refuse [--except-embeddings]` (a level kept in the store, read before every model call and carried by export and import) makes every model-calling command exit 3 before anything is sent; the API raises `ModelCallsRefused`
 
 ## [0.18.0] - 2026-04-25
 

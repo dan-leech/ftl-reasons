@@ -184,23 +184,25 @@ reasons list --challenged
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
-| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a `model_calls` key in its own metadata; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level |
+| `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a level kept in the store itself; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level |
 
 ### Refusing model calls
 
-Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when a switch refuses them. They print the reason on stderr and exit with code 3; nothing is sent. A command reads the key once, when it starts: a key set during a run by another process takes effect at the next command, and one set in the same process (through the API) ends the run with code 3. The Python API raises `ModelCallsRefused`, which derives from `BaseException` so that no `except Exception` handler swallows it.
+Commands that send store text to a language model (`ask`, `derive`, `contradictions`, `review-*`, `repair*`, `propose-update`, `verify`, `list-negative`, `classify-defeaters`, and `report`, `report-gated`, `build-wiki` with `--model`) refuse before reading the store when a switch refuses them. They print the reason on stderr and exit with code 3; nothing is sent. The level is read from the store again before every model call, so a level set during a run, from another shell, process or thread, stops the rest of that run: no later call is sent and the command exits with code 3 (a call already sent by another worker of a `--parallel` pool completes). The Python API raises `ModelCallsRefused`, which derives from `BaseException` so that no `except Exception` handler swallows it.
 
 Modes that call no model keep working: `derive --dry-run` and `verify --dry-run`, `list-negative --no-llm`, `ask --no-synth` (without `--dual`), `contradictions --accept`, and `report`, `report-gated`, `build-wiki` without `--model`. The `--dry-run` of `review-beliefs`, `review-premises`, `repair`, `repair-premises`, `repair-smuggled` and the dry run of `classify-defeaters` (its default without `--apply`) do call a model (they only skip writing), so they are refused.
 
 | Switch | Effect |
 |--------|--------|
 | `REASONS_NO_MODEL` | Set to anything other than empty or `0`: refuses every model call in this environment, embeddings included, for every store |
-| `reasons model-calls refuse` | Sets the store's key to `refuse`: every model call on this store is refused, embeddings included, until `reasons model-calls allow` |
-| `reasons model-calls refuse --except-embeddings` | Sets the key to `refuse-language-models`: language-model calls are refused, embedding calls go to their configured endpoint |
+| `reasons model-calls refuse` | Sets the store's level to `refuse`: every model call on this store is refused, embeddings included, until `reasons model-calls allow` |
+| `reasons model-calls refuse --except-embeddings` | Sets the level to `refuse-language-models`: language-model calls are refused, embedding calls go to their configured endpoint |
 
-Any other value of the key refuses every model call; `status` prints it and says it is not a known level. Only a missing key allows.
+Any other value refuses every model call; `status` prints it and says it is not a known level. Only a missing level allows.
 
-The key is written by one statement of its own, so a write by another process that loaded the store earlier does not undo it, and is then checkpointed into the main database file. A copy of the main `.db` file carries the key once the command has reported it written; a copy taken with its `-wal` and `-shm` files beside it always does. When another connection holds the store and keeps the key from reaching the main file, `model-calls refuse` or `allow` says so on stderr and exits with code 4. `export` writes the level into its metadata, and `import-json` sets it on a store that has no key of its own (a store's own key is kept). `init --force` makes a new store, without the key.
+In SQLite the level lives in a table of its own, `model_call_refusal`, written and read by single statements, so no save of the network, by this version or by an older one that does not know the table, touches it. In PostgreSQL it is the key `model_calls` of `rms_network_meta`, which no writer clears. After a write the level is checkpointed into the main database file: a copy of the main `.db` file carries it once the command has reported it written, and a copy taken with its `-wal` and `-shm` files beside it always does. When another connection holds the store and keeps the level from reaching the main file, the command says so on stderr and exits with code 4.
+
+`export` writes the level into its metadata. `import-json`, `merge`, and `import-agent` or `sync-agent` from a JSON export raise the store's level to the stricter of its own and the file's (`refuse` over `refuse-language-models` over none; an unknown value counts as `refuse`), before any node of the file is written, and exit with code 4 under the same condition. A markdown beliefs file carries no level. `init --force` makes a new store, without the level.
 
 Limits: a version of `reasons` older than this feature ignores the key. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
 
