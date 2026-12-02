@@ -15,6 +15,12 @@ the text is not unique in either version, it is changed. A node with only a
 whole-file hash is reported when the file changed, never broken: any edit
 of the file changes that hash.
 
+A quotation in the node's text (see check_quotes) is part of its ground
+once it was seen: check_sources(retract=True) and an accepted review record
+the quotations found (metadata ``quotations_seen``). A seen quotation no
+longer found in the node's sources breaks the node; one never found is
+reported as unverified and never breaks it.
+
 A source is gone only when the root it resolves against exists and the file
 is absent under it. Where the root itself cannot be resolved (a repository
 not registered, a registered path missing or not a git repository) the
@@ -35,6 +41,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .check_quotes import FOUND, FOUND_ELSEWHERE, MISSING, check_quotes
 from .check_stale import _text_lines, parse_pinned_lines
 from .network import Network
 
@@ -312,6 +319,8 @@ def judge_moves(candidates: list[dict], network: Network, reader: _Reader) -> No
 
 def describe(evidence: dict) -> str:
     """One line for one piece of evidence."""
+    if evidence["kind"] == "quotation_missing":
+        return f'quotation not found in {evidence["source"]}: "{evidence["quote"]}"'
     if evidence["kind"] == "source_gone":
         return f"{evidence['source']} is gone ({evidence['why']})"
     if evidence.get("new_hash") is None and evidence.get("file_lines") is not None:
@@ -369,6 +378,24 @@ def _in_repo(node, name: str) -> bool:
     return agent == name or node.source.split("/", 1)[0] == name
 
 
+def apply_quotations(verdict: dict, node, quotations: list[dict], retract: bool) -> None:
+    """Add the evidence of seen quotations that are gone; record the found ones.
+
+    Sets verdict["unverified"] to the quotations never seen and not found.
+    """
+    seen = set(node.metadata.get("quotations_seen", []))
+    gone = [q for q in quotations if q["status"] == MISSING and q["quote"] in seen]
+    verdict["unverified"] = [q["quote"] for q in quotations
+                             if q["status"] == MISSING and q["quote"] not in seen]
+    if gone and verdict["status"] != "unresolved":
+        verdict["evidence"] = [{"kind": "quotation_missing", "quote": q["quote"],
+                                "source": q["source"]} for q in gone] + verdict["evidence"]
+        verdict["status"] = "broken"
+    found = {q["quote"] for q in quotations if q["status"] in (FOUND, FOUND_ELSEWHERE)}
+    if retract and not found <= seen:
+        node.metadata["quotations_seen"] = sorted(seen | found)
+
+
 def check_sources(
     network: Network,
     repos: dict[str, Path] | None = None,
@@ -376,6 +403,7 @@ def check_sources(
     node_ids: list[str] | None = None,
     repo: str | None = None,
     retract: bool = False,
+    sources: dict[str, list[tuple[str, str]]] | None = None,
 ) -> dict:
     """Judge the ground of IN nodes; with retract, break the broken and re-pin the moved.
 
@@ -384,7 +412,10 @@ def check_sources(
         repo: judge only nodes whose source lies in this registered repository
             (its first path component, or the node's agent)
 
-    Returns {"broken", "moved", "unresolved", "file_changed": list[dict],
+    sources: node_id -> [(source_ref, pinned_lines)] beyond node.source,
+        searched for quotations as check_quotes does.
+
+    Returns {"broken", "moved", "unresolved", "file_changed", "unverified": list[dict],
              "checked": int, "repinned": list[dict], "went_out": list[str],
              "went_in": list[str]}, each list in node id order.
     """
@@ -395,15 +426,29 @@ def check_sources(
            and (repo is None or _in_repo(network.nodes[nid], repo))]
     reader = _Reader()
     result = {"broken": [], "moved": [], "unresolved": [], "file_changed": [],
-              "checked": 0, "repinned": [], "went_out": [], "went_in": []}
+              "unverified": [], "checked": 0, "repinned": [], "went_out": [],
+              "went_in": []}
+    quoted = check_quotes(network, sources=sources, repos=repos, db_dir=db_dir,
+                          node_ids=ids)
+    quotations = {r["node_id"]: r["quotations"] for r in quoted["nodes"]}
 
     verdicts = []
     for nid in ids:
         node = network.nodes[nid]
-        if not node.source:
-            continue
         agent = (node.metadata or {}).get("agent")
-        verdict = judge_ground(node, locate_source(node.source, repos, db_dir, agent), reader)
+        if node.source:
+            verdict = judge_ground(
+                node, locate_source(node.source, repos, db_dir, agent), reader)
+        else:
+            verdict = {"node_id": nid, "source": "", "status": "none", "evidence": []}
+        if nid in quotations:
+            if verdict["status"] == "none":
+                verdict["status"] = "fresh"
+            apply_quotations(verdict, node, quotations[nid], retract)
+            if verdict.pop("unverified"):
+                result["unverified"].append(
+                    {"node_id": nid, "quotes": [q["quote"] for q in quotations[nid]
+                                                if q["status"] == MISSING]})
         if verdict["status"] != "none":
             verdicts.append(verdict)
     judge_moves([v for v in verdicts if v["status"] == "candidate"], network, reader)
@@ -494,6 +539,7 @@ def review_source(
     keep_out: bool = False,
     reviewer: str = "",
     note: str = "",
+    quotations: list[dict] | None = None,
 ) -> dict:
     """Show a node's ground as pinned and as it stands; with accept or keep_out, act.
 
@@ -590,6 +636,9 @@ def review_source(
         head = reader.blobs(root, [f"HEAD:{rel}"])[f"HEAD:{rel}"] if root is not None else None
         result["uncommitted"] = head != reader.data(path)
     node.source_hash = hashlib.sha256(reader.data(path)).hexdigest()
+    if quotations is not None:
+        meta["quotations_seen"] = sorted(q["quote"] for q in quotations
+                                         if q["status"] in (FOUND, FOUND_ELSEWHERE))
     if why_not is None:
         if meta.get("retract_reason") == record["reason"]:
             meta.pop("retract_reason", None)

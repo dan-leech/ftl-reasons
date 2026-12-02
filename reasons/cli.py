@@ -1256,6 +1256,9 @@ def cmd_check_sources(args):
         for why, ids in sorted(by_why.items()):
             shown = ", ".join(ids[:5]) + (f", ... ({len(ids)} in all)" if len(ids) > 5 else "")
             print(f"  UNRESOLVED  {why}: {shown}")
+        for v in result.get("unverified", []):
+            print(f"  UNVERIFIED {v['node_id']}  quotation never found, so never broken: "
+                  + "; ".join(f'"{q}"' for q in v["quotes"]))
         for v in result["file_changed"]:
             print(f"  CHANGED {v['node_id']}  {v['source']} (whole file; no pinned lines "
                   "to judge, not broken)")
@@ -1270,8 +1273,10 @@ def cmd_check_sources(args):
                 print(f"  [+] {nid}")
         kinds = [e["kind"] for v in result["broken"] for e in v["evidence"][:1]]
         print(f"{result['checked']} checked: {len(result['broken'])} broken "
-              f"({kinds.count('pinned_text_changed')} pinned text changed, "
+              f"({kinds.count('quotation_missing')} quotation gone, "
+              f"{kinds.count('pinned_text_changed')} pinned text changed, "
               f"{kinds.count('source_gone')} gone), {len(result['moved'])} moved, "
+              f"{len(result.get('unverified', []))} unverified, "
               f"{len(result['unresolved'])} unresolved, {len(result['file_changed'])} "
               "changed (whole file)")
         if result["unresolved"]:

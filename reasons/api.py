@@ -2818,6 +2818,23 @@ def check_stale(
         }
 
 
+def _extra_sources(db_path: str) -> dict[str, list[tuple[str, str]]]:
+    """node_id -> [(source_ref, pinned_lines)] of the sources added with add-source."""
+    sources: dict[str, list[tuple[str, str]]] = {}
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        conn.close()
+    for nid, ref, pinned in rows:
+        sources.setdefault(nid, []).append((ref or "", pinned or ""))
+    return sources
+
+
 def _repo_paths(repos: dict[str, str] | None, net) -> dict[str, Path] | None:
     repo_paths = repos
     if repo_paths is None and net.repos:
@@ -2864,7 +2881,7 @@ def check_sources(
             raise KeyError(f"Node '{node_id}' not found")
         return _check(net, repos=_repo_paths(repos, net), db_dir=db_dir,
                       node_ids=[node_id] if node_id is not None else None,
-                      repo=repo, retract=retract)
+                      repo=repo, retract=retract, sources=_extra_sources(db_path))
 
 
 def review_source(
@@ -2893,14 +2910,21 @@ def review_source(
     """
     if pg_conninfo:
         raise NotImplementedError("review_source is not supported with PostgreSQL")
+    from .check_quotes import check_quotes as _quotes
     from .source_break import review_source as _review
 
     db_dir = Path(db_path).resolve().parent
     with _with_network(db_path, write=accept or keep_out) as net:
+        if node_id not in net.nodes:
+            raise KeyError(f"Node '{node_id}' not found")
+        repo_paths = _repo_paths(repos, net)
+        quoted = _quotes(net, sources=_extra_sources(db_path), repos=repo_paths,
+                         db_dir=db_dir, node_ids=[node_id])
         before = {nid: n.truth_value for nid, n in net.nodes.items()}
-        result = _review(net, node_id, repos=_repo_paths(repos, net), db_dir=db_dir,
+        result = _review(net, node_id, repos=repo_paths, db_dir=db_dir,
                          lines=lines, accept=accept, keep_out=keep_out,
-                         reviewer=reviewer, note=note)
+                         reviewer=reviewer, note=note,
+                         quotations=quoted["nodes"][0]["quotations"] if quoted["nodes"] else [])
         result.pop("changed")
         after = {nid: n.truth_value for nid, n in net.nodes.items()}
         result["went_in"] = sorted(n for n in after if before[n] == "OUT" and after[n] == "IN")
@@ -2972,23 +2996,8 @@ def check_quotes(
             ]
         else:
             node_ids = None
-        sources: dict[str, list[tuple[str, str]]] = {}
-        conn = sqlite3.connect(db_path)
-        try:
-            rows = conn.execute(
-                "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
-            ).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
-        finally:
-            conn.close()
-        for nid, ref, pinned in rows:
-            sources.setdefault(nid, []).append((ref or "", pinned or ""))
-        repo_paths = repos
-        if repo_paths is None and net.repos:
-            repo_paths = net.repos
-        if repo_paths:
-            repo_paths = {k: Path(v) for k, v in repo_paths.items()}
+        sources = _extra_sources(db_path)
+        repo_paths = _repo_paths(repos, net)
         return _check(
             net,
             sources=sources,

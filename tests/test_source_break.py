@@ -361,8 +361,8 @@ class TestJudgeAndBreak:
         out, _, code = run_cli("check-sources", db_path=db)
         assert code == 1
         assert "BROKEN  strict" in out
-        assert "2 checked: 1 broken (1 pinned text changed, 0 gone), 0 moved, " \
-               "0 unresolved, 0 changed (whole file)" in out
+        assert "2 checked: 1 broken (0 quotation gone, 1 pinned text changed, 0 gone), " \
+               "0 moved, 0 unverified, 0 unresolved, 0 changed (whole file)" in out
         assert _tv(db, "strict") == "IN"
         out, _, code = run_cli("check-sources", "--retract", db_path=db)
         assert code == 0 and "Retracted strict" in out
