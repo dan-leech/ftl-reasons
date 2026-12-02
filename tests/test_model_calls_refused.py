@@ -123,22 +123,33 @@ def build_store(db):
     return str(db)
 
 
+REFUSAL_TABLE = "model_call_refusal"
+
+
 def set_store_key(db, value="refuse"):
+    """Write the level as a raw statement, as another program might."""
     conn = sqlite3.connect(db)
     with conn:
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {REFUSAL_TABLE} ("
+                     "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                     "level TEXT NOT NULL)")
         conn.execute(
-            "INSERT OR REPLACE INTO network_meta (key, value) VALUES (?, ?)",
-            (KEY, value),
+            f"INSERT OR REPLACE INTO {REFUSAL_TABLE} (id, level) VALUES (1, ?)",
+            (value,),
         )
     conn.close()
 
 
 def store_key(db):
+    """The level as the table holds it, read with a raw statement."""
     conn = sqlite3.connect(db)
     try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (REFUSAL_TABLE,)).fetchone()
         row = conn.execute(
-            "SELECT value FROM network_meta WHERE key = ?", (KEY,)
-        ).fetchone()
+            f"SELECT level FROM {REFUSAL_TABLE} WHERE id = 1").fetchone() \
+            if has_table else None
     finally:
         conn.close()
     return row[0] if row else None
@@ -1036,7 +1047,9 @@ class TestKeyValues:
         assert repr(value) in out
         assert "not a known level" in out
 
-    @pytest.mark.parametrize("value", ["Refuse", "", "allow"])
+    @pytest.mark.parametrize("value", ["Refuse", "", "allow",
+                                       "refuse-language-models ",
+                                       " refuse-language-models"])
     def test_unknown_value_refuses_embeddings(self, value, store):
         from reasons.model_calls import check_embedding_calls, using_store
         set_store_key(store, value)
@@ -1126,15 +1139,42 @@ class TestExportImport:
         assert code == REFUSED_EXIT
         assert transport == []
 
-    def test_import_keeps_the_store_s_own_key(self, store, tmp_path, cwd):
-        run_cli("model-calls", "refuse", db_path=store)
+    def test_import_keeps_the_store_s_own_stricter_key(self, store, tmp_path,
+                                                       cwd):
+        run_cli("model-calls", "refuse", "--except-embeddings", db_path=store)
         target = tmp_path / "out.json"
         run_cli("export", "-o", str(target), db_path=store)
         own = str(tmp_path / "own.db")
         run_cli("init", db_path=own)
-        set_store_key(own, LANG_ONLY)
+        set_store_key(own, "Refuse")
         run_cli("import-json", str(target), db_path=own)
-        assert store_key(own) == LANG_ONLY
+        assert store_key(own) == "Refuse"
+
+    def test_store_of_an_earlier_build_is_read_and_moved(self, store, cwd,
+                                                         transport):
+        # Unreleased earlier builds kept the level in network_meta.
+        conn = sqlite3.connect(store)
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO network_meta (key, value) "
+                         "VALUES (?, 'refuse')", (KEY,))
+        conn.close()
+        assert level_of(store) == "refuse"
+        out, err, code = run_cli("derive", db_path=store)
+        assert code == REFUSED_EXIT and transport == []
+        run_cli("model-calls", "refuse", "--except-embeddings", db_path=store)
+        conn = sqlite3.connect(store)
+        legacy = conn.execute("SELECT value FROM network_meta WHERE key = ?",
+                              (KEY,)).fetchone()
+        conn.close()
+        assert legacy is None
+        assert store_key(store) == LANG_ONLY
+
+    def test_save_of_the_network_leaves_the_table_alone(self, store, cwd):
+        run_cli("model-calls", "refuse", db_path=store)
+        with api._with_network(store, write=True) as net:
+            net.meta.pop(KEY, None)
+            net.add_node(id="later", text="A later write")
+        assert store_key(store) == "refuse"
 
     def test_export_without_key_has_no_level(self, store, tmp_path, cwd):
         target = tmp_path / "out.json"
@@ -1289,3 +1329,437 @@ class TestPostgresServer:
             "b": {"text": "Beta", "justifications": [],
                   "truth_value": "IN"}}})
         assert pg_api.get_network_meta(KEY) == "refuse"
+
+
+# Third round: the key is read at each model call, so a key set during a
+# run by another process or thread stops the rest of the run; the stricter
+# level wins where two meet; the key lives where no save of the network,
+# by this version or an older one, touches it.
+
+import subprocess as _subprocess  # noqa: E402
+import threading as _threading  # noqa: E402
+
+# Captured before any test traps subprocess.run and subprocess.Popen; the
+# other process is started through the class itself, not the module name.
+_REAL_POPEN = _subprocess.Popen
+
+
+def level_of(db):
+    """The store's model_calls value as this version reports it."""
+    return api.model_calls_status(db_path=db)["value"]
+
+
+def refuse_in_another_process(db, *extra):
+    """`reasons model-calls refuse` run by a separate Python process."""
+    code = ("import sys; from reasons.cli import main; "
+            "sys.argv = ['reasons', '--db', sys.argv[1], 'model-calls', "
+            "'refuse'] + sys.argv[2:]; main()")
+    proc = _REAL_POPEN([sys.executable, "-c", code, db, *extra],
+                       stdout=_subprocess.PIPE, stderr=_subprocess.PIPE,
+                       text=True,
+                       env={k: v for k, v in os.environ.items() if k != ENV})
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode in (0, NOT_IN_MAIN_FILE_EXIT), err
+
+
+@pytest.fixture(scope="module")
+def run_store_file(tmp_path_factory):
+    """Several batches for every command: premises with sources, derived
+    beliefs on two antecedents across many topics, and defeaters."""
+    folder = tmp_path_factory.mktemp("run")
+    db = str(folder / "run.db")
+    api.init_db(db_path=db)
+    with api._with_network(db, write=True) as net:
+        for i in range(8):
+            src = folder / f"source-{i}.md"
+            src.write_text(f"Source {i}: the cache has a known bug.\n")
+            net.add_node(id=f"p{i}", text=f"Premise {i} has a known bug",
+                         source=str(src))
+        for i in range(60):
+            net.add_node(id=f"t{i % 25:02d}x-d{i}",
+                         text=f"Derived claim {i} about a risk follows",
+                         justifications=[Justification(
+                             type="SL", antecedents=["p0", "p1"])])
+        for i in range(4):
+            net.add_node(id=f"x{i}", text=f"Defeater {i}",
+                         metadata={"defeats_node": f"t{i:02d}x-d{i}"})
+    review = folder / "premise-review.json"
+    import json
+    review.write_text(json.dumps({"results": [
+        {"id": f"p{i}", "accurate": False, "well_scoped": True,
+         "error_type": "overstated", "comment": "overstates the source"}
+        for i in range(6)]}))
+    return db
+
+
+@pytest.fixture
+def run_store(run_store_file, tmp_path):
+    db = tmp_path / "run.db"
+    shutil.copyfile(run_store_file, db)
+    shutil.copyfile(os.path.join(os.path.dirname(run_store_file),
+                                 "premise-review.json"),
+                    tmp_path / "premise-review.json")
+    for name in os.listdir(os.path.dirname(run_store_file)):
+        if name.startswith("source-"):
+            shutil.copyfile(os.path.join(os.path.dirname(run_store_file), name),
+                            tmp_path / name)
+    return str(db)
+
+
+DURING_RUN = {
+    "build-wiki": (["build-wiki", "--model", "claude", "-o", "wiki"], 1),
+    "build-wiki --parallel 2": (["build-wiki", "--model", "claude", "-o",
+                                 "wiki", "--parallel", "2"], 2),
+    "propose-update": (["propose-update"], 1),
+    "review-justifications": (["review-justifications"], 1),
+    "review-justifications --parallel 2": (["review-justifications",
+                                            "--parallel", "2"], 2),
+    "classify-defeaters": (["classify-defeaters", "--model", "claude"], 1),
+    "review-beliefs": (["review-beliefs"], 1),
+    "contradictions": (["contradictions"], 1),
+    "review-premises": (["review-premises"], 1),
+    "repair-premises --parallel 2": (["repair-premises", "--review-file",
+                                      "REVIEW", "--parallel", "2"], 2),
+}
+
+
+class TestKeySetDuringARun:
+    """S1: after the key is set by another process or thread, no later
+    model call of the run reaches the transport, and the run exits 3."""
+
+    def flip_on_first_call(self, transport, flip):
+        done = []
+        flipped = _threading.Event()
+
+        def hook(_name):
+            if not done:
+                done.append(True)
+                try:
+                    flip()
+                finally:
+                    flipped.set()
+            else:
+                flipped.wait(10)
+
+        transport.hook = hook
+
+    @pytest.mark.parametrize("route", ["process", "thread"])
+    @pytest.mark.parametrize("name", sorted(DURING_RUN))
+    def test_rest_of_run_refused(self, name, route, run_store, transport,
+                                 cwd):
+        argv, width = DURING_RUN[name]
+        review = os.path.join(os.path.dirname(run_store),
+                              "premise-review.json")
+        argv = [review if a == "REVIEW" else a for a in argv]
+        if route == "process":
+            flip = lambda: refuse_in_another_process(run_store)  # noqa: E731
+        else:
+            def flip():
+                t = _threading.Thread(
+                    target=lambda: api.refuse_model_calls(db_path=run_store))
+                t.start()
+                t.join()
+        self.flip_on_first_call(transport, flip)
+        out, err, code = run_cli(*argv, db_path=run_store)
+        calls = [t for t in transport if t.startswith("subprocess")]
+        assert code == REFUSED_EXIT, (code, err[-300:])
+        # Only calls that had passed their check before the key was set
+        # (one per worker) reach the transport.
+        assert 1 <= len(calls) <= width, len(calls)
+
+    def test_embedding_check_sees_a_key_set_by_another_process(self, store):
+        from reasons.model_calls import check_embedding_calls, using_store
+        with using_store(store):
+            check_embedding_calls()
+            refuse_in_another_process(store)
+            with pytest.raises(BaseException) as exc_info:
+                check_embedding_calls()
+        assert refused_type_name(exc_info) == "ModelCallsRefused"
+
+    def test_long_lived_caller_sees_the_key_at_its_next_call(self, store,
+                                                             transport):
+        from reasons.llm import invoke_model
+        from reasons.model_calls import using_store
+        with using_store(store):
+            with pytest.raises(TransportReached):
+                invoke_model("a prompt", model="claude")
+            refuse_in_another_process(store)
+            del transport[:]
+            with pytest.raises(BaseException) as exc_info:
+                invoke_model("a prompt", model="claude")
+        assert refused_type_name(exc_info) == "ModelCallsRefused"
+        assert transport == []
+
+
+def simulate_old_save_spanning(db, action):
+    """A writer whose save rewrites network_meta from what it loaded before
+    `action` ran, as Storage.save did before this feature."""
+    conn = sqlite3.connect(db)
+    loaded = conn.execute("SELECT key, value FROM network_meta").fetchall()
+    conn.close()
+    action()
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("DELETE FROM network_meta")
+        conn.executemany(
+            "INSERT OR REPLACE INTO network_meta (key, value) VALUES (?, ?)",
+            loaded)
+    conn.close()
+
+
+class TestOlderWriter:
+    """S5: no save of the network, by this version or an older one, touches
+    the key."""
+
+    def test_old_style_save_spanning_refuse_keeps_refusal(self, store, cwd):
+        simulate_old_save_spanning(
+            store, lambda: run_cli("model-calls", "refuse", db_path=store))
+        assert level_of(store) == "refuse"
+
+    def test_old_style_save_spanning_allow_keeps_allowing(self, store, cwd):
+        run_cli("model-calls", "refuse", db_path=store)
+        simulate_old_save_spanning(
+            store, lambda: run_cli("model-calls", "allow", db_path=store))
+        assert level_of(store) is None
+
+    @pytest.mark.skipif(not os.environ.get("REASONS_TEST_OLD_CODE"),
+                        reason="REASONS_TEST_OLD_CODE names no older tree")
+    def test_writer_running_older_code_spanning_refuse(self, store, cwd):
+        """REASONS_TEST_OLD_CODE: a source tree of a release without this
+        feature (its `reasons` package is imported by the writer)."""
+        writer = ("import sys, time\n"
+                  "from reasons import api\n"
+                  "with api._with_network(sys.argv[1], write=True) as net:\n"
+                  "    print('loaded', flush=True)\n"
+                  "    sys.stdin.readline()\n"
+                  "    net.add_node(id='late', text='A late write')\n")
+        env = {k: v for k, v in os.environ.items() if k != ENV}
+        env["PYTHONPATH"] = os.environ["REASONS_TEST_OLD_CODE"]
+        proc = _REAL_POPEN([sys.executable, "-c", writer, store],
+                                 stdin=_subprocess.PIPE,
+                                 stdout=_subprocess.PIPE, text=True, env=env)
+        try:
+            assert proc.stdout.readline().strip() == "loaded"
+            out, err, code = run_cli("model-calls", "refuse", db_path=store)
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            assert proc.wait(30) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert level_of(store) == "refuse"
+        assert "late" in api.export_network(db_path=store)["nodes"]
+
+
+class TestStricterLevel:
+    """S4: where two levels meet, the stricter stays."""
+
+    @pytest.mark.parametrize("current,incoming,expected", [
+        (None, None, None),
+        (None, LANG_ONLY, LANG_ONLY),
+        (None, "refuse", "refuse"),
+        (None, "Refuse", "refuse"),
+        (LANG_ONLY, None, LANG_ONLY),
+        (LANG_ONLY, LANG_ONLY, LANG_ONLY),
+        (LANG_ONLY, "refuse", "refuse"),
+        (LANG_ONLY, "Refuse", "refuse"),
+        ("refuse", None, "refuse"),
+        ("refuse", LANG_ONLY, "refuse"),
+        ("refuse", "refuse", "refuse"),
+        ("refuse", "Refuse", "refuse"),
+        ("Refuse", None, "Refuse"),
+        ("Refuse", LANG_ONLY, "Refuse"),
+        ("Refuse", "refuse", "Refuse"),
+    ])
+    def test_table_of_pairs(self, current, incoming, expected):
+        from reasons.model_calls import stricter_level
+        assert stricter_level(current, incoming) == expected
+
+    def test_import_json_raises_a_weaker_store(self, store, tmp_path, cwd):
+        run_cli("model-calls", "refuse", db_path=store)
+        target = tmp_path / "out.json"
+        run_cli("export", "-o", str(target), db_path=store)
+        weaker = str(tmp_path / "weaker.db")
+        run_cli("init", db_path=weaker)
+        run_cli("model-calls", "refuse", "--except-embeddings",
+                db_path=weaker)
+        run_cli("import-json", str(target), db_path=weaker)
+        assert level_of(weaker) == "refuse"
+
+    def test_import_json_keeps_a_stricter_store(self, store, tmp_path, cwd):
+        run_cli("model-calls", "refuse", "--except-embeddings",
+                db_path=store)
+        target = tmp_path / "out.json"
+        run_cli("export", "-o", str(target), db_path=store)
+        stricter = str(tmp_path / "stricter.db")
+        run_cli("init", db_path=stricter)
+        run_cli("model-calls", "refuse", db_path=stricter)
+        run_cli("import-json", str(target), db_path=stricter)
+        assert level_of(stricter) == "refuse"
+
+
+def exported_at(store, tmp_path, *refuse_args):
+    run_cli("model-calls", "refuse", *refuse_args, db_path=store)
+    target = tmp_path / "export.json"
+    run_cli("export", "-o", str(target), db_path=store)
+    return str(target)
+
+
+class TestOtherImportRoutes:
+    """S2: merge, import-agent and sync-agent of an export carry its level."""
+
+    ROUTES = {
+        "merge": lambda f: ["merge", f, "--strategy", "theirs"],
+        "import-agent": lambda f: ["import-agent", "peer", f],
+        "sync-agent": lambda f: ["sync-agent", "peer", f],
+    }
+
+    @pytest.mark.parametrize("route", sorted(ROUTES))
+    def test_sets_level_on_store_without_one(self, route, store, tmp_path,
+                                             cwd):
+        source = exported_at(store, tmp_path)
+        target = str(tmp_path / "target.db")
+        run_cli("init", db_path=target)
+        out, err, code = run_cli(*self.ROUTES[route](source),
+                                 db_path=target)
+        assert code == 0, err
+        assert level_of(target) == "refuse"
+
+    @pytest.mark.parametrize("route", sorted(ROUTES))
+    def test_stricter_level_stays(self, route, store, tmp_path, cwd):
+        source = exported_at(store, tmp_path)
+        target = str(tmp_path / "target.db")
+        run_cli("init", db_path=target)
+        run_cli("model-calls", "refuse", "--except-embeddings",
+                db_path=target)
+        run_cli(*self.ROUTES[route](source), db_path=target)
+        assert level_of(target) == "refuse"
+
+    def test_merge_dry_run_writes_nothing(self, store, tmp_path, cwd):
+        source = exported_at(store, tmp_path)
+        target = str(tmp_path / "target.db")
+        run_cli("init", db_path=target)
+        run_cli("merge", source, "--dry-run", db_path=target)
+        assert level_of(target) is None
+
+
+class TestImportOrder:
+    """S3 and S6: the level is written before any node; a warning exits 4."""
+
+    def test_file_failing_after_the_level_leaves_store_refusing(
+            self, store, tmp_path, cwd):
+        import json
+        source = exported_at(store, tmp_path)
+        data = json.loads(open(source).read())
+        first = sorted(data["nodes"])[0]
+        data["nodes"][first]["sources"] = ["not a source entry"]
+        broken = tmp_path / "broken.json"
+        broken.write_text(json.dumps(data))
+        target = str(tmp_path / "target.db")
+        run_cli("init", db_path=target)
+        with pytest.raises(Exception):
+            api.import_json(str(broken), db_path=target)
+        assert level_of(target) == "refuse"
+
+    def test_import_json_warning_exits_4(self, store, tmp_path, cwd):
+        source = exported_at(store, tmp_path)
+        target = str(tmp_path / "target.db")
+        run_cli("init", db_path=target)
+        keep = sqlite3.connect(target, isolation_level=None)
+        keep.execute("BEGIN")
+        keep.execute("SELECT count(*) FROM network_meta").fetchone()
+        try:
+            out, err, code = run_cli("import-json", source, db_path=target)
+        finally:
+            keep.execute("COMMIT")
+            keep.close()
+        assert code == NOT_IN_MAIN_FILE_EXIT, err
+        assert "copy" in err
+
+
+class TestCheckpointWait:
+    """S7: the checkpoint waits a little for a reader that is finishing."""
+
+    def test_reader_ending_within_the_wait_needs_no_warning(self, store,
+                                                             tmp_path, cwd):
+        keep = sqlite3.connect(store, isolation_level=None,
+                               check_same_thread=False)
+        keep.execute("BEGIN")
+        keep.execute("SELECT count(*) FROM nodes").fetchone()
+        timer = _threading.Timer(0.3, lambda: keep.execute("COMMIT"))
+        timer.start()
+        try:
+            out, err, code = run_cli("model-calls", "refuse", db_path=store)
+        finally:
+            timer.join()
+            keep.close()
+        assert code == 0, err
+        copy = tmp_path / "copy.db"
+        shutil.copyfile(store, copy)
+        assert level_of(str(copy)) == "refuse"
+
+
+class TestNestedStores:
+    """S7: a call on one store inside the record of another reads its own."""
+
+    @pytest.mark.parametrize("outer_refuses", [False, True])
+    def test_inner_store_decides(self, outer_refuses, tmp_path, transport):
+        from reasons.model_calls import using_store
+        stores = {}
+        for which in ("allow", "refuse"):
+            folder = tmp_path / which
+            folder.mkdir()
+            stores[which] = build_store(folder / "beliefs.db")
+        run_cli("model-calls", "refuse", db_path=stores["refuse"])
+        outer = stores["refuse"] if outer_refuses else stores["allow"]
+        inner = stores["allow"] if outer_refuses else stores["refuse"]
+        with using_store(outer):
+            if outer_refuses:
+                api.review_beliefs(db_path=inner)
+                assert "subprocess.run" in transport
+            else:
+                with pytest.raises(BaseException) as exc_info:
+                    api.review_beliefs(db_path=inner)
+                assert refused_type_name(exc_info) == "ModelCallsRefused"
+                assert transport == []
+
+
+class TestMcpTool:
+    """S7: the MCP propose_update tool answers a refusal instead of raising.
+
+    The mcp package is not a test dependency: a minimal stand-in for
+    mcp.server.fastmcp is put in sys.modules, so the server module imports.
+    """
+
+    @pytest.fixture
+    def mcp_server(self, monkeypatch):
+        class FastMCP:
+            def __init__(self, name):
+                self.name = name
+
+            def tool(self):
+                return lambda fn: fn
+
+            def run(self):
+                raise AssertionError("the server is not run in tests")
+
+        fastmcp = types.ModuleType("mcp.server.fastmcp")
+        fastmcp.FastMCP = FastMCP
+        for name, module in (("mcp", types.ModuleType("mcp")),
+                             ("mcp.server", types.ModuleType("mcp.server")),
+                             ("mcp.server.fastmcp", fastmcp)):
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.delitem(sys.modules, "reasons.mcp_server", raising=False)
+        import importlib
+        return importlib.import_module("reasons.mcp_server")
+
+    def test_refused_tool_call_answers_with_the_refusal(self, mcp_server,
+                                                        store, transport,
+                                                        monkeypatch):
+        import json
+        run_cli("model-calls", "refuse", db_path=store)
+        monkeypatch.setattr(mcp_server, "_db", store)
+        answer = json.loads(mcp_server.propose_update())
+        assert answer.get("model_calls_refused") is True
+        assert "refused" in answer["error"]
+        assert transport == []
