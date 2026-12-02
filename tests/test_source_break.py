@@ -711,6 +711,59 @@ class TestAbsentFile:
         (repo / "docs").unlink()
         _assert_absent_are_unresolved(db, ["docs"], ["docs", "other"])
 
+    @pytest.mark.parametrize("pin_from_data", [False, True],
+                             ids=["whole-file hash", "pin from data"])
+    def test_a_file_put_again_at_a_removed_path_is_unresolved_when_deleted(
+            self, repo, db, pin_from_data):
+        # A commit removed f.md. The node's file is another one, written at
+        # that path afterwards and never committed: no commit removed it.
+        _write(repo / "f.md", ["old content"])
+        _commit(repo, "a file")
+        _git(repo, "rm", "-q", "f.md")
+        _commit(repo, "removed long ago")
+        _keep_root_trusted(repo, db)
+        _write(repo / "f.md", ["line one", "line two"])
+        if pin_from_data:
+            api.add_node("n", "claim on the new file", source="f.md", db_path=db)
+            api.pin_lines("n", 1, 1, lines_hash=hash_lines(repo / "f.md", 1, 1), db_path=db)
+            assert not api.show_node("n", db_path=db)["source_hash"]
+        else:
+            _premise(db, "n", "claim on the new file", source="f.md")
+        assert "pinned_sha" not in _meta(db, "n")
+        (repo / "f.md").unlink()
+        _assert_absent_are_unresolved(db, ["n"], ["n", "other"])
+
+    def _hashed_then_pinned_from_data(self, repo, db):
+        """notes.md committed; a node with its whole-file hash and a pin from data
+        on line 2, without a commit."""
+        _keep_root_trusted(repo, db)
+        _write(repo / "notes.md", ["Notes", "The rule is alpha.", "End"])
+        _commit(repo, "notes")
+        _premise(db, "rule", "The rule is alpha", source="notes.md")
+        api.pin_lines("rule", 2, 2, lines_hash=hash_lines(repo / "notes.md", 2, 2), db_path=db)
+        assert "pinned_sha" not in _meta(db, "rule")
+
+    def test_a_removed_file_that_held_the_pinned_text_is_gone_though_its_hash_is_older(
+            self, repo, db):
+        self._hashed_then_pinned_from_data(repo, db)
+        _write(repo / "notes.md", ["Notes, revised", "", "The rule is alpha.", "End"])
+        _commit(repo, "revise around the rule")
+        _git(repo, "rm", "-q", "notes.md")
+        _commit(repo, "remove the notes")
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3 and "notes.md is gone" in out
+        assert _evidence(db, "rule")[0]["kind"] == "source_gone"
+        assert _tv(db, "rule") == "OUT"
+
+    def test_a_removed_file_agreeing_in_neither_hash_nor_pinned_text_is_unresolved(
+            self, repo, db):
+        self._hashed_then_pinned_from_data(repo, db)
+        _write(repo / "notes.md", ["Notes, revised", "The rule is beta.", "End"])
+        _commit(repo, "change the rule")
+        _git(repo, "rm", "-q", "notes.md")
+        _commit(repo, "remove the notes")
+        _assert_absent_are_unresolved(db, ["rule"], ["rule", "other"])
+
 
 class TestRootOutsideGit:
     """A registered root that holds its files but is no git repository is judged."""
