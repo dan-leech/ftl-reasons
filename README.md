@@ -344,7 +344,7 @@ These commands are SQLite only.
 | `reasons hash-sources` | Backfill source hashes for unhashed nodes (`--force` to re-hash all) |
 | `reasons propagate` | Recompute all truth values |
 | `reasons log` | Show propagation audit trail |
-| `reasons search QUERY` | Search nodes by text or ID (case-insensitive); OUT nodes are left out unless `--show-out`, and stderr says how many matched |
+| `reasons search QUERY` | Search nodes by the words of their text or ID (case-insensitive): nodes holding all words of the query, else nodes holding some of them, by rank, and stderr says so (see [Search](#search)); OUT nodes are left out unless `--show-out`, and stderr says how many matched |
 | `reasons lookup QUERY` | Keyword lookup; nodes whose ID the query names (the ID, or a run of its hyphen- or colon-separated parts) come first; OUT nodes as for `search` |
 | `reasons embed` | Compute embedding vectors for nodes with none or a changed text (`--url`, `--model`, `--force`, `--check`, `--status`, `--visible-to`) |
 | `reasons similar QUERY` | List nodes nearest in meaning to a query, with scores (`--top N`, `--show-out`, `--format`) |
@@ -401,6 +401,64 @@ version took before the older version wrote the store, restores the
 fingerprints that export held, flags included, for each justification whose
 structure is unchanged. The older version's write cannot be prevented from
 this side.
+
+## Search
+
+`reasons search QUERY` matches the words of node IDs and texts through the
+SQLite FTS5 index. Words are stemmed (`expire` finds `expires`), a
+hyphenated word is matched as a whole, and words of one character and
+common words (`the`, `how`, `not`) are dropped from the query, the common
+ones only where it has other words.
+
+- The nodes that hold all words of the query are listed, best rank first.
+- Where no node holds them all and the query has two or more words, the
+  nodes that hold at least one are listed instead, by rank and then by ID:
+  a node sharing more of the query's rarer words comes earlier. Stderr then
+  says `no node matches all terms of "QUERY"; matched on some of them`;
+  standard output has the same format either way.
+- Where no word of the query is in the index, the whole query is looked for
+  as a substring of IDs and texts.
+- `one two|three` searches each alternative between pipes as a query of its
+  own and merges the lists by best position; stderr names each alternative
+  that matched on some of its terms only.
+
+The match on some terms is the command's. The Python function `api.search`
+asks for it with `partial_match="any-term"`, as the command does; its
+default, `partial_match="subsets"`, is what the function did before the
+command changed and is unchanged: where no node holds all terms of a query
+of three or more terms, subsets of the terms are tried, from one term fewer
+down to half the terms and at most 50 queries, and the nodes holding all
+terms of the first subset that matches anything are returned; a query of
+two terms that no node holds together returns nothing. The MCP `search`
+tool, `ask` (its beliefs) and `repair` (its candidate premises) call the
+function with its default and are unchanged.
+
+Limits:
+
+- The index returns at most 200 matches for one query or one alternative,
+  on all terms or on some. The cap is applied before the namespace,
+  visibility and tag filters: where more than 200 nodes outside the filter
+  hold a term, a filtered search can print `No results found.`, with no
+  line on stderr, although a node inside the filter holds the term too
+  (this was so before the match on some terms, which more nodes satisfy and
+  which makes it likelier).
+- Stderr carries the line on a some-terms match only where one of those
+  matches passes the filters (an OUT one counts).
+- A match on some terms may share a single common word with the query. The
+  rank puts such nodes after those sharing more or rarer words, and the
+  line on stderr is the only sign that the matches are of this kind; a
+  caller of `api.search` learns it from the `relaxed` list it passes.
+- Whether a query is matched on all terms or on some is decided before
+  `--show-out`, `--namespace`, `--visible-to` and the tag filters apply: a
+  query whose only all-terms match is OUT, in another namespace or not
+  visible prints `No results found.` and is not matched on some terms.
+- `reasons lookup` has a matching of its own (every word as a substring of
+  a node's block; for a query of three or more words, then subsets of them
+  down to half) and does not list nodes by some terms as `search` does.
+- With PostgreSQL (`--pg`) `search` lists only the nodes whose text holds
+  all words of the query or whose ID contains the query, at most 20: there
+  is no match on some terms, no alternative between pipes, no substring
+  match on texts and no line on stderr.
 
 ## Semantic search
 

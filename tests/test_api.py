@@ -386,6 +386,18 @@ class TestFtsSearch:
         result = api.search("sandbox quantum", db_path=db_path, format="compact")
         assert "a" not in result
 
+    def test_some_terms_where_no_node_holds_all(self, db_path):
+        api.add_node("a", "sandbox access expires after 21 days", db_path=db_path)
+        result = api.search("sandbox access duration expiration", db_path=db_path,
+                            partial_match="any-term")
+        assert "a" in result
+
+    def test_two_terms_fall_back_to_some_terms(self, db_path):
+        api.add_node("a", "sandbox access expires", db_path=db_path)
+        result = api.search("sandbox quantum", db_path=db_path, format="compact",
+                            partial_match="any-term")
+        assert "a" in result
+
     def test_no_false_positives(self, db_path):
         api.add_node("a", "the quick brown fox", db_path=db_path)
         result = api.search("quantum computing blockchain", db_path=db_path, format="compact")
@@ -436,6 +448,23 @@ class TestFtsSearch:
         with mock_patch("reasons.api._fts_query", side_effect=counting_fts_query):
             _fts_search(query, db_path)
         assert call_count[0] <= 51
+
+    def test_long_query_runs_two_queries(self, db_path):
+        from reasons.api import _fts_search, _fts_query
+        from unittest.mock import patch as mock_patch
+        api.add_node("a", "alpha beta gamma delta", db_path=db_path)
+        query = " ".join(f"term{i}" for i in range(20))
+        call_count = [0]
+        original_fts_query = _fts_query
+
+        def counting_fts_query(conn, terms, **kwargs):
+            call_count[0] += 1
+            return original_fts_query(conn, terms, **kwargs)
+
+        with mock_patch("reasons.api._fts_query", side_effect=counting_fts_query):
+            _fts_search(query, db_path, partial_match="any-term")
+        # all terms, then some terms: the number of terms adds no query
+        assert call_count[0] == 2
 
     def test_depth_1_includes_direct_antecedents(self, db_path):
         api.add_node("premise", "Propagation uses BFS", db_path=db_path)

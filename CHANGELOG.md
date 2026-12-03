@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - Refusing model calls: `REASONS_NO_MODEL` or `reasons model-calls refuse [--except-embeddings]` (a level kept in the store, read before every model call and carried by export and import) makes every model-calling command exit 3 before anything is sent; the API raises `ModelCallsRefused`
 
+### Changed
+- `reasons search` (the command, SQLite): where no node holds all terms of a query of two or more terms, the nodes holding at least one are listed, by FTS5 rank and then by ID, and stderr names the query; a query with an all-terms match prints what it did. The command asks for this with the new `partial_match="any-term"` of `api.search`, which then appends such a query, or alternative of a pipe query, to an optional `relaxed` list. The function's default, `partial_match="subsets"`, is the search over subsets of the terms it had (at most 50 queries, down to half the terms, none for two terms): the Python API without the parameter, the MCP `search` tool, `ask` and `repair` are unchanged
+
 ## [0.18.0] - 2026-04-25
 
 ### Added

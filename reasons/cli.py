@@ -1811,14 +1811,25 @@ def cmd_search(args):
     offset = getattr(args, "offset", 0)
     regex = getattr(args, "regex", False)
     out_hidden: list[str] = []
+    relaxed: list[str] = []
     result = api.search(args.query, visible_to=_parse_visible_to(args), format=fmt,
                         include_out=include_out, sort=sort, namespace=namespace,
                         tag=_parse_tag_filters(args),
                         limit=limit, offset=offset, regex=regex,
                         out_hidden=out_hidden,
+                        partial_match="any-term", relaxed=relaxed,
                         **_backend_kwargs(args))
     print(result)
+    _print_relaxed(relaxed)
     _print_out_hidden(out_hidden)
+
+
+def _print_relaxed(relaxed):
+    """Say on stderr which queries matched on some of their terms only (stdout unchanged)."""
+    if relaxed:
+        named = ", ".join(f'"{q}"' for q in relaxed)
+        print(f"no node matches all terms of {named}; matched on some of them",
+              file=sys.stderr)
 
 
 def _print_out_hidden(out_hidden):
@@ -4554,7 +4565,10 @@ def main():
 
     # search
     p = sub.add_parser("search", help="Search nodes using full-text search with neighbor expansion")
-    p.add_argument("query", help="Search terms (FTS5 all-terms matching). Use pipes for OR: term1|term2")
+    p.add_argument("query",
+                   help="Search terms (FTS5): nodes holding all terms, best rank first; where "
+                        "no node holds them all, nodes holding some of them, by rank, and "
+                        "stderr says so. Use pipes for OR: term1|term2")
     p.add_argument("--format", choices=["markdown", "json", "minimal", "names-only"], default="markdown",
                    help="Output format (default: markdown)")
     p.add_argument("--sort", choices=["relevance", "newest", "oldest"], default="relevance",

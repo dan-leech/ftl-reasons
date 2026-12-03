@@ -3730,18 +3730,26 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
            offset: int = 0,
            regex: bool = False,
            out_hidden: list[str] | None = None,
+           partial_match: str = "subsets",
+           relaxed: list[str] | None = None,
            pg_conninfo=None, domain_id=None) -> str:
     """Search nodes using full-text search with neighbor expansion.
 
-    Uses SQLite FTS5 for ranked all-terms matching by default. Returns matched nodes
-    plus their neighbors (dependencies and dependents) formatted as readable markdown.
+    Uses SQLite FTS5: the nodes that hold all terms of the query, best rank
+    first; where no node holds them all, what partial_match names. Returns
+    matched nodes plus their neighbors (dependencies and dependents)
+    formatted as readable markdown.
 
     Supports OR queries via pipes (|) and regex patterns via --regex flag.
+    Each alternative of a pipe query is searched as a query of its own.
 
-    Falls back to substring matching if FTS5 table is not available.
+    Falls back to substring matching of the whole query (or alternative)
+    where the index returns nothing for it or the FTS5 table is not
+    available.
 
     Args:
-        query: search terms (FTS5 matches all terms in any order).
+        query: search terms (stop words and one-character words are
+               dropped; all terms in any order).
                Use pipes (|) for OR logic: "term1|term2"
                Use --regex for regex patterns: test.*plan
         visible_to: only return nodes whose access_tags are a subset
@@ -3760,9 +3768,33 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
             limit and offset) are appended to it; nothing for a query
             without word characters unless regex is set (SQLite backend
             only)
+        partial_match: what is returned where no node holds all terms of
+            the query (SQLite backend only).
+            "subsets" (default): for a query of three or more terms, the
+            nodes holding all terms of a subset of them; subsets are
+            tried from one term fewer down to half the terms, at most 50
+            queries, and the first subset that matches anything is the
+            result. Nothing for a query of two terms.
+            "any-term": for a query of two or more terms, the nodes
+            holding at least one of them, by rank and then by ID; a node
+            sharing more of the query's rarer terms comes earlier. The
+            search command asks for this.
+        relaxed: with partial_match="any-term", if a list is given, the
+            query (for a pipe query, each alternative) that no node
+            holds all terms of is appended to it when its matches are
+            the nodes holding some of its terms and one of them passes
+            the namespace, visibility and tag filters (an OUT one
+            counts, as for out_hidden; before limit and offset). The
+            returned string is the same with and without the list.
+            Nothing is appended with partial_match="subsets" (SQLite
+            backend only)
 
     Returns: formatted string with matched nodes and neighbors
+    Raises: ValueError for an unknown partial_match
     """
+    if partial_match not in _PARTIAL_MATCH_MODES:
+        raise ValueError(f"partial_match must be one of {_PARTIAL_MATCH_MODES}, "
+                         f"got {partial_match!r}")
     if pg_conninfo:
         if depth != 1:
             raise NotImplementedError("depth is not supported with PostgreSQL")
@@ -3772,13 +3804,15 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
                             query=query, visible_to=visible_to, format=format,
                             include_out=include_out)
     with _with_network(db_path) as net:
+        # query or alternative -> its matches, where they hold some terms only
+        some_terms: dict[str, list[str]] = {}
         if regex:
             _warn_regex_experimental()
             matched_ids = _regex_search(query, net)
         elif "|" in query:
-            matched_ids = _or_search(query, db_path, net)
+            matched_ids = _or_search(query, db_path, net, partial_match, some_terms)
         else:
-            matched_ids = _fts_search(query, db_path)
+            matched_ids = _fts_search(query, db_path, partial_match, some_terms)
 
             # Fallback to substring if FTS returned nothing or isn't available
             if not matched_ids:
@@ -3802,6 +3836,9 @@ def search(query: str, visible_to: list[str] | None = None, db_path: str = DEFAU
             if ids and tag:
                 ids = _filter_by_tags(ids, tag, db_path)
             return ids
+
+        if relaxed is not None:
+            relaxed.extend(q for q, ids in some_terms.items() if _filter(ids))
 
         # Filter OUT beliefs unless explicitly requested
         if not include_out:
@@ -4085,12 +4122,26 @@ def similar(
     }
 
 
-def _fts_query(conn, terms: list[str], limit: int = 200) -> list[str]:
-    fts_query = " ".join(f'"{t}"' for t in terms)
-    cursor = conn.execute(
-        "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY rank LIMIT ?",
-        (fts_query, limit),
-    )
+def _fts_query(conn, terms: list[str], limit: int = 200,
+               any_term: bool = False) -> list[str]:
+    """IDs of the nodes that hold every term, best FTS5 rank first.
+
+    With any_term, IDs of the nodes that hold at least one of the terms, by
+    rank and then by ID, so that nodes of equal rank come in one order.
+    Each term is quoted: an FTS5 keyword is matched as a word and a
+    hyphenated word as a phrase of its parts.
+    """
+    quoted = [f'"{t}"' for t in terms]
+    if any_term:
+        cursor = conn.execute(
+            "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY rank, id LIMIT ?",
+            (" OR ".join(quoted), limit),
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY rank LIMIT ?",
+            (" ".join(quoted), limit),
+        )
     return [row[0] for row in cursor.fetchall()]
 
 
@@ -4115,8 +4166,30 @@ _STOP_WORDS = frozenset({
 })
 
 
-def _fts_search(query: str, db_path: str) -> list[str]:
-    """Search using FTS5 full-text index with porter stemming and progressive relaxation."""
+_PARTIAL_MATCH_MODES = ("subsets", "any-term")
+
+
+def _fts_search(query: str, db_path: str, partial_match: str = "subsets",
+                some_terms: dict[str, list[str]] | None = None) -> list[str]:
+    """Search the FTS5 full-text index (porter stemming, stop words dropped).
+
+    Returns the nodes that hold every term of the query, best rank first.
+    Where no node holds them all, partial_match names the result:
+
+    "subsets" (default): progressive relaxation for a query of three or
+        more terms. Subsets of the terms are tried from one term fewer
+        down to half the terms, at most 50 queries, and the nodes holding
+        all terms of the first subset that matches anything are returned.
+        Nothing for a query of two terms.
+    "any-term": for a query of two or more terms, the nodes that hold at
+        least one, by rank and then by ID: a node sharing more of the
+        query's rarer terms comes earlier. No subsets are tried.
+
+    A query none of whose terms is in the index returns nothing.
+
+    some_terms: if a dict is given and the result came from the any-term
+        query, the result is stored in it under the query.
+    """
     try:
         conn = sqlite3.connect(db_path)
         try:
@@ -4130,6 +4203,13 @@ def _fts_search(query: str, db_path: str) -> list[str]:
                 return []
 
             results = _fts_query(conn, terms)
+
+            if partial_match == "any-term":
+                if not results and len(terms) > 1:
+                    results = _fts_query(conn, terms, any_term=True)
+                    if results and some_terms is not None:
+                        some_terms[query] = results
+                return results
 
             _MAX_RELAXATION_QUERIES = 50
             if not results and len(terms) > 2:
@@ -4161,15 +4241,21 @@ def _substring_search(query: str, net) -> list[str]:
     return results
 
 
-def _or_search(query: str, db_path: str, net) -> list[str]:
-    """Search with OR logic: split on pipes and union the ranked results."""
+def _or_search(query: str, db_path: str, net, partial_match: str = "subsets",
+               some_terms: dict[str, list[str]] | None = None) -> list[str]:
+    """Search with OR logic: split on pipes and union the ranked results.
+
+    Each alternative is searched as a query of its own (see _fts_search
+    for partial_match and some_terms), then by substring where that finds
+    nothing.
+    """
     terms = [t.strip() for t in query.split("|") if t.strip()]
     if not terms:
         return []
 
     ranked_lists = []
     for term in terms:
-        matched = _fts_search(term, db_path)
+        matched = _fts_search(term, db_path, partial_match, some_terms)
         if not matched:
             matched = _substring_search(term, net)
         ranked_lists.append(matched)
