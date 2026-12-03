@@ -284,7 +284,12 @@ reasons review-source parser-strict --keep-out --by alice --note "unknown keys a
 has retracted it since: each break gives the retraction an id, and any later
 retraction (`reasons retract`, even in the same second) replaces it. Such a
 node stays OUT with its own reason, and the review says why it was not
-restored. Where the old text cannot be read (no pinned commit, or a commit
+restored. A retraction or removal that `sync-agent` brings after the break,
+or a merge that takes the file's retracted node, counts as a later
+retraction. A command that ends the retraction instead (`assert`,
+`add-justification`, `convert-to-premise`, a sync that brings the node IN)
+ends the break's claim: the node no longer awaits review, and the next
+`check-sources` judges it again. Where the old text cannot be read (no pinned commit, or a commit
 the repository does not hold), `--accept` asks for `--lines START END`
 instead of re-pinning to numbers that may now hold other text.
 
@@ -305,10 +310,18 @@ reasons check-sources --retract  # lines 3-4 changed since 1f2e3d: parser-strict
 A quotation record travels the same way: `reasons record-quotes ID --was-seen --quote "..."`
 in the build script, as `record-quotes` and `review-source --accept` print it.
 After a review or a move, paste the new pin and record into the data. Pins,
-quotation records and break records travel with `export`, `import-json` and
-`merge`, and a break that arrives that way is reviewed and restored as in the
-store that made it; `import-agent` and `sync-agent` carry the pins and the
-quotation records. These commands are SQLite only.
+quotation records and break records travel with `export` and `import-json`,
+and with `merge` for a node the store does not hold yet or whose state the
+strategy takes from the file (`--strategy theirs`, or `newest` where the
+file's node is the newer); a break that arrives that way is reviewed and
+restored as in the store that made it. Under `--strategy ours`, `newest`
+where the store's node is the newer, and `interactive`, the store's node
+stays as it is and the file's break does not arrive; `import-json` skips a
+node the store already holds. `import-agent` and `sync-agent` carry the pins
+and the quotation records but not the token of a peer's break: the node
+arrives retracted and `review-source --pending` lists it, yet `--accept`
+re-pins it without restoring it, since that retraction is the peer's to lift.
+These commands are SQLite only.
 
 ## Commands
 
