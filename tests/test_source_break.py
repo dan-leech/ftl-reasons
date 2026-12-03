@@ -684,6 +684,22 @@ class TestAbsentFile:
         assert _evidence(db, "loose")[0]["kind"] == "source_gone"
         assert _tv(db, "loose") == "OUT"
 
+    def test_a_file_without_a_pinned_commit_deleted_in_the_working_tree_alone_is_unresolved(
+            self, repo, db):
+        # The node of the case above: a committed, unchanged file, cited by
+        # its whole-file hash alone. It is deleted and no commit removes it:
+        # HEAD's tree still holds it, so history records no removal, though
+        # the commit that added it holds a file with the recorded hash.
+        _write(repo / "notes.md", ["a note"])
+        _commit(repo, "notes")
+        _premise(db, "loose", "claim on the notes", source="notes.md")
+        _keep_root_trusted(repo, db)
+        meta = _meta(db, "loose")
+        assert "pinned_sha" not in meta and "pinned_lines" not in meta
+        assert api.show_node("loose", db_path=db)["source_hash"]
+        (repo / "notes.md").unlink()
+        _assert_absent_are_unresolved(db, ["loose"], ["loose", "other"])
+
     def test_a_file_deleted_in_the_working_tree_alone_is_unresolved(self, repo, db):
         _strict_network(db)
         _keep_root_trusted(repo, db)
