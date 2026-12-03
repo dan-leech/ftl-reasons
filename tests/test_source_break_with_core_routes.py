@@ -604,6 +604,7 @@ class TestSourceCommandsCallNoModel:
             for node in ast.walk(ast.parse(inspect.getsource(module))):
                 if isinstance(node, ast.ImportFrom):
                     names.add(node.module or "")
+                    names.update(alias.name for alias in node.names)
                 elif isinstance(node, ast.Import):
                     names.update(alias.name for alias in node.names)
             assert not names & {"llm", "embeddings", "model_calls", "urllib.request",
