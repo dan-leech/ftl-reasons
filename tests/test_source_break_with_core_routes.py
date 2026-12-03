@@ -13,7 +13,9 @@ leaves what an assert leaves, a ground survives every import route and is
 judged in the receiving store's own repository, a break carries the mark
 with its time and comes back from an export still restorable, each
 command keeps its own exit codes, and none of the four commands calls a
-model, so neither switch refuses them.
+model, so neither switch refuses them. A command that ends the retraction
+a break made (assert, add-justification, convert-to-premise) ends the
+break's claim on the node: no token and no record awaiting review remain.
 """
 
 import json
@@ -399,6 +401,125 @@ class TestBreakTravels:
         result = api.review_source("strict", accept=True, reviewer="alice", db_path=target)
         assert result["restored"] is True
         assert _tv(target, "parser-safe") == "IN"
+
+
+# --- Another command that ends the retraction ends the break's claim ---
+
+
+ENDED_WHY = "the retraction its break made was ended by another command"
+
+
+def claim(db, node_id):
+    """(value, mark, time, token held, record status) of a node."""
+    node = api.export_network(db_path=db)["nodes"][node_id]
+    meta = node["metadata"]
+    return (node["truth_value"], node["retracted"], node["retracted_at"],
+            "retract_token" in meta, meta.get("source_break", {}).get("status"))
+
+
+def preview(db, node_id):
+    result = api.review_source(node_id, db_path=db)
+    return result["would_restore"], result["not_restored_why"]
+
+
+class TestAnotherCommandEndsTheBreak:
+
+    def test_a_break_holds_its_claim_until_then(self, origin):
+        db = broken_store(origin)
+        value, mark, time, token, status = claim(db, "strict")
+        assert (value, mark, bool(time), token, status) == \
+            ("OUT", True, True, True, "awaiting_review")
+        assert preview(db, "strict") == (True, None)
+
+    def test_add_justification_on_a_broken_node(self, origin):
+        db = broken_store(origin)
+        out, err, code = run_cli("add-justification", "strict", "--sl", "cache", db_path=db)
+        assert code == 0, err
+        assert claim(db, "strict") == ("IN", False, "", False, "ended")
+        assert api.awaiting_review(db_path=db) == []
+        out, _, _ = run_cli("review-source", "--pending", db_path=db)
+        assert "Nothing awaits review." in out
+        assert preview(db, "strict") == (False, ENDED_WHY)
+
+        # OUT again by its justification alone: nothing retracted it again,
+        # and the preview does not say so.
+        api.retract_node("cache", reason="withdrawn", db_path=db)
+        assert claim(db, "strict") == ("OUT", False, "", False, "ended")
+        would_restore, why = preview(db, "strict")
+        assert (would_restore, why) == (False, ENDED_WHY)
+        out, _, code = run_cli("review-source", "strict", db_path=db)
+        assert code == 0 and "retracted again" not in out
+        assert f"it would not restore: {ENDED_WHY}" in out
+        out, _, _ = run_cli("explain", "strict", db_path=db)
+        assert "awaiting review" not in out and "text of lines 3-4" not in out
+        out, _, _ = run_cli("show", "strict", db_path=db)
+        assert "Source break" not in out
+
+    def test_convert_to_premise_on_a_broken_node(self, origin):
+        db = store_in(origin)
+        _premise(db, "cache", "Writes flush the cache", 7, 7)
+        api.add_node("strict", "The parser is strict", sl="cache", source="guide.md",
+                     db_path=db)
+        api.hash_sources(db_path=db)
+        api.pin_lines("strict", 3, 4, db_path=db)
+        _edit(origin, 3, LENIENT)
+        _commit(origin, "lenient")
+        out, err, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3 and "Retracted strict" in out
+        assert claim(db, "strict")[3:] == (True, "awaiting_review")
+
+        out, err, code = run_cli("convert-to-premise", "strict", db_path=db)
+        assert code == 0, err
+        assert claim(db, "strict") == ("IN", False, "", False, "ended")
+        assert api.awaiting_review(db_path=db) == []
+        assert preview(db, "strict") == (False, ENDED_WHY)
+
+    def test_assert_on_a_broken_node(self, origin):
+        db = broken_store(origin)
+        api.assert_node("strict", db_path=db)
+        assert claim(db, "strict") == ("IN", False, "", False, "ended")
+        assert api.awaiting_review(db_path=db) == []
+        assert preview(db, "strict") == (False, ENDED_WHY)
+
+    def test_the_ground_is_judged_again_after_the_claim_ended(self, origin):
+        db = broken_store(origin)
+        run_cli("add-justification", "strict", "--sl", "cache", db_path=db)
+        out, _, code = run_cli("check-sources", "--retract", db_path=db)
+        assert code == 3 and "Retracted strict" in out
+        value, mark, time, token, status = claim(db, "strict")
+        assert (value, mark, bool(time), token, status) == \
+            ("OUT", True, True, True, "awaiting_review")
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is True
+        assert claim(db, "strict") == ("IN", False, "", False, "reviewed")
+
+    def test_accept_after_the_claim_ended_re_pins_and_restores_nothing(self, origin):
+        db = broken_store(origin)
+        run_cli("add-justification", "strict", "--sl", "cache", db_path=db)
+        api.retract_node("cache", reason="withdrawn", db_path=db)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert (result["restored"], result["not_restored_why"]) == (False, ENDED_WHY)
+        assert claim(db, "strict") == ("OUT", False, "", False, "reviewed")
+
+    @pytest.mark.parametrize("command", ["add_justification", "convert_to_premise",
+                                         "assert_node"])
+    def test_the_network_ends_a_retraction_in_one_place(self, command):
+        net = Network()
+        net.add_node("q", "premise")
+        net.add_node("p", "derived", justifications=[_sl(["q"])])
+        net.retract("p", reason="broken", token="t1")
+        net.nodes["p"].metadata["source_break"] = {
+            "status": "awaiting_review", "break_id": "t1", "reason": "broken"}
+        if command == "add_justification":
+            net.add_justification("p", _sl(["q"]))
+        else:
+            getattr(net, command)("p")
+        node = net.nodes["p"]
+        assert (node.truth_value, node.retracted_at) == ("IN", "")
+        assert "_retracted" not in node.metadata and "retract_token" not in node.metadata
+        record = node.metadata["source_break"]
+        assert record["status"] == "ended" and record["ended_at"]
+        assert net.restore("p", "t1") == []
 
 
 # --- Each command keeps its own exit codes ---

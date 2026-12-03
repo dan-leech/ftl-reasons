@@ -624,8 +624,8 @@ class PgApi:
             net = self._network(cur)
             node = net.nodes[node_id]
             old_value = node.truth_value
-            if node.metadata.pop("_retracted", None):
-                node.retracted_at = ""
+            if node.metadata.get("_retracted"):
+                net._clear_retraction(node)
             node.truth_value = net._evaluate(node)
             net._log("add-justification", node_id, node.truth_value)
             changed = net._settle(node_id, old_value)
@@ -1817,8 +1817,8 @@ class PgApi:
             net = self._network(cur)
             node = net.nodes[node_id]
             old_value = node.truth_value
-            if node.metadata.pop("_retracted", None):
-                node.retracted_at = ""
+            if node.metadata.get("_retracted"):
+                net._clear_retraction(node)
             new_value = net._evaluate(node)
             if old_value != new_value:
                 node.truth_value = new_value

@@ -623,7 +623,7 @@ def cmd_show(args):
         print(f"\nRetract reason: {node['metadata']['retract_reason']}")
 
     record = node["metadata"].get("source_break")
-    if record and record.get("status") != "reviewed":
+    if record and record.get("status") not in ("reviewed", "ended"):
         print(f"\nSource break ({record['status'].replace('_', ' ')}):")
         _print_source_break(record, node["id"], "  ")
 

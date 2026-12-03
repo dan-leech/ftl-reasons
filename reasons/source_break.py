@@ -65,6 +65,10 @@ from .network import Network
 AWAITING = "awaiting_review"
 REVIEWED = "reviewed"
 KEPT_OUT = "kept_out"
+# Set by Network._clear_retraction: another command ended the retraction the
+# break made (assert, add-justification, convert-to-premise, a sync that
+# brings the node IN), so the record no longer awaits a review.
+ENDED = "ended"
 
 
 def _now() -> str:
@@ -941,6 +945,8 @@ def why_not_restored(node, record: dict | None) -> str | None:
     meta = node.metadata or {}
     if record is None:
         return "it was not retracted by check-sources"
+    if record.get("status") == ENDED:
+        return "the retraction its break made was ended by another command"
     if record.get("status") != AWAITING:
         return f"its break was already {record.get('status', '').replace('_', ' ')}"
     if node.truth_value == "IN" and not meta.get("_retracted"):

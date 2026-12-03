@@ -262,9 +262,8 @@ class Network:
         node = self.nodes[node_id]
         self.unsettled, self.undecided = [], []
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        node.metadata.pop("retract_token", None)
-        if node.metadata.pop("_retracted", None):
-            node.retracted_at = ""
+        if node.metadata.get("_retracted"):
+            self._clear_retraction(node)
             node.updated_at = now
         old_value = node.truth_value
         new_value = self._evaluate(node)
@@ -290,11 +289,22 @@ class Network:
 
     @staticmethod
     def _clear_retraction(node: Node) -> None:
-        """Clear a node's retraction mark and its retraction time together,
-        and with them the token that named the retraction (see retract)."""
+        """End a node's retraction: every command that ends one ends it here.
+
+        The mark and its time are cleared together, and with them what
+        named the retraction: the token (see retract), and the claim of a
+        break record still awaiting review (metadata ``source_break``,
+        written by check-sources --retract), which is closed as ended,
+        since no review can lift a retraction that is gone.
+        """
         node.metadata.pop("_retracted", None)
         node.metadata.pop("retract_token", None)
         node.retracted_at = ""
+        record = node.metadata.get("source_break")
+        if isinstance(record, dict) and record.get("status") == "awaiting_review":
+            node.metadata["source_break"] = {
+                **record, "status": "ended",
+                "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
     def restore(self, node_id: str, token: str) -> list[str]:
         """Undo the retraction made with token, and only that one.
@@ -662,8 +672,8 @@ class Network:
         self._inherit_access_tags(node)
         self._propagate_access_tags(node_id)
 
-        if node.metadata.pop("_retracted", None):
-            node.retracted_at = ""
+        if node.metadata.get("_retracted"):
+            self._clear_retraction(node)
         node.truth_value = self._evaluate(node)
         self._log("add-justification", node_id, node.truth_value)
         changed = self._settle(node_id, old_value)
@@ -844,8 +854,8 @@ class Network:
 
         node.justifications = []
         node.supporting_justification = None
-        if node.metadata.pop("_retracted", None):
-            node.retracted_at = ""
+        if node.metadata.get("_retracted"):
+            self._clear_retraction(node)
 
         # A premise is IN by default
         old_value = node.truth_value
@@ -1231,9 +1241,12 @@ class Network:
         node = self.nodes[node_id]
         steps = []
 
-        # A break by check-sources (or a review that kept the node out): the evidence.
+        # A break by check-sources (or a review that kept the node out): the
+        # evidence, unless its review restored the node or another command
+        # ended the retraction it made.
         record = node.metadata.get("source_break")
-        if not (node.truth_value == "OUT" and record and record.get("status") != "reviewed"):
+        if not (node.truth_value == "OUT" and record
+                and record.get("status") not in ("reviewed", "ended")):
             record = None
 
         if not node.justifications:
