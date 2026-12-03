@@ -16,6 +16,9 @@ command keeps its own exit codes, and none of the four commands calls a
 model, so neither switch refuses them. A command that ends the retraction
 a break made (assert, add-justification, convert-to-premise) ends the
 break's claim on the node: no token and no record awaiting review remain.
+A retraction that arrives from elsewhere after a break (sync-agent, a merge
+that takes theirs) is a later retraction, which the review of the break
+does not undo.
 """
 
 import json
@@ -520,6 +523,193 @@ class TestAnotherCommandEndsTheBreak:
         record = node.metadata["source_break"]
         assert record["status"] == "ended" and record["ended_at"]
         assert net.restore("p", "t1") == []
+
+
+# --- A retraction that arrives from elsewhere ends the break's claim ---
+
+
+WITHDRAWN = "remote withdrew it"
+
+
+def again(reason):
+    return f"it was retracted again after the break ({reason})"
+
+
+def peer_store(repo, derived=False):
+    """The peer's store: strict pinned to 3-4, a premise or resting on cache."""
+    db = store_in(repo)
+    _premise(db, "cache", "Writes flush the cache", 7, 7)
+    if derived:
+        api.add_node("strict", "The parser is strict", sl="cache", source="guide.md",
+                     db_path=db)
+        api.hash_sources(db_path=db)
+        api.pin_lines("strict", 3, 4, db_path=db)
+    else:
+        _premise(db, "strict", "The parser is strict", 3, 4)
+    return db
+
+
+def broken_here(origin, tmp_path, derived=False):
+    """The peer's store imported with import-agent into a clone, where line 3
+    then changes and check-sources --retract breaks peer:strict. Returns
+    (the peer's store, the receiving store)."""
+    theirs = clone_of(origin, "theirs")
+    peer = peer_store(origin, derived)
+    target = store_in(theirs)
+    api.import_agent("peer", export_of(peer, tmp_path / "first.json"), db_path=target)
+    _edit(theirs, 3, LENIENT)
+    _commit(theirs, "lenient")
+    out, err, code = run_cli("check-sources", "--retract", db_path=target)
+    assert code == 3 and "Retracted peer:strict" in out, (out, err)
+    assert claim(target, "peer:strict")[3:] == (True, "awaiting_review")
+    assert preview(target, "peer:strict") == (True, None)
+    return peer, target
+
+
+def reason_of(db, node_id):
+    return api.show_node(node_id, db_path=db)["metadata"].get("retract_reason")
+
+
+class TestARemoteRetractionEndsTheBreak:
+
+    @pytest.mark.parametrize("derived", [False, True], ids=["premise", "derived"])
+    def test_sync_agent_brings_the_remote_retraction_as_a_later_one(
+            self, derived, origin, tmp_path):
+        peer, target = broken_here(origin, tmp_path, derived)
+        api.retract_node("strict", reason=WITHDRAWN, db_path=peer)
+        second = export_of(peer, tmp_path / "second.json")
+        api.sync_agent("peer", second, db_path=target)
+
+        value, mark, time, token, status = claim(target, "peer:strict")
+        assert (value, mark, bool(time), token) == ("OUT", True, True, False)
+        assert reason_of(target, "peer:strict") == WITHDRAWN
+        assert preview(target, "peer:strict") == (False, again(WITHDRAWN))
+
+        out, err, code = run_cli("review-source", "peer:strict", "--accept", "--by", "alice",
+                                 db_path=target)
+        assert code == 0, err
+        assert f"Not restored: {again(WITHDRAWN)}." in out and "Restored" not in out
+        assert claim(target, "peer:strict")[:2] == ("OUT", True)
+        assert reason_of(target, "peer:strict") == WITHDRAWN
+
+        # The same file again changes nothing more.
+        before = claim(target, "peer:strict")
+        api.sync_agent("peer", second, db_path=target)
+        assert claim(target, "peer:strict") == before
+
+    def test_a_remote_retraction_without_a_reason_names_the_agent(self, origin, tmp_path):
+        peer, target = broken_here(origin, tmp_path)
+        api.retract_node("strict", db_path=peer)
+        api.sync_agent("peer", export_of(peer, tmp_path / "second.json"), db_path=target)
+        assert claim(target, "peer:strict")[:2] + claim(target, "peer:strict")[3:4] == \
+            ("OUT", True, False)
+        assert preview(target, "peer:strict") == (False, again("retracted by peer"))
+        result = api.review_source("peer:strict", accept=True, reviewer="alice",
+                                   db_path=target)
+        assert result["restored"] is False
+        assert _tv(target, "peer:strict") == "OUT"
+
+    def test_a_node_the_remote_removed_is_not_restored(self, origin, tmp_path):
+        peer, target = broken_here(origin, tmp_path)
+        data = api.export_network(db_path=peer)
+        del data["nodes"]["strict"]
+        second = tmp_path / "second.json"
+        second.write_text(json.dumps(data))
+        result = api.sync_agent("peer", str(second), db_path=target)
+        assert result["beliefs_removed"] == 1
+        assert claim(target, "peer:strict")[:2] + claim(target, "peer:strict")[3:4] == \
+            ("OUT", True, False)
+        assert preview(target, "peer:strict") == (False, again("removed by peer"))
+        result = api.review_source("peer:strict", accept=True, reviewer="alice",
+                                   db_path=target)
+        assert result["restored"] is False
+        assert _tv(target, "peer:strict") == "OUT"
+
+    def test_a_sync_that_brings_the_node_in_ends_the_claim(self, origin, tmp_path):
+        peer, target = broken_here(origin, tmp_path)
+        api.sync_agent("peer", export_of(peer, tmp_path / "second.json"), db_path=target)
+        assert claim(target, "peer:strict") == ("IN", False, "", False, "ended")
+        assert api.awaiting_review(db_path=target) == []
+        assert preview(target, "peer:strict") == (False, ENDED_WHY)
+
+    def test_import_agent_skips_a_node_already_here(self, origin, tmp_path):
+        # import-agent adds nodes and never updates one: the remote's
+        # retraction does not arrive by it, with or without a break here.
+        peer, target = broken_here(origin, tmp_path)
+        before = claim(target, "peer:strict")
+        api.retract_node("strict", reason=WITHDRAWN, db_path=peer)
+        second = export_of(peer, tmp_path / "second.json")
+        result = api.import_agent("peer", second, db_path=target)
+        assert (result["claims_imported"], result["claims_skipped"]) == (0, 2)
+        assert claim(target, "peer:strict") == before
+        assert reason_of(target, "peer:strict") != WITHDRAWN
+        # It arrives by sync-agent, and ends the claim then.
+        api.sync_agent("peer", second, db_path=target)
+        assert preview(target, "peer:strict") == (False, again(WITHDRAWN))
+
+    def test_import_json_skips_a_node_already_here(self, origin, tmp_path):
+        theirs = clone_of(origin, "theirs")
+        db = broken_store(origin)
+        remote = store_in(theirs)
+        api.add_node("strict", "The parser is strict", source="guide.md", db_path=remote)
+        api.retract_node("strict", reason=WITHDRAWN, db_path=remote)
+        before = claim(db, "strict")
+        result = api.import_json(export_of(remote, tmp_path / "remote.json"), db_path=db)
+        assert result["nodes_imported"] == 0
+        assert claim(db, "strict") == before
+        assert preview(db, "strict") == (True, None)
+
+
+def merged_over_a_break(origin, tmp_path, strategy, theirs_updated=None):
+    """Ours holds strict broken by check-sources; theirs holds it retracted by
+    hand. Returns ours after the merge with the given strategy."""
+    theirs = clone_of(origin, "theirs")
+    db = broken_store(origin)
+    remote = store_in(theirs)
+    _premise(remote, "strict", "The parser is strict", 3, 4)
+    _premise(remote, "cache", "Writes flush the cache", 7, 7)
+    api.add_node("parser-safe", "Bad input cannot reach the core", sl="strict",
+                 db_path=remote)
+    api.retract_node("strict", reason=WITHDRAWN, db_path=remote)
+    data = api.export_network(db_path=remote)
+    if theirs_updated:
+        data["nodes"]["strict"]["updated_at"] = theirs_updated
+    exported = tmp_path / "remote.json"
+    exported.write_text(json.dumps(data))
+    api.merge_networks(str(exported), strategy=strategy, db_path=db)
+    return db
+
+
+class TestAMergedRetractionEndsTheBreak:
+
+    @pytest.mark.parametrize("strategy, theirs_updated", [
+        ("theirs", None), ("newest", "2999-01-01T00:00:00+00:00")],
+        ids=["theirs", "newest, theirs newer"])
+    def test_a_strategy_that_takes_theirs_takes_its_retraction(
+            self, strategy, theirs_updated, origin, tmp_path):
+        db = merged_over_a_break(origin, tmp_path, strategy, theirs_updated)
+        value, mark, time, token, status = claim(db, "strict")
+        assert (value, mark, bool(time), token, status) == ("OUT", True, True, False, None)
+        assert reason_of(db, "strict") == WITHDRAWN
+        assert api.awaiting_review(db_path=db) == []
+        assert preview(db, "strict") == (False, "it was not retracted by check-sources")
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is False
+        assert (_tv(db, "strict"), _tv(db, "parser-safe")) == ("OUT", "OUT")
+        assert reason_of(db, "strict") == WITHDRAWN
+
+    @pytest.mark.parametrize("strategy, theirs_updated", [
+        ("ours", None), ("newest", "2000-01-01T00:00:00+00:00"), ("interactive", None)],
+        ids=["ours", "newest, ours newer", "interactive"])
+    def test_a_strategy_that_keeps_ours_keeps_the_break(
+            self, strategy, theirs_updated, origin, tmp_path):
+        db = merged_over_a_break(origin, tmp_path, strategy, theirs_updated)
+        assert claim(db, "strict")[3:] == (True, "awaiting_review")
+        assert reason_of(db, "strict") != WITHDRAWN
+        assert preview(db, "strict") == (True, None)
+        result = api.review_source("strict", accept=True, reviewer="alice", db_path=db)
+        assert result["restored"] is True
+        assert (_tv(db, "strict"), _tv(db, "parser-safe")) == ("IN", "IN")
 
 
 # --- Each command keeps its own exit codes ---

@@ -370,10 +370,16 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
     beliefs_unchanged = 0
     retract_after = []
     assert_after = []
+    # Nodes the remote retracts or removes while a retraction made here
+    # with a token still claims them (a break by check-sources awaiting its
+    # review), each with the reason the remote's retraction is stored with.
+    after_a_break = {}
 
     for claim in ordered:
         node_id = f"{prefix}{claim['id']}"
         is_out = claim["is_out"]
+        remote_reason = (claim["metadata"].get("retract_reason")
+                         or f"retracted by {agent_name}")
 
         if node_id in network.nodes:
             node = network.nodes[node_id]
@@ -396,8 +402,10 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                 node.date = claim["date"]
                 changed = True
 
+            # A token names a retraction made in this store (Network.retract):
+            # the remote's is not taken over one, nor onto a node already here.
             for k, v in claim["metadata"].items():
-                if not k.startswith("_"):
+                if not k.startswith("_") and k != "retract_token":
                     node.metadata[k] = v
             node.metadata["imported_from"] = source_path
 
@@ -408,6 +416,8 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                 if not _justifications_match(node.justifications, new_justs):
                     _update_node_justifications(network, node_id, new_justs)
                     changed = True
+                if node.metadata.get("retract_token"):
+                    after_a_break[node_id] = remote_reason
                 retract_after.append(node_id)
             elif is_out:
                 # Preserve justifications so the node can resurrect when the
@@ -422,6 +432,9 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
                     changed = True
                 if not node.metadata.get("_retracted"):
                     network._mark_retracted(node)
+                    changed = True
+                elif node.metadata.get("retract_token"):
+                    after_a_break[node_id] = remote_reason
                     changed = True
                 if node.truth_value != "OUT":
                     node.truth_value = "OUT"
@@ -489,6 +502,9 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
         elif not node.metadata.get("_retracted"):
             network._mark_retracted(node)
             beliefs_removed += 1
+        elif node.metadata.get("retract_token"):
+            after_a_break[node_id] = f"removed by {agent_name}"
+            beliefs_removed += 1
 
     _fixup_dependents(network)
 
@@ -509,6 +525,15 @@ def _sync_claims(network, agent_name, claims, source_path, nogoods):
             else:
                 network._mark_retracted(node)
             beliefs_retracted += 1
+
+    # The remote's retraction of a node a break still claims is a later
+    # retraction. It goes through Network.retract, as a retraction by hand
+    # does: retract replaces the token, so the review of the break no
+    # longer restores the node against the remote.
+    for node_id, reason in after_a_break.items():
+        node = network.nodes[node_id]
+        if node.metadata.get("_retracted") and node.metadata.get("retract_token"):
+            network.retract(node_id, reason=reason)
 
     nogoods_imported = _import_nogoods(network, prefix, nogoods)
 
