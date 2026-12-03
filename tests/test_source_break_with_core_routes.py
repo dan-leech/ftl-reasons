@@ -632,6 +632,35 @@ class TestARemoteRetractionEndsTheBreak:
         assert api.awaiting_review(db_path=target) == []
         assert preview(target, "peer:strict") == (False, ENDED_WHY)
 
+    def test_a_peers_own_token_does_not_arrive_on_a_node_already_here(
+            self, origin, tmp_path):
+        # The peer breaks its own node, which is already here and IN. Every
+        # sync brings the peer's metadata again; its token names a retraction
+        # of the peer's store and is not taken, so the first sync retracts
+        # the node once and a later sync is not one more retraction.
+        theirs = clone_of(origin, "theirs")
+        peer = peer_store(origin)
+        target = store_in(theirs)
+        api.import_agent("peer", export_of(peer, tmp_path / "first.json"), db_path=target)
+        _edit(origin, 3, LENIENT)
+        _commit(origin, "lenient")
+        api.check_sources(retract=True, db_path=peer)
+        assert claim(peer, "strict")[3:] == (True, "awaiting_review")
+        second = export_of(peer, tmp_path / "second.json")
+
+        api.sync_agent("peer", second, db_path=target)
+        value, mark, time, token, status = claim(target, "peer:strict")
+        assert (value, mark, bool(time), token, status) == \
+            ("OUT", True, True, False, "awaiting_review")
+        long_ago = "2000-01-01T00:00:00+00:00"
+        with api._with_network(target, write=True) as net:
+            net.nodes["peer:strict"].retracted_at = long_ago
+        for _ in range(2):
+            api.sync_agent("peer", second, db_path=target)
+            assert claim(target, "peer:strict") == \
+                ("OUT", True, long_ago, False, "awaiting_review")
+        assert preview(target, "peer:strict")[0] is False
+
     def test_import_agent_skips_a_node_already_here(self, origin, tmp_path):
         # import-agent adds nodes and never updates one: the remote's
         # retraction does not arrive by it, with or without a break here.
