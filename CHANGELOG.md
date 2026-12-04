@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `reasons batch FILE` (`-` for standard input): many commands on one store in one process, one JSON array of arguments a line, one JSON line of output a step; commands that reach the store only through its loaded network run under a hold of the store (`api.begin_hold`, `api.end_hold`: one load and one save for a run of them), every other command ends the hold and runs as it runs alone; a failed step discards the open hold's writes; `init`, `batch`, a step naming a store and every model-calling command are refused before any step runs
 - Refusing model calls: `REASONS_NO_MODEL` or `reasons model-calls refuse [--except-embeddings]` (a level kept in the store, read before every model call and carried by export and import) makes every model-calling command exit 3 before anything is sent; the API raises `ModelCallsRefused`
 
 ### Changed

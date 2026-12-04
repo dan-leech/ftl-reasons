@@ -3913,6 +3913,206 @@ def _refuse_model_calls_early(args, store):
         sys.exit(EXIT_MODEL_CALLS_REFUSED)
 
 
+# Commands a batch runs under a hold of its store (api.begin_hold): each
+# reaches the store through api._with_network alone, so one load and one
+# save serve a run of them. A command not listed here runs in a batch with
+# no hold open, exactly as it runs alone; listing one is a claim the
+# equality test of tests/test_batch.py checks (it emits every member).
+BATCH_HELD_COMMANDS = frozenset({
+    # write through the store's context
+    "add", "add-justification", "remove-justification", "retract", "assert",
+    "nogood", "set-metadata", "add-repo", "pin-lines", "hash-sources",
+    "stamp-links", "convert-to-premise", "challenge", "defend", "supersede",
+    "propagate", "review-link", "backfill-hashes",
+    # read through it, or write with a flag (check-stale, check-sources)
+    "status", "explain", "log", "repos", "list-nogoods", "what-if",
+    "check-links", "check-integrity", "check-stale",
+    # read through it plus the sources added with add-source, which no held
+    # command writes; record-quotes writes through the context
+    "record-quotes", "check-quotes", "check-sources",
+})
+
+def _runs_held(args):
+    """Whether a batch runs this parsed step under the hold of its store.
+
+    check-sources --retract and check-stale --upgrade-hashes or --git write
+    and then report a finding by a non-zero exit, which ends a batch; they
+    run with no hold open, so that their writes stay as they stay alone.
+    """
+    if args.command not in BATCH_HELD_COMMANDS:
+        return False
+    if args.command == "check-sources" and args.retract:
+        return False
+    if args.command == "check-stale" and (args.upgrade_hashes or args.git):
+        return False
+    return True
+
+
+# Commands a batch refuses before any step runs: init makes or replaces the
+# store the batch holds, a batch inside a batch would hold it twice, and a
+# command that can call a model or an embedding endpoint is refused by name
+# whatever its options.
+BATCH_REFUSED_COMMANDS = (
+    {"init": "it creates or replaces the store",
+     "batch": "a batch does not run inside a batch"}
+    | {name: "it can call a model" for name in _MODEL_CALLING_COMMANDS}
+    | {name: "it can call an embedding endpoint"
+       for name in _EMBEDDING_CALLING_COMMANDS}
+)
+
+# Options that name a store; the store of every step is the batch's.
+_STORE_OPTIONS = ("--db", "--pg", "--domain-id", "--project-id")
+
+
+def _names_a_store(step):
+    """Whether a step's arguments name a store (or come before the command)."""
+    if step[0].startswith("-"):
+        return True
+    for token in step[1:]:
+        option = token.split("=", 1)[0]
+        if option in _STORE_OPTIONS and not (step[0] == "search-sources"
+                                             and option == "--db"):
+            return True
+    return False
+
+
+def _read_batch_steps(source):
+    """[(line number, argument list)] of a steps file, blank lines skipped."""
+    if source == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(source).read_text()
+    steps = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            step = json.loads(line)
+        except ValueError as e:
+            raise ValueError(f"line {number}: not JSON ({e})") from None
+        if (not isinstance(step, list) or not step
+                or not all(isinstance(a, str) for a in step)):
+            raise ValueError(f"line {number}: not a non-empty JSON array of strings")
+        steps.append((number, step))
+    return steps
+
+
+def _validate_batch(steps, db):
+    """Parse every step; return the parsed arguments or raise ValueError."""
+    import contextlib
+    import io
+
+    parser = _build_parser()
+    parsed = []
+    for k, (number, step) in enumerate(steps, 1):
+        where = f"step {k} (line {number})"
+        if _names_a_store(step):
+            raise ValueError(f"{where}: names a store or a global option; "
+                             f"the store of every step is the batch's --db")
+        refused = BATCH_REFUSED_COMMANDS.get(step[0])
+        if refused:
+            raise ValueError(f"{where}: {step[0]} is refused in a batch: {refused}")
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                args = parser.parse_args(["--db", db] + step)
+        except SystemExit:
+            lines = err.getvalue().strip().splitlines()
+            why = lines[-1] if lines else "not a command line"
+            raise ValueError(f"{where}: {why}") from None
+        parsed.append(args)
+    return parsed
+
+
+def _run_batch_step(args):
+    """Run one parsed step through the dispatch; (exit code, stdout, stderr)."""
+    import contextlib
+    import io
+    import traceback
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            _dispatch(args)
+            code = 0
+        except SystemExit as e:
+            if e.code is None:
+                code = 0
+            elif isinstance(e.code, int):
+                code = e.code
+            else:
+                print(e.code, file=sys.stderr)
+                code = 1
+        except Exception:  # noqa: BLE001 - reported as the step's error
+            traceback.print_exc()
+            code = 1
+    return code, out.getvalue(), err.getvalue()
+
+
+def cmd_batch(args):
+    pg = getattr(args, "pg", None) or os.environ.get("REASONS_PG_CONNINFO")
+    if pg:
+        print("Error: batch runs on a SQLite store only (--pg or "
+              "REASONS_PG_CONNINFO is set)", file=sys.stderr)
+        sys.exit(1)
+    db = args.db
+    try:
+        parsed = _validate_batch(_read_batch_steps(args.steps), db)
+    except (OSError, ValueError) as e:
+        print(f"Error: batch refused, no step was run: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    written: list[int] = []
+    discarded: list[int] = []
+    failed_step = None
+    hold_from = None
+    saves = 0
+    try:
+        for k, step_args in enumerate(parsed, 1):
+            held = _runs_held(step_args)
+            if not held and hold_from is not None:
+                saves += api.end_hold(db)
+                written.extend(range(hold_from, k))
+                hold_from = None
+            if held and hold_from is None:
+                api.begin_hold(db)
+                hold_from = k
+            code, out, err = _run_batch_step(step_args)
+            failed = code != 0 or (held and api.hold_state(db)["failed"])
+            print(json.dumps({"step": k, "command": step_args.command,
+                              "held": held, "exit": code,
+                              "stdout": out, "stderr": err}, ensure_ascii=False),
+                  flush=True)
+            if failed:
+                failed_step = k
+                if held:
+                    api.end_hold(db, save=False)
+                    discarded.extend(range(hold_from, k + 1))
+                    hold_from = None
+                break
+            if not held:
+                written.append(k)
+        else:
+            if hold_from is not None:
+                saves += api.end_hold(db)
+                written.extend(range(hold_from, len(parsed) + 1))
+                hold_from = None
+    finally:
+        if api.hold_open(db):
+            api.end_hold(db, save=False)
+
+    print(json.dumps({"batch": "failed" if failed_step else "done",
+                      "steps": len(parsed), "written": written,
+                      "discarded": discarded, "failed_step": failed_step,
+                      "saves": saves}), flush=True)
+    if failed_step:
+        print(f"Error: batch step {failed_step} ({parsed[failed_step - 1].command}) "
+              f"failed; the writes of {len(written)} step(s) are in the store, "
+              f"those of {len(discarded)} step(s) were discarded", file=sys.stderr)
+        sys.exit(1)
+
+
 def cmd_namespaces(args):
     result = api.list_namespaces(**_backend_kwargs(args))
     if not result["namespaces"]:
@@ -3924,7 +4124,8 @@ def cmd_namespaces(args):
     print(f"\n{len(result['namespaces'])} namespace(s)")
 
 
-def main():
+def _build_parser():
+    """The command line's parser: one subparser for each command."""
     parser = argparse.ArgumentParser(
         prog="reasons",
         description="Reasons — automatic belief retraction and dependency-directed backtracking",
@@ -5020,12 +5221,19 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="Maximum number of nodes to return")
     p.add_argument("--offset", type=int, default=0, help="Number of nodes to skip (for pagination)")
 
-    args = parser.parse_args()
-    if not args.command:
-        parser.print_help()
-        sys.exit(1)
+    # batch
+    p = sub.add_parser(
+        "batch",
+        help="Run many commands on one store in one process (one load and save per run of held commands)")
+    p.add_argument("steps", help="File of steps, one JSON array of arguments a line "
+                   "(e.g. [\"add\", \"a\", \"Text\"]), or - for standard input")
 
-    commands = {
+    return parser
+
+
+def _command_table():
+    """Command name -> the function that runs it."""
+    return {
         "init": cmd_init,
         "add": cmd_add,
         "add-justification": cmd_add_justification,
@@ -5129,7 +5337,13 @@ def main():
         "contradictions": cmd_contradictions,
         "namespaces": cmd_namespaces,
         "model-calls": cmd_model_calls,
+        "batch": cmd_batch,
     }
+
+
+def _dispatch(args):
+    """Run one parsed command: the path of every command, alone or in a batch."""
+    commands = _command_table()
     store = _model_store(args)
     _refuse_model_calls_early(args, store)
     try:
@@ -5140,3 +5354,12 @@ def main():
         # it passes every per-batch handler and ends the command here.
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(EXIT_MODEL_CALLS_REFUSED)
+
+
+def main():
+    parser = _build_parser()
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+    _dispatch(args)

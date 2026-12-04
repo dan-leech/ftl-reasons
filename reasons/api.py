@@ -34,6 +34,82 @@ DEFAULT_DB = "reasons.db"
 _network_cache: dict[str, tuple[float, Network]] = {}
 
 
+class _Hold:
+    """One store held open: loaded at its first use, saved once at its end.
+
+    While a hold on a path is open, every _with_network call on that path,
+    reading or writing, receives the same network and nothing is saved.
+    "dirty" says a write context ended normally (the end saves); "failed"
+    says a write context ended by an exception, which left the network in
+    a state no single command would have saved (the end discards).
+    """
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self.network: Network | None = None
+        self.before: dict[str, str] | None = None
+        self.dirty = False
+        self.failed = False
+
+
+# Open holds by absolute path. A hold binds only the routes through
+# _with_network; a command that reaches the store by its own connection
+# must run with no hold open on that store (see begin_hold).
+_holds: dict[str, _Hold] = {}
+
+
+def _hold_key(db_path) -> str:
+    return os.path.abspath(os.fspath(db_path))
+
+
+def begin_hold(db_path: str) -> None:
+    """Open a hold on a store: from now on _with_network loads it once.
+
+    The caller must run only commands that reach the store through
+    _with_network alone while the hold is open, and end it with
+    end_hold before any other access to the store.
+    """
+    key = _hold_key(db_path)
+    if key in _holds:
+        raise RuntimeError(f"a hold on {db_path} is already open")
+    _holds[key] = _Hold(db_path)
+
+
+def hold_open(db_path: str) -> bool:
+    return _hold_key(db_path) in _holds
+
+
+def hold_state(db_path: str) -> dict:
+    """{"loaded", "dirty", "failed"} of the open hold on a store."""
+    hold = _holds[_hold_key(db_path)]
+    return {"loaded": hold.network is not None, "dirty": hold.dirty,
+            "failed": hold.failed}
+
+
+def end_hold(db_path: str, save: bool = True) -> bool:
+    """Close the hold on a store; returns True when it saved.
+
+    With save and a hold that is dirty and not failed: one save and the
+    subscribers notified once of the change over the whole hold. Otherwise
+    nothing is written. Either way the cached network of the path is
+    dropped, so the next reader loads what the file holds.
+    """
+    hold = _holds.pop(_hold_key(db_path))
+    _network_cache.pop(db_path, None)
+    if not (save and hold.dirty and not hold.failed):
+        return False
+    store = Storage(db_path)
+    try:
+        store.save(hold.network)
+    finally:
+        store.close()
+    if hold.before is not None:
+        after = {nid: n.truth_value for nid, n in hold.network.nodes.items()}
+        pubsub.publish(pubsub.compute_changes(hold.before, after, db_path),
+                       db_path)
+    return True
+
+
 def _is_visible(node, visible_to: list[str]) -> bool:
     """Check if a node is visible given the caller's access tags.
 
@@ -120,7 +196,14 @@ def _with_network(db_path: str, write: bool = False):
     Caches the Network object keyed by (db_path, mtime). Read-only calls
     reuse the cached network when the file hasn't changed. Write calls
     always load fresh, save, then update the cache.
+
+    While a hold is open on db_path (begin_hold), the hold's network is
+    given instead, loaded at its first use, and nothing is saved here.
     """
+    hold = _holds.get(_hold_key(db_path))
+    if hold is not None:
+        return _HeldCtx(hold, write)
+
     class _Ctx:
         def __init__(self):
             self.store = None
@@ -168,6 +251,34 @@ def _with_network(db_path: str, write: bool = False):
             return False
 
     return _Ctx()
+
+
+class _HeldCtx:
+    """The store's context under a hold: the held network, never a save."""
+
+    def __init__(self, hold: _Hold, write: bool):
+        self.hold = hold
+        self.write = write
+        if hold.network is None:
+            store = Storage(hold.db_path)
+            try:
+                hold.network = store.load()
+            finally:
+                store.close()
+            if pubsub.has_subscribers(hold.db_path):
+                hold.before = {nid: n.truth_value
+                               for nid, n in hold.network.nodes.items()}
+
+    def __enter__(self):
+        return self.hold.network
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.write:
+            if exc_type is None:
+                self.hold.dirty = True
+            else:
+                self.hold.failed = True
+        return False
 
 
 def clear_network_cache(db_path: str | None = None) -> None:

@@ -363,6 +363,7 @@ These commands are SQLite only.
 | `reasons record-quotes ID` | Record which quotations in a node's text stand in its sources now, or as given from data (`--quote TEXT`, repeatable, or `--none`; a quotation not found now needs `--was-seen`); check-sources breaks a node only on a recorded quotation that is gone. Prints the record as a command to keep with data |
 | `reasons review-source ID` | Show a node's pinned text as pinned and as it stands, and the pin a review would take; changes nothing. `--accept` re-pins and restores the node if check-sources retracted it; `--keep-out` records that it no longer holds (`--lines START END`, `--by NAME`, `--note TEXT`; `--pending` lists what awaits review) |
 | `reasons compact` | Token-budgeted summary (`--budget N`, `--no-truncate`) |
+| `reasons batch FILE` | Run many commands on one store in one process, one JSON array of arguments a line (`-` reads standard input); prints one JSON line a step. See [Batches](#batches) |
 | `reasons model-calls refuse\|allow\|status` | Refuse model calls for this store (a level kept in the store itself; `--except-embeddings` refuses language models only), allow them again, or show both switches and the level; a command refused by a switch exits 3, and `refuse`, `allow` and the imports that carry a level (`import-json`, `merge`, `import-agent`, `sync-agent`) exit 4 when the level is written but not yet in the main database file (`check-links` uses 3 for unstamped links, and `check-sources` 3 for a broken ground and 4 for something not judged; neither calls a model or writes a level) |
 
 ### Refusing model calls
@@ -386,6 +387,71 @@ In SQLite the level lives in a table of its own, `model_call_refusal`, written a
 `export` writes the level into its metadata. `import-json`, `merge`, and `import-agent` or `sync-agent` from a JSON export raise the store's level to the stricter of its own and the file's (`refuse` over `refuse-language-models` over none; an unknown value counts as `refuse`), before any node of the file is written, and exit with code 4 under the same condition. A markdown beliefs file carries no level. `init --force` makes a new store, without the level.
 
 Limits: a version of `reasons` older than this feature ignores the level. A store file moved, removed or replaced by another file during a run refuses the rest of the run; a file copied over it in place cannot be told from it, and the level of the file now at the path is the one obeyed. The level is read from the file at the store's path, and that file's identity is compared before and after each read, which is how a replaced store is noticed and the call refused; what is not seen is another file standing at the path only while one read opens it, with the store's own file back before the comparison. A run that must not call a model whatever happens to the store's file sets `REASONS_NO_MODEL`. Functions of the Python API that are handed nodes and no store (for example `reasons.review.review_beliefs(nodes)`) consult the environment variable alone, unless called inside a function that was handed the store. Text passed with `--full-sources` or `--sources-db` is governed like the rest of the command: refused when the command is.
+
+### Batches
+
+Every command loads the whole store and every writing command saves it
+whole, so a caller that issues many commands against one store spends most
+of its time loading and saving. `reasons --db STORE batch FILE` runs the
+commands of FILE, one JSON array of arguments a line, in one process:
+
+```
+["add", "a", "Premise A", "--source", "repo/doc.md"]
+["add", "b", "Derived B", "--sl", "a"]
+["tag", "b", "topic:x"]
+["show", "b"]
+```
+
+Each step runs through the same dispatch as the command line, and the store
+it writes is the store the same steps write run one process each. Commands
+that reach the store only through the network it loads (`add`,
+`add-justification`, `remove-justification`, `retract`, `assert`, `nogood`,
+`set-metadata`, `add-repo`, `pin-lines`, `hash-sources`, `stamp-links`,
+`convert-to-premise`, `challenge`, `defend`, `supersede`, `propagate`,
+`review-link`, `backfill-hashes`, `status`, `explain`, `log`, `repos`,
+`list-nogoods`, `what-if`, `check-links`, `check-integrity`, `check-stale`,
+`record-quotes`, `check-quotes`, `check-sources`; the list is
+`cli.BATCH_HELD_COMMANDS`) run under a hold: the first of a run of them
+loads the store, every one of them reads and changes that network, and the
+run ends with one save. Any other command (`tag`, `untag`, `add-source`,
+`show`, `export`, `model-calls`, the proposal commands and the rest) first
+ends the hold, saving what it holds, and then runs exactly as it runs
+alone; the next held command loads the store again. Grouping held commands
+together therefore makes a batch faster; an order that alternates them with
+other commands is as correct and slower.
+
+Standard output is one JSON line a step, `{"step", "command", "held",
+"exit", "stdout", "stderr"}`, with what the step printed, and a last line
+`{"batch": "done" | "failed", "steps", "written", "discarded",
+"failed_step", "saves"}`.
+
+The whole file is checked before the first step runs, and the batch is
+refused, with nothing run, for a line that is not a JSON array of strings,
+a step the command line would not parse, a step that names a store or
+another global option (`--db`, `--pg`, `--domain-id`, `--project-id`; the
+store of every step is the batch's), `init`, `batch`, and every command
+that can call a model or an embedding endpoint, whatever its options (the
+commands of [Refusing model calls](#refusing-model-calls), `embed` and
+`similar`). A batch runs on a SQLite store only.
+
+A step that exits non-zero stops the batch, and so does a step during which
+a writing command raised an error, whatever its exit code. What the open
+hold holds is then discarded, never saved: the writes of the held steps
+since the last save are not in the store. What earlier holds saved and what
+commands run with no hold open wrote stays in the store. `written` lists
+the steps whose writes are in the store, `discarded` those whose writes
+were discarded, and the batch exits 1, naming the failed step on stderr. A
+batch is not all or nothing: a caller that needs that runs it on a copy of
+the store and keeps the copy only when the batch is done. A check that
+reports a finding by its exit code (`check-links`, `check-stale`,
+`check-quotes`, `check-integrity`, `check-sources`) stops a batch like an
+error and discards the open hold, so such checks are best run last or in a
+batch of their own. `check-sources --retract` and `check-stale` with
+`--upgrade-hashes` or `--git`, which write before they report, run with no
+hold open: what they write stays in the store as it does when they run
+alone.
+
+`tests/bench_batch.py` times a batch against one process per command.
 
 ## Suspect links and older versions
 
