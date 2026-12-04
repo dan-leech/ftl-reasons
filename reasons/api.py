@@ -41,7 +41,8 @@ class _Hold:
     reading or writing, receives the same network and nothing is saved.
     "dirty" says a write context ended normally (the end saves); "failed"
     says a write context ended by an exception, which left the network in
-    a state no single command would have saved (the end discards).
+    a state no single command would have saved (the end does not save;
+    cli.cmd_batch runs the hold's earlier steps again from the store).
     """
 
     def __init__(self, db_path: str):
@@ -52,14 +53,17 @@ class _Hold:
         self.failed = False
 
 
-# Open holds by absolute path. A hold binds only the routes through
-# _with_network; a command that reaches the store by its own connection
-# must run with no hold open on that store (see begin_hold).
+# Open holds by the store's real path, so that every path naming the same
+# file (a symbolic link, a relative path) reaches the one hold. A hold binds
+# only the routes through _with_network; a command that reaches the store by
+# its own connection must run with no hold open on that store (see
+# begin_hold), and no other process may write the store while a hold is
+# open, since the hold's save rewrites every table.
 _holds: dict[str, _Hold] = {}
 
 
 def _hold_key(db_path) -> str:
-    return os.path.abspath(os.fspath(db_path))
+    return os.path.realpath(os.fspath(db_path))
 
 
 def begin_hold(db_path: str) -> None:
@@ -91,11 +95,15 @@ def end_hold(db_path: str, save: bool = True) -> bool:
 
     With save and a hold that is dirty and not failed: one save and the
     subscribers notified once of the change over the whole hold. Otherwise
-    nothing is written. Either way the cached network of the path is
-    dropped, so the next reader loads what the file holds.
+    nothing is written. Either way the cached networks of every path that
+    names the store are dropped, so the next reader loads what the file
+    holds (a save does not always change the file's mtime: with another
+    connection open it may stay in the write-ahead log).
     """
-    hold = _holds.pop(_hold_key(db_path))
-    _network_cache.pop(db_path, None)
+    key = _hold_key(db_path)
+    hold = _holds.pop(key)
+    for path in [p for p in _network_cache if _hold_key(p) == key]:
+        del _network_cache[path]
     if not (save and hold.dirty and not hold.failed):
         return False
     store = Storage(db_path)

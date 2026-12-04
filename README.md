@@ -402,8 +402,10 @@ commands of FILE, one JSON array of arguments a line, in one process:
 ["show", "b"]
 ```
 
-Each step runs through the same dispatch as the command line, and the store
-it writes is the store the same steps write run one process each. Commands
+Wherever a batch stops, the store and what each step printed are what the
+steps run so far leave when each runs alone, one process each.
+
+Each step runs through the same dispatch as the command line. Commands
 that reach the store only through the network it loads (`add`,
 `add-justification`, `remove-justification`, `retract`, `assert`, `nogood`,
 `set-metadata`, `add-repo`, `pin-lines`, `hash-sources`, `stamp-links`,
@@ -414,42 +416,77 @@ that reach the store only through the network it loads (`add`,
 `cli.BATCH_HELD_COMMANDS`) run under a hold: the first of a run of them
 loads the store, every one of them reads and changes that network, and the
 run ends with one save. Any other command (`tag`, `untag`, `add-source`,
-`show`, `export`, `model-calls`, the proposal commands and the rest) first
-ends the hold, saving what it holds, and then runs exactly as it runs
-alone; the next held command loads the store again. Grouping held commands
-together therefore makes a batch faster; an order that alternates them with
-other commands is as correct and slower.
+`show`, `export`, `list`, `model-calls`, the proposal commands and the
+rest) first ends the hold, saving what it holds, and then runs exactly as
+it runs alone; the next held command loads the store again. So do
+`check-sources --retract`, `check-stale` with `--upgrade-hashes` or
+`--git`, and `set-metadata` of the key `tags`, `access_tags` or a key that
+begins with an underscore. Grouping held commands together makes a batch
+faster; an order that alternates them with other commands is as correct
+and slower.
+
+A held command is one that leaves the network as a save and a load would
+give it back, and that does not change what a save keeps from the file.
+What a save and a load derive, and why each held command keeps it:
+
+- A save keeps the rows of `node_tags` it finds (the `tag` command writes
+  them) and adds those made from the metadata `tags` and `access_tags`. A
+  value replaced between two saves therefore leaves rows that one save would
+  not write. No held command replaces either: `access_tags` only grows
+  (`add` sets it on a new node, a justification adds those of its
+  antecedents), and `set-metadata` of either key runs with no hold open.
+- A save keeps the rows of `node_sources` it finds unless the node's own
+  source is written again under the same reference. No held command changes
+  the source of an existing node (`pin-sources` and the imports do; they
+  run with no hold open); `pin-lines` changes the pinned lines of the same
+  reference.
+- A load drops the retraction mark from a node stored IN. Every held
+  command that sets a value goes through the evaluation that sets a
+  retracted node OUT, and `set-metadata` of an underscore key runs with no
+  hold open.
+- A load builds the dependents of every node, the references to nodes not
+  yet added and the set of unsettled nodes from the justifications and the
+  marks; the held commands keep the three up to date as they change them.
+  The list of components an operation left unsettled is cleared by every
+  operation that reports it.
+- A save rewrites `network_meta` with the time of the save as `updated_at`;
+  a batch saves less often, so that time is the time of its last save. The
+  numbers of the rows of `justifications`, `propagation_log` and
+  `node_sources` are given again at every save, so `add-source` prints a
+  smaller row number in a batch than alone.
+
+The equality test of `tests/test_batch.py` compares the held network with
+its save and load after every held step, and the store and every step's
+output with the same steps run alone.
 
 Standard output is one JSON line a step, `{"step", "command", "held",
 "exit", "stdout", "stderr"}`, with what the step printed, and a last line
-`{"batch": "done" | "failed", "steps", "written", "discarded",
-"failed_step", "saves"}`.
+`{"batch": "done" | "stopped", "steps", "run", "failed", "saves",
+"holds_rebuilt"}`. Every line is ASCII JSON; nothing else is printed on
+standard output.
 
 The whole file is checked before the first step runs, and the batch is
 refused, with nothing run, for a line that is not a JSON array of strings,
 a step the command line would not parse, a step that names a store or
-another global option (`--db`, `--pg`, `--domain-id`, `--project-id`; the
-store of every step is the batch's), `init`, `batch`, and every command
-that can call a model or an embedding endpoint, whatever its options (the
-commands of [Refusing model calls](#refusing-model-calls), `embed` and
-`similar`). A batch runs on a SQLite store only.
+another global option (`--db`, `--pg`, `--domain-id`, `--project-id`
+before a `--`; the store of every step is the batch's), `init`, `batch`,
+`cluster-list` and `deduplicate` (they build a sentence-embedding model),
+and every command that can call a model or an embedding endpoint, whatever
+its options (the commands of [Refusing model calls](#refusing-model-calls),
+`embed` and `similar`). A batch runs on a SQLite store only, and must be
+the only writer of its store while it runs: the save that ends a hold
+rewrites every table.
 
-A step that exits non-zero stops the batch, and so does a step during which
-a writing command raised an error, whatever its exit code. What the open
-hold holds is then discarded, never saved: the writes of the held steps
-since the last save are not in the store. What earlier holds saved and what
-commands run with no hold open wrote stays in the store. `written` lists
-the steps whose writes are in the store, `discarded` those whose writes
-were discarded, and the batch exits 1, naming the failed step on stderr. A
-batch is not all or nothing: a caller that needs that runs it on a copy of
-the store and keeps the copy only when the batch is done. A check that
-reports a finding by its exit code (`check-links`, `check-stale`,
-`check-quotes`, `check-integrity`, `check-sources`) stops a batch like an
-error and discards the open hold, so such checks are best run last or in a
-batch of their own. `check-sources --retract` and `check-stale` with
-`--upgrade-hashes` or `--git`, which write before they report, run with no
-hold open: what they write stays in the store as it does when they run
-alone.
+A step that exits non-zero stops the batch, after the hold is saved with
+what it holds, as the steps before it would have saved it alone; with
+`--keep-going` the batch goes on. A step during which a writing command
+raised an error leaves the network in a state its process would not have
+saved: the hold is dropped, its earlier steps are run again from the store
+with their output dropped, and the batch continues from there; if one of
+them does not exit as it did the first time, the batch stops with an error
+of its own and saves nothing of that hold. `failed` lists the failed steps,
+`holds_rebuilt` the holds run again, and the batch exits 1 when a step
+failed.
 
 `tests/bench_batch.py` times a batch against one process per command.
 

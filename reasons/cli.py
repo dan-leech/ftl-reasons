@@ -3916,8 +3916,12 @@ def _refuse_model_calls_early(args, store):
 # Commands a batch runs under a hold of its store (api.begin_hold): each
 # reaches the store through api._with_network alone, so one load and one
 # save serve a run of them. A command not listed here runs in a batch with
-# no hold open, exactly as it runs alone; listing one is a claim the
-# equality test of tests/test_batch.py checks (it emits every member).
+# no hold open, exactly as it runs alone. A member must leave the network
+# in a state that a save and a load would give back unchanged, and must not
+# change what a save carries from the file (the rows of node_tags and
+# node_sources it keeps); the README lists what a save and a load derive
+# and why each member keeps it. The equality test of tests/test_batch.py
+# emits every member.
 BATCH_HELD_COMMANDS = frozenset({
     # write through the store's context
     "add", "add-justification", "remove-justification", "retract", "assert",
@@ -3932,12 +3936,21 @@ BATCH_HELD_COMMANDS = frozenset({
     "record-quotes", "check-quotes", "check-sources",
 })
 
+# Metadata keys a held set-metadata must not write. A save writes node_tags
+# rows from "tags" and "access_tags" and keeps the rows it finds, so a value
+# replaced between two saves leaves rows that one save at the end would not
+# write; a load drops "_retracted" from an IN node, and the other
+# underscore keys are the network's own marks, which a load reads back.
+_UNHELD_METADATA_KEYS = ("tags", "access_tags")
+
+
 def _runs_held(args):
     """Whether a batch runs this parsed step under the hold of its store.
 
     check-sources --retract and check-stale --upgrade-hashes or --git write
-    and then report a finding by a non-zero exit, which ends a batch; they
-    run with no hold open, so that their writes stay as they stay alone.
+    and then report a finding by a non-zero exit; they run with no hold
+    open. set-metadata of a key in _UNHELD_METADATA_KEYS or of a key that
+    begins with an underscore runs with no hold open.
     """
     if args.command not in BATCH_HELD_COMMANDS:
         return False
@@ -3945,16 +3958,23 @@ def _runs_held(args):
         return False
     if args.command == "check-stale" and (args.upgrade_hashes or args.git):
         return False
+    if args.command == "set-metadata" and (
+            args.key in _UNHELD_METADATA_KEYS or args.key.startswith("_")):
+        return False
     return True
 
 
 # Commands a batch refuses before any step runs: init makes or replaces the
 # store the batch holds, a batch inside a batch would hold it twice, and a
 # command that can call a model or an embedding endpoint is refused by name
-# whatever its options.
+# whatever its options. cluster-list and deduplicate build a
+# sentence-embedding model (cluster.ClusterCache) and are not on the lists
+# of model-calling commands above.
 BATCH_REFUSED_COMMANDS = (
     {"init": "it creates or replaces the store",
-     "batch": "a batch does not run inside a batch"}
+     "batch": "a batch does not run inside a batch",
+     "cluster-list": "it builds a sentence-embedding model",
+     "deduplicate": "it can build a sentence-embedding model"}
     | {name: "it can call a model" for name in _MODEL_CALLING_COMMANDS}
     | {name: "it can call an embedding endpoint"
        for name in _EMBEDDING_CALLING_COMMANDS}
@@ -3965,10 +3985,15 @@ _STORE_OPTIONS = ("--db", "--pg", "--domain-id", "--project-id")
 
 
 def _names_a_store(step):
-    """Whether a step's arguments name a store (or come before the command)."""
+    """Whether a step's arguments name a store (or come before the command).
+
+    Tokens after "--" are positionals and name nothing.
+    """
     if step[0].startswith("-"):
         return True
     for token in step[1:]:
+        if token == "--":
+            break
         option = token.split("=", 1)[0]
         if option in _STORE_OPTIONS and not (step[0] == "search-sources"
                                              and option == "--db"):
@@ -3977,11 +4002,15 @@ def _names_a_store(step):
 
 
 def _read_batch_steps(source):
-    """[(line number, argument list)] of a steps file, blank lines skipped."""
+    """[(line number, argument list)] of a steps file, blank lines skipped.
+
+    The file is read as UTF-8, as JSON is, whatever the locale.
+    """
     if source == "-":
-        text = sys.stdin.read()
+        raw = getattr(sys.stdin, "buffer", None)
+        text = raw.read().decode("utf-8") if raw is not None else sys.stdin.read()
     else:
-        text = Path(source).read_text()
+        text = Path(source).read_bytes().decode("utf-8")
     steps = []
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -4050,7 +4079,27 @@ def _run_batch_step(args):
     return code, out.getvalue(), err.getvalue()
 
 
+def _end_batch_hold(db, save):
+    """End the batch's hold with nothing of it on standard output (a
+    subscriber notified by the save may print); True when it saved."""
+    import contextlib
+
+    with contextlib.redirect_stdout(sys.stderr):
+        return api.end_hold(db, save=save)
+
+
 def cmd_batch(args):
+    """Run the steps of a file on one store; see the README, Batches.
+
+    The contract: wherever the batch stops, the store and what each step
+    printed are what the steps run so far leave when each runs alone. A
+    step that exits non-zero keeps what the hold holds (alone, its own
+    completed writes are saved too). A step during which a write context
+    raised changed the held network in a way no save would have kept: the
+    hold is dropped and its earlier steps are run again from the file,
+    their output dropped; a second run that does not exit as the first
+    did ends the batch and saves nothing of that hold.
+    """
     pg = getattr(args, "pg", None) or os.environ.get("REASONS_PG_CONNINFO")
     if pg:
         print("Error: batch runs on a SQLite store only (--pg or "
@@ -4063,53 +4112,63 @@ def cmd_batch(args):
         print(f"Error: batch refused, no step was run: {e}", file=sys.stderr)
         sys.exit(1)
 
-    written: list[int] = []
-    discarded: list[int] = []
-    failed_step = None
-    hold_from = None
+    failed: list[int] = []
+    run = 0
     saves = 0
+    rebuilt = 0
+    rebuild_error = None
+    held_steps: list[tuple[int, object, int]] = []  # (step, args, exit) of the open hold
     try:
         for k, step_args in enumerate(parsed, 1):
             held = _runs_held(step_args)
-            if not held and hold_from is not None:
-                saves += api.end_hold(db)
-                written.extend(range(hold_from, k))
-                hold_from = None
-            if held and hold_from is None:
+            if not held and api.hold_open(db):
+                saves += _end_batch_hold(db, save=True)
+            if held and not api.hold_open(db):
                 api.begin_hold(db)
-                hold_from = k
+                held_steps = []
             code, out, err = _run_batch_step(step_args)
-            failed = code != 0 or (held and api.hold_state(db)["failed"])
+            run = k
             print(json.dumps({"step": k, "command": step_args.command,
                               "held": held, "exit": code,
-                              "stdout": out, "stderr": err}, ensure_ascii=False),
-                  flush=True)
-            if failed:
-                failed_step = k
-                if held:
-                    api.end_hold(db, save=False)
-                    discarded.extend(range(hold_from, k + 1))
-                    hold_from = None
-                break
-            if not held:
-                written.append(k)
-        else:
-            if hold_from is not None:
-                saves += api.end_hold(db)
-                written.extend(range(hold_from, len(parsed) + 1))
-                hold_from = None
+                              "stdout": out, "stderr": err}), flush=True)
+            if held and api.hold_state(db)["failed"]:
+                _end_batch_hold(db, save=False)
+                api.begin_hold(db)
+                rebuilt += 1
+                for j, again_args, first_code in held_steps:
+                    again, _, _ = _run_batch_step(again_args)
+                    if again != first_code or api.hold_state(db)["failed"]:
+                        rebuild_error = (
+                            f"the hold dropped at step {k} was run again from the "
+                            f"store and step {j} exited {again} where it exited "
+                            f"{first_code}; nothing of that hold is saved")
+                        break
+                if rebuild_error:
+                    _end_batch_hold(db, save=False)
+                    break
+            elif held:
+                held_steps.append((k, step_args, code))
+            if code != 0:
+                failed.append(k)
+                if not args.keep_going:
+                    break
+        if api.hold_open(db):
+            saves += _end_batch_hold(db, save=True)
     finally:
         if api.hold_open(db):
-            api.end_hold(db, save=False)
+            _end_batch_hold(db, save=False)
 
-    print(json.dumps({"batch": "failed" if failed_step else "done",
-                      "steps": len(parsed), "written": written,
-                      "discarded": discarded, "failed_step": failed_step,
-                      "saves": saves}), flush=True)
-    if failed_step:
-        print(f"Error: batch step {failed_step} ({parsed[failed_step - 1].command}) "
-              f"failed; the writes of {len(written)} step(s) are in the store, "
-              f"those of {len(discarded)} step(s) were discarded", file=sys.stderr)
+    print(json.dumps({"batch": "done" if run == len(parsed) and not rebuild_error
+                      else "stopped",
+                      "steps": len(parsed), "run": run, "failed": failed,
+                      "saves": saves, "holds_rebuilt": rebuilt}), flush=True)
+    if rebuild_error:
+        print(f"Error: batch stopped at step {run}: {rebuild_error}", file=sys.stderr)
+        sys.exit(1)
+    if failed:
+        stopped = "" if args.keep_going else ", where the batch stopped"
+        print(f"Error: batch step(s) failed: {', '.join(map(str, failed))}{stopped}",
+              file=sys.stderr)
         sys.exit(1)
 
 
@@ -5227,6 +5286,8 @@ def _build_parser():
         help="Run many commands on one store in one process (one load and save per run of held commands)")
     p.add_argument("steps", help="File of steps, one JSON array of arguments a line "
                    "(e.g. [\"add\", \"a\", \"Text\"]), or - for standard input")
+    p.add_argument("--keep-going", action="store_true",
+                   help="Run the steps after a failed step too (the batch still exits 1)")
 
     return parser
 
