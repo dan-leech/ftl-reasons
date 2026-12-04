@@ -6,14 +6,20 @@ own process, its own load and save). It is checked on seeded random
 sequences that mix commands run under a hold (cli.BATCH_HELD_COMMANDS)
 with commands run with no hold open and with steps that fail in each way
 a step can fail, in stop mode (the batch and the run alone stop at the
-first failed step) and in keep-going mode (both go on). The in-process
-runs use one clock for both sides, advanced by step, so clock columns
-are compared exactly. One test runs each step alone in its own process.
+first failed step) and in keep-going mode (both go on).
+
+The in-process runs share one fake clock: the first run of step k reads
+the time k * spacing on both sides, and the n-th run again of an earlier
+step in the rebuild after step K reads K * spacing + n, a later time, as
+a rebuild does in real use. Clock values are compared exactly; one that
+a rebuild's run wrote is first mapped to the time of the step's first
+run, and the mapping is checked to keep the order of the values. One
+test runs each step alone in its own process.
 
 The law is shown to go red when a command whose route the hold does not
 cover is put on the held list, each in a state where the difference
 shows. After every held step the held network is compared with what a
-save and a load of it give back.
+save and a load of it give back; the checker has tests of its own.
 """
 
 import copy
@@ -38,10 +44,13 @@ from reasons.storage import Storage
 REPO = "batchsrc"
 
 # Columns that hold a clock time, with the schema line that defines each
-# (reasons/storage.py SCHEMA and EMBEDDINGS_SCHEMA). Under the shared clock
-# of the in-process tests they are compared exactly; between processes
-# (test_equality_between_processes) only as set or empty, since two runs
-# read two clocks.
+# (reasons/storage.py SCHEMA and EMBEDDINGS_SCHEMA). Every one holds the
+# time of the step that wrote it (nodes and nogoods: the operation in
+# network.py and api.py; propagation_log: Network._log; node_sources:
+# added_at, set by api.add_source at api.py:1353, '' in the rows save()
+# derives from a node's source; proposals: the proposal commands), so the
+# in-process tests compare them exactly; between processes they are
+# compared as set or empty (test_equality_between_processes).
 CLOCK_COLUMNS = {
     ("nodes", "created_at"): "created_at TEXT DEFAULT ''",
     ("nodes", "updated_at"): "updated_at TEXT DEFAULT ''",
@@ -56,11 +65,21 @@ CLOCK_COLUMNS = {
     ("proposals", "updated_at"): "updated_at      TEXT NOT NULL,",
     ("proposals", "resolved_at"): "resolved_at     TEXT DEFAULT '',",
 }
-# Rows of network_meta whose value is the time of a save (save() sets
-# meta["updated_at"] = now; Storage() sets both for a new store): a store
-# saved once per step and one saved once per hold are saved at other
-# times, so these are compared as set or empty in every test.
-SAVE_TIME_META_KEYS = {"created_at", "updated_at"}
+# Keys of network_meta that hold a clock. created_at is the time the store
+# was created (storage.py:229-234, Storage() of a new file, the init step;
+# save() at storage.py:367 sets it only where it is missing, which no store
+# made by init is): compared exactly in process. updated_at is the time of
+# the last save (storage.py:368): a batch saves fewer times, so it is the
+# one save-time key, compared as set or empty in every test.
+CLOCK_META_KEYS = {"created_at", "updated_at"}
+SAVE_TIME_META_KEYS = {"updated_at"}
+# Keys of a node's metadata, at any depth, that hold a clock: verified_at,
+# a date (check_stale.py:278, 333, 634, 699, 772); broken_at of a source
+# break record, the node's retracted_at (source_break.py:649); reviewed_at
+# of that record (source_break.py:1101); last_premise_reviewed
+# (api.py:5976). Each is the time of its step; compared as set or empty
+# between processes only.
+CLOCK_METADATA_KEYS = {"verified_at", "broken_at", "reviewed_at", "last_premise_reviewed"}
 
 # Surrogate keys that every save() reassigns: save() deletes the rows and
 # inserts them again, and AUTOINCREMENT never reuses a number. Left out by
@@ -73,7 +92,9 @@ REASSIGNED_KEYS = {
 # The table where SQLite keeps the AUTOINCREMENT counters named above.
 LEFT_OUT_TABLES = {"sqlite_sequence"}
 
-CLOCK = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(\+00:00|Z)?")
+# A clock value as the package writes one: a date, then a time to the
+# second at least.
+TIME = re.compile(r"(\d{4}-\d\d-\d\d[T ])(\d\d):(\d\d):(\d\d)")
 # add-source prints the rowid of the node_sources row it inserted, one of
 # the REASSIGNED_KEYS above.
 SOURCE_ID = re.compile(r"^Added source #\d+ to ", re.M)
@@ -82,14 +103,26 @@ SOURCE_ID = re.compile(r"^Added source #\d+ to ", re.M)
 # --- one clock for both sides ---------------------------------------------
 
 class Clock:
-    """A clock that reads step * 10 seconds after a fixed time."""
+    """A clock that reads base + seconds; see the module's docstring."""
+
+    BASE = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
 
     def __init__(self):
-        self.step = 0
+        self.seconds = 0
+        self.spacing = 400
+
+    def fit(self, steps):
+        """Space the steps so that all of them fall on one day (a date
+        written by a step is then the same on both sides)."""
+        self.spacing = 86400 // (steps + 3)
+
+    def at(self, step, again=0):
+        assert 0 <= again < self.spacing, "more runs again than the spacing holds"
+        self.seconds = step * self.spacing + again
+        assert self.seconds < 86400
 
     def now(self):
-        return (_dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
-                + _dt.timedelta(seconds=10 * self.step))
+        return self.BASE + _dt.timedelta(seconds=self.seconds)
 
 
 @pytest.fixture
@@ -115,6 +148,50 @@ def clock(monkeypatch):
         monkeypatch.setattr(module, "datetime", FakeDatetime)
     monkeypatch.setattr(check_stale, "date", FakeDate)
     return c
+
+
+class Replays:
+    """What the rebuilds of one batch ran again: (K, n) -> the step whose
+    n-th run again in the rebuild after step K read K * spacing + n."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.runs = {}
+        self.pairs = []
+
+    def unreplay(self, text, stored=True):
+        """text with each clock value a run again wrote put back to the time
+        of its step's first run; every value met in a stored text (the store,
+        an export) is kept in pairs. A step's output is not stored text: it
+        prints the times of its first run."""
+        if self.clock is None or not isinstance(text, str):
+            return text
+
+        def put_back(match):
+            seconds = int(match[2]) * 3600 + int(match[3]) * 60 + int(match[4])
+            mapped = seconds
+            step, again = divmod(seconds, self.clock.spacing)
+            if again and (step, again) in self.runs:
+                mapped = self.runs[(step, again)] * self.clock.spacing
+            if stored:
+                self.pairs.append((seconds, mapped))
+            h, rest = divmod(mapped, 3600)
+            return f"{match[1]}{h:02d}:{rest // 60:02d}:{rest % 60:02d}"
+
+        return TIME.sub(put_back, text)
+
+    def order_kept(self):
+        """Whether mapping kept the order of every two values met."""
+        return not self.order_broken()
+
+    def order_broken(self):
+        """The first two values, by raw time, whose mapped times are out of
+        order, or None."""
+        ordered = sorted(set(self.pairs))
+        for a, b in zip(ordered, ordered[1:]):
+            if a[1] > b[1]:
+                return a, b, self.clock.spacing
+        return None
 
 
 # --- running the command line in this process -----------------------------
@@ -143,9 +220,11 @@ def run_cli(argv, stdin=None):
     return code, out.getvalue(), err.getvalue()
 
 
-def init_store(directory):
+def init_store(directory, clock=None):
     os.makedirs(directory, exist_ok=True)
     db = os.path.join(directory, "store.db")
+    if clock is not None:
+        clock.at(0)
     code, _, err = run_cli(["--db", db, "init"])
     assert code == 0, err
     return db
@@ -163,31 +242,43 @@ def run_alone(db, steps, clock=None, keep_going=True):
     results = []
     for k, step in enumerate(steps, 1):
         if clock is not None:
-            clock.step = k
+            clock.at(k)
         results.append(run_cli(["--db", db] + step))
         if results[-1][0] != 0 and not keep_going:
             break
     return results
 
 
-def run_batch(db, steps, steps_file, clock=None, keep_going=False, check_rounds=None):
+def run_batch(db, steps, steps_file, clock=None, keep_going=False, check_rounds=None,
+              replays=None, first=1):
     """(exit code, step records, last line, stderr) of one batch.
 
-    With a clock, each step reads the time of its number, also when a
-    rebuilt hold runs it again. With check_rounds (a list), every held
-    step that leaves a hold open is followed by a comparison of the held
-    network with its save and load; differences are appended.
+    With a clock, the first run of step k reads time k and a run again
+    reads the time after the step that set off its rebuild (recorded in
+    replays); the first step is step first. With check_rounds (a list),
+    every held step that leaves a
+    hold open is followed by a comparison of the held network with its
+    save and load; differences are appended.
     """
     numbers = {}
+    last = {"step": 0, "again": 0}
     real = cli._run_batch_step
 
     def step(args):
         if clock is not None:
-            clock.step = numbers.setdefault(id(args), len(numbers) + 1)
+            if id(args) not in numbers:
+                numbers[id(args)] = len(numbers) + first
+                last.update(step=numbers[id(args)], again=0)
+                clock.at(last["step"])
+            else:
+                last["again"] += 1
+                clock.at(last["step"], last["again"])
+                if replays is not None:
+                    replays.runs[(last["step"], last["again"])] = numbers[id(args)]
         result = real(args)
         if check_rounds is not None and api.hold_open(db):
             hold = api._holds[api._hold_key(db)]
-            if hold.network is not None and not hold.failed:
+            if hold.network is not None and not hold.failed and not hold.refused:
                 found = round_trip_differences(hold.network, os.path.dirname(steps_file))
                 check_rounds.extend(f"after {args.command}: {d}" for d in found)
         return result
@@ -199,15 +290,23 @@ def run_batch(db, steps, steps_file, clock=None, keep_going=False, check_rounds=
         code, out, err = run_cli(argv)
     lines = [json.loads(line) for line in out.splitlines() if line.strip()]
     records = [r for r in lines if "step" in r]
-    last = lines[-1] if lines and "batch" in lines[-1] else None
+    final = lines[-1] if lines and "batch" in lines[-1] else None
     assert len(lines) == len(records) + 1, "standard output holds a line that is not a record"
-    return code, records, last, err
+    return code, records, final, err
 
 
 # --- the store as rows ------------------------------------------------------
 
-def dump(db, exact_clock=True):
-    """Every table of the store as {table: [row, ...]} in rowid order."""
+def dump(db, exact_clock=True, replays=None, directory=None, drop=()):
+    """Every table of the store as {table: [row, ...]} in rowid order.
+
+    exact_clock False: the clock columns, the clock keys of network_meta
+    and of a node's metadata as set or empty, nothing else changed. The
+    save-time keys of network_meta are compared as set or empty always.
+    replays: clock values a rebuild's run wrote put back (Replays).
+    directory: the store's directory written as <dir>. drop: columns,
+    as (table, column), left out.
+    """
     conn = sqlite3.connect(db)
     try:
         tables = [r[0] for r in conn.execute(
@@ -228,15 +327,21 @@ def dump(db, exact_clock=True):
             for row in cur.fetchall():
                 kept = []
                 for col, value in zip(cols, row):
-                    if (table, col) in REASSIGNED_KEYS:
+                    if (table, col) in REASSIGNED_KEYS or (table, col) in drop:
                         continue
-                    if not exact_clock:
-                        if (table, col) in CLOCK_COLUMNS:
-                            value = bool(value)
-                        elif isinstance(value, str):
-                            value = CLOCK.sub("<time>", value)
+                    if replays is not None:
+                        value = replays.unreplay(value)
+                    if directory is not None and isinstance(value, str):
+                        value = value.replace(directory, "<dir>")
+                    if not exact_clock and (table, col) in CLOCK_COLUMNS:
+                        value = bool(value)
+                    elif not exact_clock and (table, col) == ("nodes", "metadata_json"):
+                        value = json.dumps(clock_keys_as_set(json.loads(value or "{}")),
+                                           sort_keys=True)
                     kept.append((col, value))
-                if table == "network_meta" and row[0] in SAVE_TIME_META_KEYS:
+                if table == "network_meta" and (
+                        row[0] in SAVE_TIME_META_KEYS
+                        or (not exact_clock and row[0] in CLOCK_META_KEYS)):
                     kept = [("key", row[0]), ("value", bool(row[1]))]
                 rows.append(tuple(kept))
             result[table] = rows
@@ -245,10 +350,23 @@ def dump(db, exact_clock=True):
         conn.close()
 
 
-def normal_output(text, directory, exact_clock=True):
+def clock_keys_as_set(value):
+    """value with the value of every CLOCK_METADATA_KEYS key, at any depth,
+    as set or empty."""
+    if isinstance(value, dict):
+        return {k: bool(v) if k in CLOCK_METADATA_KEYS and isinstance(v, str)
+                else clock_keys_as_set(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clock_keys_as_set(v) for v in value]
+    return value
+
+
+def normal_output(text, directory, replays=None):
     """A step's output with the paths of its side, the rowids add-source
     prints and, in an export, the save-time keys of the store's meta made
-    alike."""
+    alike; replays: clock values a rebuild's run wrote put back."""
+    if replays is not None:
+        text = replays.unreplay(text, stored=False)
     if text.startswith("{"):
         try:
             exported = json.loads(text)
@@ -258,15 +376,16 @@ def normal_output(text, directory, exact_clock=True):
             for key in SAVE_TIME_META_KEYS & set(exported["meta"]):
                 exported["meta"][key] = bool(exported["meta"][key])
             text = json.dumps(exported, indent=2)
-    text = SOURCE_ID.sub("Added source #<rowid> to ", text.replace(directory, "<dir>"))
-    return text if exact_clock else CLOCK.sub("<time>", text)
+    return SOURCE_ID.sub("Added source #<rowid> to ", text.replace(directory, "<dir>"))
 
 
-def export_of(db, clock=None):
+def export_of(db, clock=None, replays=None):
     if clock is not None:
-        clock.step = 100000
+        clock.at(86400 // clock.spacing - 1)
     code, out, err = run_cli(["--db", db, "export", "--output", "-"])
     assert code == 0, err
+    if replays is not None:
+        out = replays.unreplay(out)
     exported = json.loads(out)
     for key in SAVE_TIME_META_KEYS & set(exported.get("meta", {})):
         exported["meta"][key] = bool(exported["meta"][key])
@@ -288,23 +407,36 @@ def first_difference(a, b):
 
 # --- the held network against its save and load ----------------------------
 
+def typed(value):
+    """value with the type of every part kept, at every depth: a tuple is
+    not a list, an integer key is not a string key, True is not 1."""
+    if isinstance(value, dict):
+        return ("dict", sorted(((typed(k), typed(v)) for k, v in value.items()), key=repr))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [typed(v) for v in value]
+        if isinstance(value, (set, frozenset)):
+            items.sort(key=repr)
+        return (type(value).__name__, items)
+    return (type(value).__name__, value)
+
+
 def network_state(net):
     nodes = {}
     for nid, n in net.nodes.items():
-        nodes[nid] = (
+        nodes[nid] = typed((
             n.text, n.truth_value, n.supporting_justification, n.source, n.source_url,
-            n.source_hash, n.text_hash, n.date, json.dumps(n.metadata, sort_keys=True),
+            n.source_hash, n.text_hash, n.date, n.metadata,
             n.created_at, n.updated_at, n.reviewed_at, n.verified_at, n.retracted_at,
             sorted(n.dependents),
-            [(j.type, list(j.antecedents), list(j.outlist), j.label, j.content_hash,
-              sorted(j.link_hashes.items())) for j in n.justifications])
+            [(j.type, j.antecedents, j.outlist, j.label, j.content_hash, j.link_hashes)
+             for j in n.justifications]))
     return {
         "node order": list(net.nodes),
         "nodes": nodes,
-        "nogoods": [(g.id, list(g.nodes), g.discovered, g.resolution) for g in net.nogoods],
-        "repos": dict(net.repos),
-        "log": [dict(e) for e in net.log],
-        "meta": {k: v for k, v in net.meta.items() if k != "updated_at"},
+        "nogoods": typed([(g.id, g.nodes, g.discovered, g.resolution) for g in net.nogoods]),
+        "repos": typed(net.repos),
+        "log": typed(net.log),
+        "meta": typed({k: v for k, v in net.meta.items() if k != "updated_at"}),
     }
 
 
@@ -659,7 +791,8 @@ class Generator:
         shapes = list(self.SHAPES)
         self.rng.shuffle(shapes)
         for kind in shapes:
-            steps += self.emit(kind)
+            # untag needs a tag on some node
+            steps += self.emit(kind) or (self.emit("tag") + self.emit(kind))
             steps += self.step()
         return steps
 
@@ -690,7 +823,7 @@ def generate_alone(steps, db, clock):
     """Run each step alone; assert each does what it was emitted to do."""
     results = []
     for k, (step, expect) in enumerate(steps, 1):
-        clock.step = k
+        clock.at(k)
         result = run_cli(["--db", db] + step)
         assert result[0] != 2, f"step {k} {step} is not a valid command line: {result[2]}"
         if expect == OK:
@@ -707,12 +840,12 @@ def violations(tmp_path, steps, alone, db_a, dir_a, clock=None, keep_going=False
                round_trips=None):
     """Run steps as one batch on a new store; how it differs from the steps
     run alone (alone: the results of each step up to where alone stopped)."""
-    exact = clock is not None
     dir_b = str(tmp_path / "batch")
-    db_b = init_store(dir_b)
+    db_b = init_store(dir_b, clock)
+    replays = Replays(clock) if clock is not None else None
     code, records, last, err = run_batch(db_b, steps, str(tmp_path / "steps.jsonl"),
                                          clock=clock, keep_going=keep_going,
-                                         check_rounds=round_trips)
+                                         check_rounds=round_trips, replays=replays)
     found = []
     failed_alone = [k for k, r in enumerate(alone, 1) if r[0] != 0]
     if len(records) != len(alone):
@@ -724,17 +857,22 @@ def violations(tmp_path, steps, alone, db_a, dir_a, clock=None, keep_going=False
     for i, (step, (a_code, a_out, a_err), rec) in enumerate(zip(steps, alone, records), 1):
         if rec["exit"] != a_code:
             found.append(f"step {i} {step}: exit {rec['exit']} in the batch, {a_code} alone")
-        elif normal_output(rec["stdout"], dir_b, exact) != normal_output(a_out, dir_a, exact):
+        elif normal_output(rec["stdout"], dir_b, replays) != normal_output(a_out, dir_a):
             found.append(f"step {i} {step}: standard output differs")
-        elif normal_output(rec["stderr"], dir_b, exact) != normal_output(a_err, dir_a, exact):
+        elif normal_output(rec["stderr"], dir_b, replays) != normal_output(a_err, dir_a):
             found.append(f"step {i} {step}: standard error differs")
-    difference = first_difference(dump(db_a, exact), dump(db_b, exact))
+    difference = first_difference(dump(db_a, directory=dir_a),
+                                  dump(db_b, replays=replays, directory=dir_b))
     if difference:
         found.append(f"store differs: {difference}")
-    if exact:
-        where = first_json_difference(export_of(db_a, clock), export_of(db_b, clock))
+    if clock is not None:
+        where = first_json_difference(export_of(db_a, clock),
+                                      export_of(db_b, clock, replays))
         if where:
             found.append(f"export differs at {where}")
+        if not replays.order_kept():
+            found.append(f"putting back a rebuild's clock values changed their order: "
+                         f"{replays.order_broken()}")
     return found, records, last
 
 
@@ -762,8 +900,9 @@ def test_keep_going_batch_writes_what_its_steps_write_alone(tmp_path, clock, see
     gen = Generator(seed, src, make_sources(src))
     planned = gen.keep_going_sequence(LENGTH)
     steps = [s for s, _ in planned]
+    clock.fit(len(steps))
     dir_a = str(tmp_path / "alone")
-    db_a = init_store(dir_a)
+    db_a = init_store(dir_a, clock)
     alone = generate_alone(planned, db_a, clock)
 
     rounds = []
@@ -792,8 +931,9 @@ def test_batch_stopped_at_a_failure_leaves_what_the_steps_leave_alone(tmp_path, 
     gen = Generator(seed, src, make_sources(src), checks=False)
     planned = gen.stop_sequence(30, kind)
     steps = [s for s, _ in planned]
+    clock.fit(len(steps))
     dir_a = str(tmp_path / "alone")
-    db_a = init_store(dir_a)
+    db_a = init_store(dir_a, clock)
     alone = generate_alone(planned[:next(i for i, (_, e) in enumerate(planned) if e == FAILS) + 1],
                            db_a, clock)
     assert alone[-1][0] != 0 and all(r[0] == 0 for r in alone[:-1])
@@ -812,7 +952,8 @@ def test_every_step_the_generator_emits_is_valid_alone(tmp_path, clock):
     for seed in SEEDS:
         gen = Generator(seed + 100, src, make_sources(src))
         planned = gen.keep_going_sequence(60)
-        db = init_store(str(tmp_path / f"v{seed}"))
+        clock.fit(len(planned))
+        db = init_store(str(tmp_path / f"v{seed}"), clock)
         generate_alone(planned, db, clock)
 
 
@@ -842,7 +983,7 @@ RED_CASES = {
 def test_the_law_goes_red_with_an_unheld_route_held(tmp_path, clock, monkeypatch, case):
     command, steps = RED_CASES[case]
     dir_a = str(tmp_path / "alone")
-    db_a = init_store(dir_a)
+    db_a = init_store(dir_a, clock)
     alone = run_alone(db_a, steps, clock, keep_going=False)
     assert all(r[0] == 0 for r in alone)
     found, _, _ = violations(tmp_path / "plain", steps, alone, db_a, dir_a, clock)
@@ -866,13 +1007,40 @@ def process(db, args, cwd, stdin=None):
     return p.returncode, p.stdout, p.stderr
 
 
+# Where a step's output prints a clock value, each as (command, pattern
+# of the value): between processes the two sides read two clocks, so these
+# values, and only these, are compared as set or empty there.
+CLOCK_OUTPUT_FIELDS = [
+    # cmd_log: f"  {entry['timestamp']}  {entry['action']:10s}  ..."
+    ("log", re.compile(r"^  (\S+)  ", re.M)),
+    # cmd_list_nogoods: f"    discovered: {ng['discovered']}"
+    ("list-nogoods", re.compile(r"^    discovered: (.*)$", re.M)),
+    # cmd_show: f"{label}: {val}" for created_at ... retracted_at
+    ("show", re.compile(r"^(?:Created|Updated|Reviewed|Verified|Retracted): (.*)$", re.M)),
+    # cmd_export: the JSON of api.export_network, whose clock fields are the
+    # columns and keys named above
+    ("export", re.compile(r'"(?:created_at|updated_at|reviewed_at|verified_at|'
+                          r'retracted_at|discovered|added_at|timestamp|broken_at|'
+                          r'last_premise_reviewed)": "([^"]*)"')),
+]
+
+
+def clock_fields_as_set(command, text):
+    for name, pattern in CLOCK_OUTPUT_FIELDS:
+        if name == command:
+            text = pattern.sub(lambda m: m[0].replace(m[1], "<set>" if m[1] else ""), text)
+    return text
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_equality_between_processes(tmp_path, clock, seed):
-    """Each step alone in its own process, the batch in one process."""
+    """Each step alone in its own process, the batch in one process, on
+    the long sequence with every kind of failure and every shape."""
     src = str(tmp_path / "src")
     gen = Generator(seed + 200, src, make_sources(src))
-    planned = gen.short_sequence(16)
-    generate_alone(planned, init_store(str(tmp_path / "gen")), clock)
+    planned = gen.keep_going_sequence(LENGTH)
+    clock.fit(len(planned))
+    generate_alone(planned, init_store(str(tmp_path / "gen"), clock), clock)
     steps = [s for s, _ in planned]
 
     dirs = {}
@@ -890,11 +1058,14 @@ def test_equality_between_processes(tmp_path, clock, seed):
     records = lines[:-1]
     assert lines[-1]["run"] == len(steps)
     assert lines[-1]["failed"] == [k for k, r in enumerate(alone, 1) if r[0] != 0]
+    assert lines[-1]["holds_rebuilt"] >= 1
     for k, (step, a, rec) in enumerate(zip(steps, alone, records), 1):
         assert rec["exit"] == a[0], (k, step)
-        assert normal_output(rec["stdout"], d_b, False) == normal_output(a[1], d_a, False), (k, step)
-        assert normal_output(rec["stderr"], d_b, False) == normal_output(a[2], d_a, False), (k, step)
-    difference = first_difference(dump(db_a, exact_clock=False), dump(db_b, exact_clock=False))
+        for got, want in ((rec["stdout"], a[1]), (rec["stderr"], a[2])):
+            assert (clock_fields_as_set(step[0], normal_output(got, d_b))
+                    == clock_fields_as_set(step[0], normal_output(want, d_a))), (k, step)
+    difference = first_difference(dump(db_a, exact_clock=False, directory=d_a),
+                                  dump(db_b, exact_clock=False, directory=d_b))
     assert difference is None, difference
 
 
@@ -993,7 +1164,8 @@ def test_hold_marked_failed_by_an_exception_in_a_write_context(tmp_path):
         api.add_node("b", "B", db_path=db)
         with pytest.raises(KeyError):
             api.add_justification("missing", sl="a", db_path=db)
-        assert api.hold_state(db) == {"loaded": True, "dirty": True, "failed": True}
+        assert api.hold_state(db) == {"loaded": True, "dirty": True, "failed": True,
+                                      "refused": None}
     finally:
         saved = api.end_hold(db)
     assert saved is False
@@ -1030,18 +1202,27 @@ def test_what_a_subscriber_prints_stays_off_standard_output(tmp_path, monkeypatc
     assert "a subscriber" in err
 
 
-def test_lines_are_ascii_whatever_the_output_encoding(tmp_path):
+@pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+def test_lines_are_ascii_whatever_the_output_encoding(tmp_path, encoding):
+    """The batch's own lines are ASCII JSON under any output encoding; a
+    step that prints what the encoding cannot hold fails as it fails alone
+    (test_a_print_the_encoding_cannot_hold_fails_as_alone)."""
     d = str(tmp_path / "s")
     os.makedirs(d)
     db = os.path.join(d, "store.db")
     assert process(db, ["init"], d)[0] == 0
-    env = dict(os.environ, PYTHONIOENCODING="ascii")
+    env = dict(os.environ, PYTHONIOENCODING=encoding)
     text = json.dumps(["add", "a", "Caf\u00e9 \u00abquoted\u00bb"]) + "\n" + '["show", "a"]\n'
     p = subprocess.run(COMMAND + ["--db", db, "batch", "-"], input=text.encode("utf-8"),
                        capture_output=True, env=env, cwd=d)
-    assert p.returncode == 0, p.stderr
     out = p.stdout.decode("ascii")
-    assert "Caf\u00e9" in json.loads(out.splitlines()[1])["stdout"]
+    show = json.loads(out.splitlines()[1])
+    if encoding == "utf-8":
+        assert p.returncode == 0, p.stderr
+        assert "Caf\u00e9" in show["stdout"]
+    else:
+        assert p.returncode == 1 and show["exit"] == 1
+        assert "UnicodeEncodeError" in show["stderr"]
 
 
 # --- the cache and the path of a hold ---------------------------------------
@@ -1246,3 +1427,334 @@ def test_batch_reads_standard_input(tmp_path):
     records = [json.loads(line) for line in out.splitlines()]
     assert [r.get("step") for r in records[:2]] == [1, 2]
     assert records[2]["batch"] == "done"
+
+
+# --- the store's own file as a source ---------------------------------------
+
+# The hash of a source that is the store's own file, taken alone in a
+# setup: each side's store has its own bytes, so the two hashes differ
+# before any batch runs. refusal_case leaves these columns out of the
+# comparison of the two sides and checks that the batch left its own
+# side's value as the setup wrote it.
+STORE_HASH_COLUMNS = (("nodes", "source_hash"), ("node_sources", "source_hash"))
+
+
+def store_hashes(db):
+    """{(table, key): source_hash} of the nodes and node_sources rows."""
+    conn = sqlite3.connect(db)
+    try:
+        found = {("nodes", r[0]): r[1] for r in conn.execute("SELECT id, source_hash FROM nodes")}
+        found.update({("node_sources", (r[0], r[1])): r[2] for r in conn.execute(
+            "SELECT node_id, source_ref, source_hash FROM node_sources")})
+        return found
+    finally:
+        conn.close()
+
+
+def refusal_case(tmp_path, clock, setup, steps, keep_going=False, prepare=None,
+                 store_hashed=False, refused=None):
+    """Run setup alone on two stores named store.db, then steps alone on
+    one, up to the step before the refused one (refused, by default the
+    last), and as a batch on the other.
+
+    Returns (exit code, last line, the stores' difference). setup and
+    steps may name {dir}, the store's directory. prepare(directory) runs
+    before the setup on each side. store_hashed: the setup hashed the
+    store's own file (STORE_HASH_COLUMNS).
+    """
+    clock.fit(len(setup) + len(steps) + 2)
+    sides = {}
+    for side in ("alone", "batch"):
+        directory = str(tmp_path / side)
+        db = init_store(directory, clock)
+        if prepare is not None:
+            prepare(directory)
+        for k, step in enumerate(setup, 1):
+            clock.at(k)
+            code, _, err = run_cli(["--db", db] + [a.format(dir=directory) for a in step])
+            assert code == 0, (step, err)
+        sides[side] = (directory, db)
+    d_a, db_a = sides["alone"]
+    refused = len(steps) if refused is None else refused
+    for k, step in enumerate(steps[:refused - 1], len(setup) + 1):
+        clock.at(k)
+        code, _, err = run_cli(["--db", db_a] + [a.format(dir=d_a) for a in step])
+        assert code == 0, (step, err)
+    d_b, db_b = sides["batch"]
+    before = store_hashes(db_b)
+    replays = Replays(clock)
+    code, records, last, err = run_batch(
+        db_b, [[a.format(dir=d_b) for a in s] for s in steps],
+        str(tmp_path / "steps.jsonl"), clock=clock, keep_going=keep_going,
+        replays=replays, first=len(setup) + 1)
+    drop = ()
+    if store_hashed:
+        drop = STORE_HASH_COLUMNS
+        after = store_hashes(db_b)
+        assert {k: after.get(k) for k in before} == before, "the batch changed a hash"
+    difference = first_difference(
+        dump(db_a, directory=d_a, drop=drop),
+        dump(db_b, directory=d_b, replays=replays, drop=drop))
+    return code, last, difference
+
+
+# Each source-reading held command, after a first step, on a node whose
+# source is the store's own file (setup: the node, hashed alone).
+SOURCE_READERS = {
+    "hash-sources": ["hash-sources", "--force"],
+    "check-stale": ["check-stale"],
+    "pin-lines": ["pin-lines", "a", "1", "1"],
+    "record-quotes": ["record-quotes", "a"],
+    "check-quotes": ["check-quotes"],
+    "check-sources": ["check-sources"],
+}
+
+
+def test_the_readers_case_is_refused_at_step_2(tmp_path, clock):
+    code, last, difference = refusal_case(
+        tmp_path, clock, [],
+        [["add", "a", "A", "--source", "store.db"], ["hash-sources"],
+         ["add", "b", "B"], ["check-stale"]], refused=2)
+    assert code == cli.BATCH_REFUSED_EXIT
+    assert last["batch"] == "refused" and last["refused_step"] == 2 and last["run"] == 1
+    assert last["node"] == "a" and "depend on how many times the store was saved" in \
+        last["reason"]
+    assert difference is None, "the store is not what step 1 leaves alone"
+
+
+@pytest.mark.parametrize("command", sorted(SOURCE_READERS))
+def test_each_source_reader_is_refused_on_the_store_file(tmp_path, clock, command):
+    setup = [["add", "a", "A citing «some words long enough to be checked»",
+              "--source", "store.db"],
+             ["hash-sources"]]
+    code, last, difference = refusal_case(
+        tmp_path, clock, setup, [["add", "z", "Z"], SOURCE_READERS[command]],
+        store_hashed=True)
+    assert code == cli.BATCH_REFUSED_EXIT, last
+    assert last["refused_step"] == 2 and last["node"] == "a"
+    assert difference is None
+
+
+@pytest.mark.parametrize("journal", ["store.db-wal", "store.db-shm"])
+def test_a_journal_file_of_the_store_is_refused(tmp_path, clock, journal):
+    """Alone, a command reads its sources with the store open, so the
+    store's -wal and -shm files exist then and are read; in a batch the
+    hold keeps a connection open, so they exist too, and are refused."""
+    code, last, difference = refusal_case(
+        tmp_path, clock, [["add", "a", "A", "--source", journal]],
+        [["add", "z", "Z"], ["hash-sources"]])
+    assert code == cli.BATCH_REFUSED_EXIT and last["refused_step"] == 2, last
+    assert journal in last["reason"]
+    assert difference is None
+    # alone, hash-sources reads the file
+    db_a = str(tmp_path / "alone" / "store.db")
+    code, out, err = run_cli(["--db", db_a, "hash-sources"])
+    assert code == 0 and "a" in out, err
+
+
+def test_a_symbolic_link_to_the_store_is_refused(tmp_path, clock):
+    def link(directory):
+        os.symlink(os.path.join(directory, "store.db"), os.path.join(directory, "link.db"))
+
+    code, last, difference = refusal_case(
+        tmp_path, clock, [["add", "a", "A", "--source", "link.db"]],
+        [["add", "z", "Z"], ["hash-sources"]], prepare=link)
+    assert code == cli.BATCH_REFUSED_EXIT and last["refused_step"] == 2, last
+    assert difference is None
+
+
+def test_a_repository_source_that_is_the_store_is_refused(tmp_path, clock):
+    code, last, difference = refusal_case(
+        tmp_path, clock,
+        [["add-repo", "here", "{dir}"], ["add", "a", "A", "--source", "here/store.db"]],
+        [["add", "z", "Z"], ["hash-sources"]])
+    assert code == cli.BATCH_REFUSED_EXIT and last["refused_step"] == 2, last
+    assert last["node"] == "a"
+    assert difference is None
+
+
+def test_a_file_of_the_same_name_elsewhere_is_read(tmp_path, clock):
+    def other(directory):
+        os.makedirs(os.path.join(directory, "other"))
+        with open(os.path.join(directory, "other", "store.db"), "w") as f:
+            f.write("not a store\n")
+
+    code, last, difference = refusal_case(
+        tmp_path, clock,
+        [["add-repo", "there", "{dir}/other"], ["add", "a", "A", "--source", "there/store.db"]],
+        [["add", "z", "Z"], ["hash-sources"], ["check-stale"], ["add", "y", "Y"]],
+        prepare=other)
+    assert code == 0 and last["batch"] == "done", last
+    # refusal_case runs all but the last step alone; run the last one too
+    d_a = str(tmp_path / "alone")
+    clock.at(6)
+    run_cli(["--db", os.path.join(d_a, "store.db"), "add", "y", "Y"])
+    difference = first_difference(dump(os.path.join(d_a, "store.db"), directory=d_a),
+                                  dump(str(tmp_path / "batch" / "store.db"),
+                                       directory=str(tmp_path / "batch")))
+    assert difference is None
+
+
+def test_keep_going_does_not_pass_a_refusal(tmp_path, clock):
+    code, last, difference = refusal_case(
+        tmp_path, clock, [["add", "a", "A", "--source", "store.db"]],
+        [["add", "z", "Z"], ["hash-sources"], ["add", "y", "Y"]], keep_going=True,
+        refused=2)
+    assert code == cli.BATCH_REFUSED_EXIT
+    assert last["batch"] == "refused" and last["run"] == 1 and last["steps"] == 3
+    assert difference is None
+
+
+def test_outside_a_batch_the_store_file_is_read(tmp_path):
+    db = init_store(str(tmp_path / "s"))
+    code, _, err = run_cli(["--db", db, "add", "a", "A", "--source", "store.db"])
+    assert code == 0, err
+    code, out, err = run_cli(["--db", db, "hash-sources"])
+    assert code == 0 and "a" in out, err
+
+
+# --- the checker of the held network ----------------------------------------
+
+def checked_network(tmp_path):
+    db = init_store(str(tmp_path / "s"))
+    for step in (["add", "a", "A"], ["add", "b", "B", "--sl", "a"],
+                 ["add", "c", "C", "--sl", "later"]):
+        code, _, err = run_cli(["--db", db] + step)
+        assert code == 0, err
+    store = Storage(db)
+    try:
+        return store.load()
+    finally:
+        store.close()
+
+
+CHECKER_CASES = {
+    "nothing changed": (lambda net: None, None),
+    "a column a load fills": (lambda net: setattr(net.nodes["a"], "source_url", None),
+                              "node a"),
+    "metadata holding a tuple": (lambda net: net.nodes["a"].metadata.update(k=("x",)),
+                                 "node a"),
+    "metadata holding an integer key": (lambda net: net.nodes["a"].metadata.update(k={1: "x"}),
+                                        "node a"),
+    "metadata holding True for 1": (lambda net: net.nodes["a"].metadata.update(k=True),
+                                    None),
+    "the retraction mark on an IN node": (
+        lambda net: net.nodes["a"].metadata.update(_retracted=True), "node a"),
+    "a dependent a load would not rebuild": (
+        lambda net: net.nodes["b"].dependents.add("a"), "node b"),
+    "a pending reference a load would not build": (
+        lambda net: net._pending_references().setdefault("ghost", set()).add("a"),
+        "pending references"),
+    "an unsettled mark a load would not read": (
+        lambda net: net._unsettled_marks().add("a"), "unsettled ids"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CHECKER_CASES))
+def test_the_round_trip_checker_reports_each_difference(tmp_path, case):
+    change, expected = CHECKER_CASES[case]
+    net = checked_network(tmp_path)
+    net._pending_references()
+    net._unsettled_marks()
+    change(net)
+    found = round_trip_differences(net, str(tmp_path))
+    if case == "metadata holding True for 1":
+        # True survives JSON as true; the type is kept, nothing to report
+        assert found == []
+        assert typed(True) != typed(1)
+    elif expected is None:
+        assert found == []
+    else:
+        assert any(expected in f for f in found), found
+
+
+# --- output in the encoding of the stream -----------------------------------
+
+@pytest.mark.parametrize("keep_going", [False, True])
+def test_a_print_the_encoding_cannot_hold_fails_as_alone(tmp_path, keep_going):
+    """Under an ASCII output encoding, add-justification prints an arrow and
+    explain a dash: each fails at that print alone and in the batch."""
+    env = dict(os.environ, PYTHONIOENCODING="ascii")
+    steps = [["add", "w", "W"], ["add-justification", "w", "--sl", "u"], ["explain", "w"]]
+    dirs = {}
+    for side in ("alone", "batch"):
+        d = str(tmp_path / side)
+        os.makedirs(d)
+        db = os.path.join(d, "store.db")
+        for step in (["init"], ["add", "u", "U"]):
+            assert process(db, step, d)[0] == 0
+        dirs[side] = (d, db)
+    d_a, db_a = dirs["alone"]
+    alone = []
+    for step in steps:
+        p = subprocess.run(COMMAND + ["--db", db_a] + step, capture_output=True, env=env,
+                           cwd=d_a)
+        alone.append((p.returncode, p.stdout.decode("ascii"), p.stderr.decode("ascii")))
+        if p.returncode != 0 and not keep_going:
+            break
+    assert [a[0] for a in alone] == ([0, 1, 1] if keep_going else [0, 1])
+    # the arrow is printed after add-justification's save: alone's store
+    # holds the justification
+    conn = sqlite3.connect(db_a)
+    try:
+        assert conn.execute("SELECT antecedents_json FROM justifications "
+                            "WHERE node_id = 'w'").fetchall() == [('["u"]',)]
+    finally:
+        conn.close()
+    d_b, db_b = dirs["batch"]
+    text = "".join(json.dumps(s) + "\n" for s in steps).encode("ascii")
+    p = subprocess.run(COMMAND + ["--db", db_b, "batch", "-"]
+                       + (["--keep-going"] if keep_going else []),
+                       input=text, capture_output=True, env=env, cwd=d_b)
+    lines = [json.loads(line) for line in p.stdout.decode("ascii").splitlines()]
+    records = lines[:-1]
+    assert p.returncode == 1 and len(records) == len(alone)
+    for (a_code, a_out, a_err), rec in zip(alone, records):
+        assert rec["exit"] == a_code
+        assert rec["stdout"] == a_out
+        assert normal_output(rec["stderr"], d_b) == normal_output(a_err, d_a)
+    difference = first_difference(dump(db_a, exact_clock=False, directory=d_a),
+                                  dump(db_b, exact_clock=False, directory=d_b))
+    assert difference is None, difference
+
+
+# --- the clocks of a rebuilt hold -------------------------------------------
+
+def test_a_rebuilt_hold_writes_the_rebuild_times(tmp_path, clock):
+    """The departure as it is: the steps a rebuild runs again write the
+    rebuild's times, in the order alone gives, and print the first run's
+    output; nothing else differs from alone."""
+    steps = [["add", "a", "A"], ["tag", "a", "t"], ["add", "b", "B"],
+             ["add", "c", "C", "--sl", "b"], ["retract", "missing"], ["status"]]
+    clock.fit(len(steps))
+    dir_a = str(tmp_path / "alone")
+    db_a = init_store(dir_a, clock)
+    alone = run_alone(db_a, steps, clock, keep_going=True)
+    assert [r[0] for r in alone] == [0, 0, 0, 0, 1, 0]
+    dir_b = str(tmp_path / "batch")
+    db_b = init_store(dir_b, clock)
+    replays = Replays(clock)
+    code, records, last, err = run_batch(db_b, steps, str(tmp_path / "steps.jsonl"),
+                                         clock=clock, keep_going=True, replays=replays)
+    assert last["holds_rebuilt"] == 1 and replays.runs == {(5, 1): 3, (5, 2): 4}
+
+    def created(db):
+        conn = sqlite3.connect(db)
+        try:
+            return dict(conn.execute("SELECT id, created_at FROM nodes"))
+        finally:
+            conn.close()
+
+    def at(seconds):
+        return (Clock.BASE + _dt.timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+    sp = clock.spacing
+    assert created(db_a) == {"a": at(sp), "b": at(3 * sp), "c": at(4 * sp)}
+    assert created(db_b) == {"a": at(sp), "b": at(5 * sp + 1), "c": at(5 * sp + 2)}
+    for nodes in (created(db_a), created(db_b)):
+        assert nodes["a"] < nodes["b"] < nodes["c"]
+    assert [r["stdout"] for r in records[2:4]] == [a[1] for a in alone[2:4]]
+    difference = first_difference(dump(db_a, directory=dir_a),
+                                  dump(db_b, replays=replays, directory=dir_b))
+    assert difference is None, difference
+    assert replays.order_kept()

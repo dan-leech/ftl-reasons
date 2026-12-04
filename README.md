@@ -449,11 +449,19 @@ What a save and a load derive, and why each held command keeps it:
   marks; the held commands keep the three up to date as they change them.
   The list of components an operation left unsettled is cleared by every
   operation that reports it.
-- A save rewrites `network_meta` with the time of the save as `updated_at`;
-  a batch saves less often, so that time is the time of its last save. The
-  numbers of the rows of `justifications`, `propagation_log` and
+
+Where a batch departs from its steps run alone:
+
+- `network_meta.updated_at` is the time of a save, and a batch saves fewer
+  times, so it holds the time of the batch's last save. Every other clock
+  value is the time of the step that wrote it (`network_meta.created_at` is
+  the time the store was created).
+- The numbers of the rows of `justifications`, `propagation_log` and
   `node_sources` are given again at every save, so `add-source` prints a
   smaller row number in a batch than alone.
+- The steps a rebuilt hold runs again (see below) write the time of the
+  rebuild, later than the time of their first run, in the order alone
+  gives; what they printed is what their first run printed.
 
 The equality test of `tests/test_batch.py` compares the held network with
 its save and load after every held step, and the store and every step's
@@ -461,9 +469,12 @@ output with the same steps run alone.
 
 Standard output is one JSON line a step, `{"step", "command", "held",
 "exit", "stdout", "stderr"}`, with what the step printed, and a last line
-`{"batch": "done" | "stopped", "steps", "run", "failed", "saves",
-"holds_rebuilt"}`. Every line is ASCII JSON; nothing else is printed on
-standard output.
+`{"batch": "done" | "stopped" | "refused", "steps", "run", "failed",
+"saves", "holds_rebuilt"}`, with `"refused_step"`, `"node"` and
+`"reason"` after a refusal. Every line is ASCII JSON; nothing else is
+printed on standard output. A step's output is captured in the encoding and
+error mode of the stream it stands for, so a print that fails alone (an
+arrow under an ASCII output encoding) fails in the batch at the same call.
 
 The whole file is checked before the first step runs, and the batch is
 refused, with nothing run, for a line that is not a JSON array of strings,
@@ -487,6 +498,17 @@ them does not exit as it did the first time, the batch stops with an error
 of its own and saves nothing of that hold. `failed` lists the failed steps,
 `holds_rebuilt` the holds run again, and the batch exits 1 when a step
 failed.
+
+A held step that opens the store's own file or one of its journal files
+(`-wal`, `-shm`, `-journal`; compared by real path, so also through a
+symbolic link or a repository path), as a node's source for one, is
+refused, because the bytes of those files depend on how many times the
+store was saved. The hold is rebuilt without the step and saved, the batch
+stops whether or not `--keep-going` is given, the last line says
+`"refused"`, and the batch exits 3. While a hold is open the batch keeps a
+connection on the store open, as a command run alone has the store open
+while it reads its sources, so those journal files exist then as they do
+alone. Outside a batch nothing of this applies.
 
 `tests/bench_batch.py` times a batch against one process per command.
 

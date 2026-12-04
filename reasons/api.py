@@ -51,6 +51,53 @@ class _Hold:
         self.before: dict[str, str] | None = None
         self.dirty = False
         self.failed = False
+        self.refused: str | None = None
+        # A connection kept open on the store while the hold is: alone, a
+        # command reads its sources with the store open (_Ctx), and SQLite
+        # keeps the store's -wal and -shm files only while a connection is
+        # open, so whether those files exist is then what it is alone.
+        self.connection: sqlite3.Connection | None = None
+
+
+class StoreFileRead(BaseException):
+    """A command under a hold opened the held store's own file, or one of
+    its journal files, as a file to read (as a node's source, for one).
+
+    The bytes of those files depend on how many times the store was
+    saved, and a hold saves fewer times than the same commands run one
+    process each, so what such a read finds under a hold is not what it
+    finds alone. Derived from BaseException so that a command's own
+    "except Exception" does not take it for an error of its own.
+    """
+
+
+# The suffixes SQLite gives the files of a store beside the store's own.
+_STORE_FILE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+
+# Real path of each file of each held store -> its hold. Read by the audit
+# hook _refuse_store_file_open, installed at the first begin_hold.
+_held_store_files: dict[str, "_Hold"] = {}
+_open_hook_installed = False
+
+
+def _refuse_store_file_open(event: str, args: tuple) -> None:
+    """Audit hook: refuse an open of a held store's file (StoreFileRead).
+
+    Every open of a file through Python (open, io.open, os.open, Path's
+    read_bytes and read_text) raises the "open" audit event with the path
+    first; SQLite opens the store in C and raises no such event. With no
+    hold open the hook returns at the first test.
+    """
+    if not _held_store_files or event != "open":
+        return
+    path = args[0]
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return
+    real = os.path.realpath(os.fsdecode(path))
+    hold = _held_store_files.get(real)
+    if hold is not None:
+        hold.refused = real
+        raise StoreFileRead(real)
 
 
 # Open holds by the store's real path, so that every path naming the same
@@ -71,12 +118,23 @@ def begin_hold(db_path: str) -> None:
 
     The caller must run only commands that reach the store through
     _with_network alone while the hold is open, and end it with
-    end_hold before any other access to the store.
+    end_hold before any other access to the store. While it is open, an
+    open of the store's file or of its journal files through Python
+    raises StoreFileRead.
     """
+    global _open_hook_installed
     key = _hold_key(db_path)
     if key in _holds:
         raise RuntimeError(f"a hold on {db_path} is already open")
-    _holds[key] = _Hold(db_path)
+    hold = _holds[key] = _Hold(db_path)
+    if not _open_hook_installed:
+        sys.addaudithook(_refuse_store_file_open)
+        _open_hook_installed = True
+    for suffix in _STORE_FILE_SUFFIXES:
+        _held_store_files[key + suffix] = hold
+    if os.path.exists(db_path):
+        hold.connection = sqlite3.connect(os.fspath(db_path))
+        hold.connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
 
 
 def hold_open(db_path: str) -> bool:
@@ -84,10 +142,12 @@ def hold_open(db_path: str) -> bool:
 
 
 def hold_state(db_path: str) -> dict:
-    """{"loaded", "dirty", "failed"} of the open hold on a store."""
+    """{"loaded", "dirty", "failed", "refused"} of the open hold on a store;
+    "refused" is the real path of a store file a command opened (see
+    StoreFileRead), or None."""
     hold = _holds[_hold_key(db_path)]
     return {"loaded": hold.network is not None, "dirty": hold.dirty,
-            "failed": hold.failed}
+            "failed": hold.failed, "refused": hold.refused}
 
 
 def end_hold(db_path: str, save: bool = True) -> bool:
@@ -102,15 +162,21 @@ def end_hold(db_path: str, save: bool = True) -> bool:
     """
     key = _hold_key(db_path)
     hold = _holds.pop(key)
+    for suffix in _STORE_FILE_SUFFIXES:
+        _held_store_files.pop(key + suffix, None)
     for path in [p for p in _network_cache if _hold_key(p) == key]:
         del _network_cache[path]
-    if not (save and hold.dirty and not hold.failed):
-        return False
-    store = Storage(db_path)
     try:
-        store.save(hold.network)
+        if not (save and hold.dirty and not hold.failed):
+            return False
+        store = Storage(db_path)
+        try:
+            store.save(hold.network)
+        finally:
+            store.close()
     finally:
-        store.close()
+        if hold.connection is not None:
+            hold.connection.close()
     if hold.before is not None:
         after = {nid: n.truth_value for nid, n in hold.network.nodes.items()}
         pubsub.publish(pubsub.compute_changes(hold.before, after, db_path),

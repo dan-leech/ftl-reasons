@@ -7,12 +7,17 @@ Not a test (pytest collects test_*.py only). Run from the repository root:
 It builds a store of about 2000 nodes in a temporary directory, then times
 (1) 2000 adds: a sample of 10 run as one process each, and all 2000 as one
 batch; (2) 2000 adds, 1500 tag steps and 600 set-metadata steps as one
-batch, against a sample of 10 of each kind run as one process each. The
+batch, against a sample of 10 of each kind run as one process each;
+(3) the cost of refusing a read of the store's own file in a batch
+(api.StoreFileRead): 2000 adds citing 200 source files, then 500 pin-lines
+and 100 record-quotes steps, each reading its node's file, as one batch,
+with the check and with the audit hook that makes it turned off. The
 numbers are this machine's, not a law.
 """
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -31,11 +36,48 @@ def reasons(db, *args, stdin=None):
     return result
 
 
-def batch(db, steps):
+def batch(db, steps, command=None):
     text = "".join(json.dumps(step) + "\n" for step in steps)
     start = time.perf_counter()
-    reasons(db, "batch", "-", stdin=text)
+    if command is None:
+        reasons(db, "batch", "-", stdin=text)
+    else:
+        result = subprocess.run(command + ["--db", db, "batch", "-"], input=text,
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            raise SystemExit(f"batch exited {result.returncode}: {result.stderr[-500:]}")
     return time.perf_counter() - start
+
+
+# The command line with the audit hook of api.StoreFileRead turned off: the
+# map of held store files it reads is replaced by one that stays empty.
+UNCHECKED = [sys.executable, "-c",
+             "import reasons.api as a\n"
+             "class Empty(dict):\n"
+             "    def __setitem__(self, key, value): pass\n"
+             "a._held_store_files = Empty()\n"
+             "from reasons.cli import main; main()"]
+
+
+def source_reads(d):
+    """A store of 2000 nodes citing 200 files, and 600 steps that read them."""
+    docs = os.path.join(d, "docs")
+    os.makedirs(docs)
+    for k in range(200):
+        with open(os.path.join(docs, f"doc{k}.md"), "w") as f:
+            f.write("".join(f"Line {i} of document {k} states the value {k + i}.\n"
+                            for i in range(1, 40)))
+    db = os.path.join(d, "reads.db")
+    reasons(db, "init")
+    built = [["add-repo", "docs", docs]]
+    for i in range(2000):
+        k = i % 200
+        built.append(["add", f"z{i}", f"Claim {i} citing \u00abLine 3 of document {k} "
+                      f"states the value {k + 3}.\u00bb", "--source", f"docs/doc{k}.md"])
+    batch(db, built)
+    steps = [["pin-lines", f"z{i}", "2", "4"] for i in range(500)]
+    steps += [["record-quotes", f"z{i}"] for i in range(500, 600)]
+    return db, steps
 
 
 def one_process_each(db, steps):
@@ -96,6 +138,16 @@ def main():
               f"{tagged} tags on y nodes (1500), {owned} y nodes with an owner (600)")
         if (total, tagged, owned) != (6010, 1500, 600):
             raise SystemExit("the store does not hold what the batches wrote")
+
+        db, steps = source_reads(d)
+        times = {}
+        for name, command in (("checked", None), ("unchecked", UNCHECKED)):
+            copy = os.path.join(d, f"{name}.db")
+            shutil.copy(db, copy)
+            times[name] = batch(copy, steps, command)
+        print(f"500 pin-lines and 100 record-quotes on 2000 nodes citing 200 files, one "
+              f"batch: {times['checked']:.2f} s with the store-file check, "
+              f"{times['unchecked']:.2f} s without")
 
 
 if __name__ == "__main__":

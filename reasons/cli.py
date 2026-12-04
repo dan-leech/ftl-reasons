@@ -4054,13 +4054,68 @@ def _validate_batch(steps, db):
     return parsed
 
 
-def _run_batch_step(args):
-    """Run one parsed step through the dispatch; (exit code, stdout, stderr)."""
-    import contextlib
+def _capture_like(stream):
+    """A text stream that encodes as stream does: same encoding, same error
+    mode, nothing buffered, so that a print that fails on stream fails on
+    the capture at the same call."""
     import io
+
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "strict"
+    return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors=errors,
+                            newline="\n", write_through=True)
+
+
+def _captured(capture):
+    capture.flush()
+    return capture.buffer.getvalue().decode(capture.encoding, "surrogateescape")
+
+
+def _print_as_alone(error):
+    """Print the traceback of an error a step did not catch as the
+    interpreter prints it for the command run alone: the frames from the
+    outermost down to main(), then those from the step's dispatch down."""
+    import itertools
     import traceback
 
-    out, err = io.StringIO(), io.StringIO()
+    exc = traceback.TracebackException.from_exception(error)
+    frame = sys._getframe()
+    while frame is not None and frame.f_code is not main.__code__:
+        frame = frame.f_back
+    frames = []
+    while frame is not None:
+        frames.append(frame)
+        frame = frame.f_back
+    frames.reverse()
+    # The frames with the position of the call each stands at, as the
+    # interpreter's own traceback records it (Python 3.11 and later mark
+    # it under the line, and show the source of python -c); before 3.11,
+    # extract_stack gives what a traceback holds.
+    extended = getattr(traceback.StackSummary, "_extract_from_extended_frame_gen", None)
+    if extended is not None and hasattr(main.__code__, "co_positions"):
+        def with_positions():
+            for f in frames:
+                found = next(itertools.islice(f.f_code.co_positions(), f.f_lasti // 2, None),
+                             None) if f.f_lasti >= 0 else None
+                yield f, (found if found is not None and found[0] is not None
+                          else (f.f_lineno, None, None, None))
+        outer = list(extended(with_positions(), limit=None, lookup_lines=True,
+                              capture_locals=False))
+    else:
+        outer = list(traceback.extract_stack(frames[-1])) if frames else []
+    exc.stack = traceback.StackSummary.from_list(outer + list(exc.stack)[1:])
+    print("".join(exc.format()), end="", file=sys.stderr)
+
+
+def _run_batch_step(args):
+    """Run one parsed step through the dispatch; (exit code, stdout, stderr).
+
+    A step that opens a held store's own file (api.StoreFileRead) returns
+    exit None; the batch refuses it.
+    """
+    import contextlib
+
+    out, err = _capture_like(sys.stdout), _capture_like(sys.stderr)
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             _dispatch(args)
@@ -4073,10 +4128,12 @@ def _run_batch_step(args):
             else:
                 print(e.code, file=sys.stderr)
                 code = 1
-        except Exception:  # noqa: BLE001 - reported as the step's error
-            traceback.print_exc()
+        except api.StoreFileRead:
+            code = None
+        except Exception as e:  # noqa: BLE001 - reported as the step's error
+            _print_as_alone(e)
             code = 1
-    return code, out.getvalue(), err.getvalue()
+    return code, _captured(out), _captured(err)
 
 
 def _end_batch_hold(db, save):
@@ -4086,6 +4143,47 @@ def _end_batch_hold(db, save):
 
     with contextlib.redirect_stdout(sys.stderr):
         return api.end_hold(db, save=save)
+
+
+def _node_reading(db, path):
+    """The first node, by id, of the held network whose source resolves to
+    path, or None."""
+    from .check_stale import resolve_source_path
+
+    with api._with_network(db) as net:
+        repos = {name: Path(p) for name, p in net.repos.items()}
+        db_dir = Path(db).resolve().parent
+        for nid in sorted(net.nodes):
+            node = net.nodes[nid]
+            if not node.source:
+                continue
+            found = resolve_source_path(node.source, repos, db_dir,
+                                        agent=(node.metadata or {}).get("agent"))
+            if found is not None and os.path.realpath(found) == path:
+                return nid
+    return None
+
+
+def _rebuild_hold(db, held_steps, at_step):
+    """Drop the open hold and run its earlier steps again from the store
+    with their output dropped; an error message when one of them does not
+    exit as it did, else None. On an error nothing of the hold is kept."""
+    _end_batch_hold(db, save=False)
+    api.begin_hold(db)
+    for j, again_args, first_code in held_steps:
+        again, _, _ = _run_batch_step(again_args)
+        state = api.hold_state(db)
+        if again != first_code or state["failed"] or state["refused"]:
+            _end_batch_hold(db, save=False)
+            return (f"the hold dropped at step {at_step} was run again from the "
+                    f"store and step {j} exited {again} where it exited "
+                    f"{first_code}; nothing of that hold is saved")
+    return None
+
+
+# Exit code of a batch that refused a step it had begun (see cmd_batch);
+# a failed step gives 1.
+BATCH_REFUSED_EXIT = 3
 
 
 def cmd_batch(args):
@@ -4098,7 +4196,10 @@ def cmd_batch(args):
     raised changed the held network in a way no save would have kept: the
     hold is dropped and its earlier steps are run again from the file,
     their output dropped; a second run that does not exit as the first
-    did ends the batch and saves nothing of that hold.
+    did ends the batch and saves nothing of that hold. A held step that
+    opens the store's own file (api.StoreFileRead) is refused: the hold
+    is rebuilt without it and saved, and the batch stops, --keep-going or
+    not, with exit BATCH_REFUSED_EXIT.
     """
     pg = getattr(args, "pg", None) or os.environ.get("REASONS_PG_CONNINFO")
     if pg:
@@ -4117,6 +4218,7 @@ def cmd_batch(args):
     saves = 0
     rebuilt = 0
     rebuild_error = None
+    refusal = None
     held_steps: list[tuple[int, object, int]] = []  # (step, args, exit) of the open hold
     try:
         for k, step_args in enumerate(parsed, 1):
@@ -4127,24 +4229,25 @@ def cmd_batch(args):
                 api.begin_hold(db)
                 held_steps = []
             code, out, err = _run_batch_step(step_args)
+            if held and api.hold_state(db)["refused"]:
+                path = api.hold_state(db)["refused"]
+                node = _node_reading(db, path)
+                rebuilt += 1
+                rebuild_error = _rebuild_hold(db, held_steps, k)
+                refusal = {"refused_step": k, "node": node, "reason": (
+                    f"step {k} ({step_args.command}) opens {path}, a file of the "
+                    f"store itself" + (f" and the source of node {node}" if node else "")
+                    + ", whose bytes depend on how many times the store was saved, "
+                    "so a batch does not run it")}
+                break
             run = k
             print(json.dumps({"step": k, "command": step_args.command,
                               "held": held, "exit": code,
                               "stdout": out, "stderr": err}), flush=True)
             if held and api.hold_state(db)["failed"]:
-                _end_batch_hold(db, save=False)
-                api.begin_hold(db)
                 rebuilt += 1
-                for j, again_args, first_code in held_steps:
-                    again, _, _ = _run_batch_step(again_args)
-                    if again != first_code or api.hold_state(db)["failed"]:
-                        rebuild_error = (
-                            f"the hold dropped at step {k} was run again from the "
-                            f"store and step {j} exited {again} where it exited "
-                            f"{first_code}; nothing of that hold is saved")
-                        break
+                rebuild_error = _rebuild_hold(db, held_steps, k)
                 if rebuild_error:
-                    _end_batch_hold(db, save=False)
                     break
             elif held:
                 held_steps.append((k, step_args, code))
@@ -4152,19 +4255,28 @@ def cmd_batch(args):
                 failed.append(k)
                 if not args.keep_going:
                     break
-        if api.hold_open(db):
+        if api.hold_open(db) and not rebuild_error:
             saves += _end_batch_hold(db, save=True)
     finally:
         if api.hold_open(db):
             _end_batch_hold(db, save=False)
 
-    print(json.dumps({"batch": "done" if run == len(parsed) and not rebuild_error
-                      else "stopped",
-                      "steps": len(parsed), "run": run, "failed": failed,
-                      "saves": saves, "holds_rebuilt": rebuilt}), flush=True)
+    if refusal and not rebuild_error:
+        state = "refused"
+    elif run == len(parsed) and not rebuild_error:
+        state = "done"
+    else:
+        state = "stopped"
+    print(json.dumps({"batch": state, "steps": len(parsed), "run": run,
+                      "failed": failed, "saves": saves, "holds_rebuilt": rebuilt}
+                     | (refusal or {})), flush=True)
     if rebuild_error:
-        print(f"Error: batch stopped at step {run}: {rebuild_error}", file=sys.stderr)
+        print(f"Error: batch stopped at step {run + bool(refusal)}: {rebuild_error}",
+              file=sys.stderr)
         sys.exit(1)
+    if refusal:
+        print(f"Error: batch refused {refusal['reason']}", file=sys.stderr)
+        sys.exit(BATCH_REFUSED_EXIT)
     if failed:
         stopped = "" if args.keep_going else ", where the batch stopped"
         print(f"Error: batch step(s) failed: {', '.join(map(str, failed))}{stopped}",
