@@ -586,11 +586,15 @@ class PgApi:
         ts_created = created_at or now_ts.isoformat(timespec="seconds")
         ts_updated = updated_at or ts_created
 
+        # A row stored IN with the retraction mark is read as not retracted
+        # (_StoredNodes), so a node given the mark is stored OUT for
+        # _settle_new_node to read the mark; it sets the value either way.
         cur.execute(
-            "INSERT INTO rms_nodes (id, domain_id, text, source, source_url, "
-            "source_hash, date, metadata, created_at, updated_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (node_id, pid, text, source, source_url, source_hash, now,
+            "INSERT INTO rms_nodes (id, domain_id, text, truth_value, source, "
+            "source_url, source_hash, date, metadata, created_at, updated_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (node_id, pid, text, "OUT" if meta.get("_retracted") else "IN",
+             source, source_url, source_hash, now,
              json.dumps(meta), ts_created, ts_updated),
         )
 
@@ -616,16 +620,23 @@ class PgApi:
         """Label a node whose rows were just inserted, as Network._insert_node
         labels a node it puts in, and return it.
 
-        The node takes the value its justifications give, evaluated from
-        OUT (a justification naming the node among its antecedents gives it
-        no support), or IN as a premise. A justification naming the node in
+        A node given the retraction mark (an import of an export written
+        before 2026-04-18, which kept the mark inside the metadata) is
+        retracted: OUT, with the mark and a retraction time (the one stored,
+        else the time of the call). Any other node takes the value its
+        justifications give, evaluated from OUT (a justification naming the
+        node among its antecedents gives it no support), or IN as a
+        premise. A justification naming the node in
         its own outlist is read back (imports) with a warning, and labelled.
         The nodes that named its id before it existed, which counted it
         OUT, are its dependents now (_StoredNodes reads them from the
         justifications) and are propagated to, recording in initial (when
         given) the value each had before it changed."""
         node = net.nodes[node_id]
-        if node.justifications:
+        if node.metadata.get("_retracted"):
+            net._mark_retracted(node)
+            node.truth_value = "OUT"
+        elif node.justifications:
             node.truth_value = "OUT"
             node.truth_value = net._compute_truth(node)
         else:
@@ -2656,6 +2667,11 @@ class PgApi:
         Uses topological sort to add nodes in dependency order,
         then propagates truth values and applies overrides.
         """
+        # The metadata a node is added with, as the SQLite import: the
+        # retraction mark inside it only where the export records a
+        # retraction.
+        from .api import _metadata_to_add
+
         pid = self.domain_id
         remaining = dict(data.get("nodes", {}))
         nodes_imported = 0
@@ -2716,8 +2732,7 @@ class PgApi:
                     deps_in_data = {d for d in all_deps if d in all_node_ids}
                     if all(d in added for d in deps_in_data):
                         justs = ndata.get("justifications", []) or None
-                        meta = {k: v for k, v in ndata.get("metadata", {}).items()
-                                if not k.startswith("_")}
+                        meta = _metadata_to_add(ndata)
                         self._add_node_raw(
                             cur, nid, ndata.get("text", ""),
                             justifications=justs,
@@ -2739,8 +2754,7 @@ class PgApi:
                         if nid in added:
                             continue
                         justs = ndata.get("justifications", []) or None
-                        meta = {k: v for k, v in ndata.get("metadata", {}).items()
-                                if not k.startswith("_")}
+                        meta = _metadata_to_add(ndata)
                         self._add_node_raw(
                             cur, nid, ndata.get("text", ""),
                             justifications=justs,

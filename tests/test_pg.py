@@ -1636,6 +1636,107 @@ class TestRetractionMarkKeepsItsTime:
             "p": (False, False), "q": (True, True), "d": (False, False), "e": (False, False)}
 
 
+class TestRetractionMarkInsideMetadata:
+    """A node added with the retraction mark among its metadata (an export
+    written before 2026-04-18) is labelled on PostgreSQL as on SQLite:
+    Network._insert_node takes it OUT with the mark and a time, and the
+    imports hand it the mark only where the export records a retraction
+    (api._metadata_to_add)."""
+
+    T = "2026-01-02T03:04:05+00:00"
+
+    @staticmethod
+    def _sqlite(db):
+        from reasons import api
+        with api._with_network(db) as net:
+            return {nid: (n.truth_value, n.metadata.get("_retracted", False),
+                          n.retracted_at, sorted(k for k in n.metadata if k.startswith("_")))
+                    for nid, n in net.nodes.items()}
+
+    @staticmethod
+    def _pg(pg_api):
+        with pg_api.conn.cursor() as cur:
+            cur.execute("SELECT id, truth_value, metadata, retracted_at FROM rms_nodes "
+                        "WHERE domain_id = %s", (pg_api.domain_id,))
+            rows = cur.fetchall()
+        pg_api.conn.commit()
+        return {nid: (tv, meta.get("_retracted", False),
+                      ra.isoformat(timespec="seconds") if ra else "",
+                      sorted(k for k in meta if k.startswith("_")))
+                for nid, tv, meta, ra in rows}
+
+    @classmethod
+    def _same(cls, sqlite, pg):
+        """Both stores alike; a time set by the call compares as set."""
+        def shown(state):
+            return {nid: (tv, mark, ra if ra == cls.T else bool(ra), keys)
+                    for nid, (tv, mark, ra, keys) in state.items()}
+        assert shown(pg) == shown(sqlite)
+
+    @staticmethod
+    def _sqlite_db(tmp_path):
+        from reasons import api
+        db = str(tmp_path / "r.db")
+        api.init_db(db_path=db)
+        return db
+
+    def test_import_json_adds_the_mark_only_where_the_export_records_it(self, pg_api, tmp_path):
+        """a was held IN with the mark; b and c were retracted (c with a
+        time); h rests on b. b is added OUT, not added IN and then
+        retracted; a keeps its other private key, as on SQLite."""
+        from reasons import api
+        data = {"nodes": {
+            "a": {"text": "A", "truth_value": "IN", "metadata": {"_retracted": True, "_note": 1}},
+            "b": {"text": "B", "truth_value": "OUT", "metadata": {"_retracted": True}},
+            "c": {"text": "C", "truth_value": "OUT", "metadata": {"_retracted": True},
+                  "retracted_at": self.T},
+            "h": {"text": "H", "truth_value": "OUT",
+                  "justifications": [{"type": "SL", "antecedents": ["b"], "outlist": []}]},
+        }, "nogoods": []}
+        path = tmp_path / "export.json"
+        path.write_text(json.dumps(data))
+        db = self._sqlite_db(tmp_path)
+        api.import_json(str(path), db_path=db)
+        pg_api.import_json(data)
+        self._same(self._sqlite(db), self._pg(pg_api))
+        assert self._pg(pg_api)["b"][:2] == ("OUT", True)
+
+        def log_of(entries, nid):
+            return [(e["action"], e["value"]) for e in entries if e["target"] == nid]
+        assert log_of(pg_api.get_log()["entries"], "b") == \
+            log_of(api.get_log(db_path=db)["entries"], "b") == [("add", "OUT")]
+
+    @staticmethod
+    def _claims():
+        def claim(cid, meta=None, ants=None):
+            raw = [] if ants is None else [
+                {"type": "SL", "antecedents": ants, "outlist": [], "label": None}]
+            return {"id": cid, "text": cid.upper(), "is_out": False, "source": "",
+                    "source_hash": "", "date": "", "metadata": meta or {},
+                    "raw_justifications": raw}
+        return [claim("p"), claim("q", {"_retracted": True}), claim("d", ants=["q"])]
+
+    def test_import_agent_adds_a_claim_carrying_the_mark_retracted(self, pg_api, tmp_path):
+        from reasons import api
+        from reasons.import_agent import _import_claims
+        db = self._sqlite_db(tmp_path)
+        with api._with_network(db, write=True) as net:
+            _import_claims(net, "ag", self._claims(), "", [])
+        pg_api.import_agent("ag", self._claims(), [])
+        self._same(self._sqlite(db), self._pg(pg_api))
+        assert self._pg(pg_api)["ag:d"][0] == "OUT"
+
+    def test_sync_agent_adds_a_claim_carrying_the_mark_retracted(self, pg_api, tmp_path):
+        from reasons import api
+        from reasons.import_agent import _sync_claims
+        db = self._sqlite_db(tmp_path)
+        with api._with_network(db, write=True) as net:
+            _sync_claims(net, "ag", self._claims(), "", [])
+        pg_api.sync_agent("ag", self._claims(), [])
+        self._same(self._sqlite(db), self._pg(pg_api))
+        assert self._pg(pg_api)["ag:q"][:2] == ("OUT", True)
+
+
 class TestRetractedNodeUnderJustificationEdits:
     """A retracted node is OUT until a new reason or an assert ends the
     retraction; editing its justifications never leaves it IN and marked."""
