@@ -2537,17 +2537,19 @@ def _exported_retraction(ndata: dict) -> bool:
     """Whether an exported node records a retraction.
 
     Export records the retraction mark as "retracted" with the retraction
-    time; an export written before the mark was exported has the time
-    alone, which is read instead. A premise exported OUT can only be
-    retracted. A derived node exported OUT without a retraction is OUT by
-    its justifications. Import and merge read a retraction from an export
-    by this rule alone."""
+    time. An export written before 2026-04-18 kept the mark inside the
+    metadata ("_retracted"); one written after that and before the mark was
+    exported has the time alone. Both are read instead. A premise exported
+    OUT can only be retracted. A derived node exported OUT without a
+    retraction is OUT by its justifications. Import and merge read a
+    retraction from an export by this rule alone."""
     if ndata.get("truth_value") != "OUT":
         return False
     if "retracted" in ndata:
         recorded = bool(ndata["retracted"])
     else:
-        recorded = bool(ndata.get("retracted_at"))
+        recorded = bool(ndata.get("metadata", {}).get("_retracted")
+                        or ndata.get("retracted_at"))
     return recorded or not ndata.get("justifications")
 
 

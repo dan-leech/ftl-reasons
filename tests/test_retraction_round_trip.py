@@ -164,6 +164,68 @@ class TestImportReadsTheMark:
         assert api.sync_status(str(p), db_path=db)["in_sync"] is True
 
 
+class TestTheMarkInsideMetadata:
+    """An export written before 2026-04-18 carries the retraction mark
+    inside the metadata ("_retracted") and no top-level "retracted". It is
+    read as a retraction, with the exported time, or the time of the
+    import where the export has none."""
+
+    WHEN = "2026-03-01T00:00:00+00:00"
+
+    def legacy(self, tmp_path, name, retracted_at):
+        d = {"text": "D", "truth_value": "OUT",
+             "justifications": [{"type": "SL", "antecedents": ["p"], "outlist": []}],
+             "metadata": {"_retracted": True}}
+        if retracted_at:
+            d["retracted_at"] = retracted_at
+        p = tmp_path / name
+        p.write_text(json.dumps({"nodes": {
+            "p": {"text": "P", "truth_value": "IN", "justifications": [], "metadata": {}},
+            "d": d,
+            "e": {"text": "E", "truth_value": "OUT",
+                  "justifications": [{"type": "SL", "antecedents": ["d"], "outlist": []}],
+                  "metadata": {}}}}))
+        return str(p)
+
+    @pytest.mark.parametrize("retracted_at", [WHEN, ""])
+    def test_import_reads_the_mark(self, db, tmp_path, retracted_at):
+        api.import_json(self.legacy(tmp_path, "old.json", retracted_at), db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        assert state(db, "e") == ("OUT", False, False)
+        if retracted_at:
+            assert load(db).nodes["d"].retracted_at == retracted_at
+
+    @pytest.mark.parametrize("retracted_at", [WHEN, ""])
+    def test_merge_reads_the_mark_of_a_node_only_in_theirs(self, db, tmp_path, retracted_at):
+        api.add_node("p", "P", db_path=db)
+        api.merge_networks(self.legacy(tmp_path, "old.json", retracted_at),
+                           strategy="theirs", db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        assert state(db, "e") == ("OUT", False, False)
+        if retracted_at:
+            assert load(db).nodes["d"].retracted_at == retracted_at
+
+    def test_merge_reads_the_mark_of_a_conflict_taken_from_theirs(self, db, tmp_path):
+        api.add_node("p", "P", db_path=db)
+        api.add_node("d", "D before", sl="p", db_path=db)
+        api.add_node("e", "E", sl="d", db_path=db)
+        api.merge_networks(self.legacy(tmp_path, "old.json", ""), strategy="theirs", db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        assert state(db, "e") == ("OUT", False, False)
+
+    def test_network_add_node_honours_a_supplied_mark(self):
+        from reasons import Justification
+        from reasons.network import Network
+        net = Network()
+        net.add_node("p", "P")
+        node = net.add_node("d", "D", [Justification("SL", ["p"])],
+                            metadata={"_retracted": True})
+        assert (node.truth_value, bool(node.retracted_at)) == ("OUT", True)
+        premise = net.add_node("q", "Q", metadata={"_retracted": True},
+                               retracted_at=self.WHEN)
+        assert (premise.truth_value, premise.retracted_at) == ("OUT", self.WHEN)
+
+
 def export_file(db, tmp_path, name, edit=None):
     data = api.export_network(db_path=db)
     if edit:

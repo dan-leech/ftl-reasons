@@ -203,8 +203,13 @@ class Network:
 
         self._inherit_access_tags(node)
 
-        # Compute initial truth value
-        if node.justifications:
+        # Compute initial truth value. A node created with the retraction
+        # mark (an import of an export written before 2026-04-18, which kept
+        # the mark inside the metadata) is retracted: OUT, with a time.
+        if node.metadata.get("_retracted"):
+            self._mark_retracted(node)
+            node.truth_value = "OUT"
+        elif node.justifications:
             # A justification naming the node itself among its antecedents
             # gives it no support: it is evaluated as OUT first.
             node.truth_value = "OUT"
