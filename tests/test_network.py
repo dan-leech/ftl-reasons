@@ -528,7 +528,7 @@ class TestPropagationReachesAFixedPoint:
         assert net.nodes["a"].metadata.get("_unsettled") is True
         assert len(net.log) - log_before < 6
         warnings = [e for e in net.log if e["action"] == "warn"]
-        assert len(warnings) == 1 and "no consistent value for a, b" in warnings[0]["value"]
+        assert len(warnings) == 1 and "no consistent founded value for a, b" in warnings[0]["value"]
         result = net.add_justification("a", Justification(type="SL", antecedents=["p"]))
         assert "unsettled" not in result
         assert (net.nodes["a"].truth_value, net.nodes["b"].truth_value) == ("IN", "IN")
@@ -800,8 +800,9 @@ class TestUnsettledComponentLabelledAgain:
         """n4: (n1, n0) or (n5); n5: (unless n4): with n1 OUT no labelling
         (n5 = not n4 = not n5), so both are left unsettled. n1 is then given
         the justification (n10) before n10 exists; creating n10: (n4 unless
-        n9, n5) or (n5 unless n13) closes n4 -> n10 -> n1 -> n4, and n4 IN,
-        n5 OUT, n10 IN, n1 IN is consistent: it must be found."""
+        n9, n5) or (n0 unless n13) closes n4 -> n10 -> n1 -> n4, and n4 IN,
+        n5 OUT, n10 IN, n1 IN is consistent and founded (n10 through n0,
+        n1 through n10, n4 through n1 and n0): it must be found."""
         sl = lambda ants, outs=(): Justification(type="SL", antecedents=list(ants), outlist=list(outs))
         net = Network()
         net.add_node("n0", "t")
@@ -813,7 +814,7 @@ class TestUnsettledComponentLabelledAgain:
         net.assert_node("n1")
         net.add_justification("n1", sl(["n10"]))
         net.add_node("n9", "t", justifications=[sl(["n4", "n5"], ["n0"])])
-        net.add_node("n10", "t", justifications=[sl(["n4"], ["n9", "n5"]), sl(["n5"], ["n13"])])
+        net.add_node("n10", "t", justifications=[sl(["n4"], ["n9", "n5"]), sl(["n0"], ["n13"])])
         values = {n: net.nodes[n].truth_value for n in ("n1", "n4", "n5", "n10")}
         assert values == {"n1": "IN", "n4": "IN", "n5": "OUT", "n10": "IN"}
         assert not [n for n, x in net.nodes.items() if x.metadata.get("_unsettled")]
@@ -849,6 +850,155 @@ def _sl(ants, outs=()):
 
 def _values(net):
     return {n: x.truth_value for n, x in net.nodes.items()}
+
+
+class TestFoundedSupport:
+    """A node is IN only through a chain of valid justifications down to IN
+    premises that does not pass through itself: a cycle never holds itself
+    IN (Doyle 1979; Elkan 1990, stable models)."""
+
+    def _ground_and_cycle(self):
+        """ground; a: (ground) or (b); b: (a)."""
+        net = Network()
+        net.add_node("ground", "G")
+        net.add_node("a", "A", justifications=[_sl(["ground"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        net.add_justification("a", _sl(["b"]))
+        return net
+
+    def test_cycle_goes_out_with_its_ground(self):
+        net = self._ground_and_cycle()
+        assert _values(net) == {"ground": "IN", "a": "IN", "b": "IN"}
+        changed = net.retract("ground")
+        assert sorted(changed) == ["a", "b", "ground"]
+        assert _values(net) == {"ground": "OUT", "a": "OUT", "b": "OUT"}
+
+    def test_same_network_built_without_the_ground_is_out(self):
+        net = Network()
+        net.add_node("a", "A", justifications=[_sl(["b"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        assert _values(net) == {"a": "OUT", "b": "OUT"}
+
+    def test_cycle_comes_back_with_its_ground(self):
+        net = self._ground_and_cycle()
+        net.retract("ground")
+        changed = net.assert_node("ground")
+        assert sorted(changed) == ["a", "b", "ground"]
+        assert _values(net) == {"ground": "IN", "a": "IN", "b": "IN"}
+
+    def test_three_node_cycle_through_antecedents(self):
+        """g; x: (g) or (z); y: (x); z: (y)."""
+        net = Network()
+        net.add_node("g", "G")
+        net.add_node("x", "X", justifications=[_sl(["g"])])
+        net.add_node("y", "Y", justifications=[_sl(["x"])])
+        net.add_node("z", "Z", justifications=[_sl(["y"])])
+        net.add_justification("x", _sl(["z"]))
+        net.retract("g")
+        assert _values(net) == {"g": "OUT", "x": "OUT", "y": "OUT", "z": "OUT"}
+        net.assert_node("g")
+        assert _values(net) == {"g": "IN", "x": "IN", "y": "IN", "z": "IN"}
+
+    def test_cycle_with_two_grounds_stays_in_while_one_holds(self):
+        """g1, g2; a: (g1) or (b); b: (a) or (g2). Retracting g1 leaves
+        both IN through g2; retracting g2 as well takes both OUT."""
+        net = Network()
+        net.add_node("g1", "G1")
+        net.add_node("g2", "G2")
+        net.add_node("a", "A", justifications=[_sl(["g1"])])
+        net.add_node("b", "B", justifications=[_sl(["a"]), _sl(["g2"])])
+        net.add_justification("a", _sl(["b"]))
+        assert net.retract("g1") == ["g1"]
+        assert (net.nodes["a"].truth_value, net.nodes["b"].truth_value) == ("IN", "IN")
+        net.retract("g2")
+        assert (net.nodes["a"].truth_value, net.nodes["b"].truth_value) == ("OUT", "OUT")
+
+    def test_removing_the_ground_justification_takes_the_cycle_out(self):
+        """a keeps (b) after (ground) is removed: no value changes at a
+        before relabelling, but nothing founded holds it."""
+        net = self._ground_and_cycle()
+        result = net.remove_justification("a", 0)
+        assert result["new_truth_value"] == "OUT"
+        assert sorted(result["changed"]) == ["a", "b"]
+        assert _values(net) == {"ground": "IN", "a": "OUT", "b": "OUT"}
+
+    def test_removing_a_justification_that_did_not_hold_keeps_the_node(self):
+        net = self._ground_and_cycle()
+        net.retract("ground")
+        net.assert_node("ground")
+        result = net.remove_justification("a", 1)  # (b)
+        assert result["changed"] == []
+        assert _values(net) == {"ground": "IN", "a": "IN", "b": "IN"}
+
+    def test_premise_given_a_justification_through_itself_goes_out(self):
+        """p premise; q: (p). Giving p the justification (q) makes p a
+        derived node resting only on itself."""
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("q", "Q", justifications=[_sl(["p"])])
+        result = net.add_justification("p", _sl(["q"]))
+        assert result["new_truth_value"] == "OUT"
+        assert _values(net) == {"p": "OUT", "q": "OUT"}
+
+    def test_node_naming_itself_as_antecedent_is_out(self):
+        net = Network()
+        net.add_node("a", "A", justifications=[_sl(["a"])])
+        assert net.nodes["a"].truth_value == "OUT"
+        net.add_node("g", "G")
+        net.add_justification("a", _sl(["g"]))
+        assert net.nodes["a"].truth_value == "IN"
+        net.retract("g")
+        assert net.nodes["a"].truth_value == "OUT"
+
+    def test_consistent_but_unfounded_labelling_of_an_outlist_cycle_is_replaced(self):
+        """g; a: (b) or (g unless c); b: (a); c: (unless a). One component
+        with an outlist edge (c -> a). After retract g, a IN, b IN, c OUT is
+        consistent but a and b hold each other; the founded labelling is
+        a OUT, b OUT, c IN."""
+        net = Network()
+        net.add_node("g", "G")
+        net.add_node("a", "A", justifications=[_sl(["g"], ["c"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        net.add_node("c", "C", justifications=[_sl([], ["a"])])
+        net.add_justification("a", _sl(["b"]))
+        assert _values(net) == {"g": "IN", "a": "IN", "b": "IN", "c": "OUT"}
+        net.retract("g")
+        assert _values(net) == {"g": "OUT", "a": "OUT", "b": "OUT", "c": "IN"}
+        assert net.unsettled == [] and net.undecided == []
+
+    def test_propagate_replaces_a_consistent_unfounded_labelling(self):
+        """The same component holding a, b IN as a store written by an
+        earlier version would: consistent, so only the foundedness pass of
+        recompute_all finds it."""
+        net = Network()
+        net.add_node("g", "G")
+        net.add_node("a", "A", justifications=[_sl(["g"], ["c"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        net.add_node("c", "C", justifications=[_sl([], ["a"])])
+        net.add_justification("a", _sl(["b"]))
+        net.retract("g")
+        for nid, value in (("a", "IN"), ("b", "IN"), ("c", "OUT")):
+            net.nodes[nid].truth_value = value
+        assert sorted(net.recompute_all()) == ["a", "b", "c"]
+        assert _values(net) == {"g": "OUT", "a": "OUT", "b": "OUT", "c": "IN"}
+
+    def test_propagate_repairs_a_cycle_held_in_by_itself(self):
+        net = Network()
+        net.add_node("a", "A", justifications=[_sl(["b"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        net.add_node("d", "D", justifications=[_sl(["b"])])
+        for nid in ("a", "b", "d"):
+            net.nodes[nid].truth_value = "IN"
+        assert sorted(net.recompute_all()) == ["a", "b", "d"]
+        assert _values(net) == {"a": "OUT", "b": "OUT", "d": "OUT"}
+        assert net.recompute_all() == []
+
+    def test_what_if_on_a_copy_lists_the_cycle(self):
+        import copy
+        net = self._ground_and_cycle()
+        trial = copy.deepcopy(net)
+        assert sorted(trial.retract("ground")) == ["a", "b", "ground"]
+        assert _values(net) == {"ground": "IN", "a": "IN", "b": "IN"}
 
 
 class TestChallengeReachesEarlierReferences:

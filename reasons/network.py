@@ -6,10 +6,14 @@ Implements Doyle's (1979) TMS algorithm:
 - Retraction cascades: when a node goes OUT, dependents are recomputed
 - Restoration: when a node comes back IN, dependents are recomputed
 - Retracted nodes stay in the network (enables restoration without rederivation)
+- Support is well-founded: a node is IN only through a chain of valid
+  justifications that ends in premises, never through a cycle that holds
+  itself IN (see the propagation section of Network)
 """
 
 from collections import deque
 from datetime import datetime, timezone
+from heapq import heapify, heappop, heappush
 
 from . import Node, Justification, Nogood
 
@@ -37,6 +41,12 @@ class Network:
         self._pending_refs: dict[str, set[str]] | None = None
         # Nodes marked unsettled; built on first use from the marks.
         self._unsettled_ids: set[str] | None = None
+        # Nodes on a cycle of antecedent references or resting on one through
+        # antecedents (_cycle_reach), and a topological order of the others;
+        # built on first use, kept by the edits that add antecedent
+        # references where they can, and dropped where they cannot.
+        self._cycle_reach_ids: set[str] | None = None
+        self._acyclic_order: dict[str, int] = {}
 
     def _rebuild_dependents(self) -> None:
         """Rebuild the dependents reverse index from justifications.
@@ -46,6 +56,7 @@ class Network:
         """
         self._pending_refs = None
         self._unsettled_ids = None
+        self._cycle_reach_ids = None
         for node in self.nodes.values():
             node.dependents = set()
         for node in self.nodes.values():
@@ -164,11 +175,23 @@ class Network:
                     self.nodes[ref].dependents.add(id)
                 else:
                     pending.setdefault(ref, set()).add(id)
-        self._arrive(node, pending)
+        referrers = self._arrive(node, pending)
 
         if stamp:
             for j in node.justifications:
                 self._stamp_links(j)
+        reach = self._cycle_reach_ids
+        if reach is not None:
+            antecedents = {a for j in node.justifications for a in j.antecedents}
+            if referrers or id in antecedents:
+                # The node can close a cycle of antecedents; computed again
+                # when needed.
+                self._cycle_reach_ids = None
+            elif not antecedents.isdisjoint(reach):
+                reach.add(id)
+            else:
+                # Nothing rests on it yet: last in the order.
+                self._acyclic_order[id] = len(self._acyclic_order)
 
         # Compute Merkle hashes
         if not node.text_hash:
@@ -182,6 +205,9 @@ class Network:
 
         # Compute initial truth value
         if node.justifications:
+            # A justification naming the node itself among its antecedents
+            # gives it no support: it is evaluated as OUT first.
+            node.truth_value = "OUT"
             node.truth_value = self._compute_truth(node)
         else:
             # Premise — IN by default
@@ -193,7 +219,8 @@ class Network:
         if node.dependents:
             # Nodes that named this id rest on it now; one of them may lie on
             # a component left without a labelling, which may now have one.
-            self._propagate(id, initial, relabel=bool(self._unsettled_marks()))
+            # Before it existed the node counted as OUT.
+            self._propagate(id, initial, before="OUT", relabel=bool(self._unsettled_marks()))
 
     def _arrive(self, node: Node, pending: dict[str, set[str]]) -> list[str]:
         """Register the nodes that named node.id before it existed.
@@ -649,6 +676,11 @@ class Network:
         A new reason to believe a retracted node ends its retraction: the
         node takes the value its justifications give.
 
+        A premise given a justification becomes a derived node: it is IN
+        only while the justification is valid and founded, so a premise
+        given a justification that rests on itself goes OUT with what
+        rests on it.
+
         A justification with the node in its own outlist is refused.
         Nodes left without a consistent value (a cycle through an outlist
         with no labelling) are listed under "unsettled" in the result.
@@ -660,6 +692,9 @@ class Network:
 
         node = self.nodes[node_id]
         old_value = node.truth_value
+        # An IN premise loses the support of being a premise.
+        was_premise = (not node.justifications and old_value == "IN"
+                       and not node.metadata.get("_retracted"))
 
         pending = self._pending_references()
         for ref in (*justification.antecedents, *justification.outlist):
@@ -667,6 +702,20 @@ class Network:
                 self.nodes[ref].dependents.add(node_id)
             else:
                 pending.setdefault(ref, set()).add(node_id)
+        reach = self._cycle_reach_ids
+        if reach is not None and node_id not in reach:
+            # With node_id in the set, every node on a new cycle through it
+            # rests on it and is in the set already. Otherwise an antecedent
+            # in the set joins node_id and what rests on it to the set; one
+            # before node_id in the order leaves the order topological; one
+            # after it may close a cycle, and the set is computed again when
+            # needed.
+            order = self._acyclic_order
+            antecedents = [a for a in justification.antecedents if a in self.nodes]
+            if any(a in reach for a in antecedents):
+                self._join_cycle_reach(node_id)
+            elif any(order[a] >= order[node_id] for a in antecedents):
+                self._cycle_reach_ids = None
 
         node.justifications.append(justification)
         self._stamp_links(justification)
@@ -685,7 +734,7 @@ class Network:
             self._clear_retraction(node)
         node.truth_value = self._evaluate(node)
         self._log("add-justification", node_id, node.truth_value)
-        changed = self._settle(node_id, old_value)
+        changed = self._settle(node_id, old_value, lost_support=was_premise)
         return self._with_unsettled({
             "node_id": node_id,
             "old_truth_value": old_value,
@@ -884,7 +933,21 @@ class Network:
     def remove_justification(self, node_id: str, index: int) -> dict:
         """Remove a single justification by index and propagate.
 
-        A retracted node stays retracted and OUT.
+        A retracted node stays retracted and OUT. A node that stays IN
+        through another justification after losing one that held it is
+        labelled again with what rests on it, as it may now be held only
+        by a cycle through itself (see _settle).
+
+        Returns: {"node_id": str, "old_truth_value": str,
+                  "new_truth_value": str, "removed": dict (type, antecedents,
+                  outlist, label of the removed justification),
+                  "remaining": int, "changed": list[str]}, and "unsettled"
+                  or "undecided" where the operation left components without
+                  a consistent value.
+
+        Raises KeyError if the node does not exist, ValueError if it is a
+        premise or has only one justification, IndexError if index is out
+        of range.
         """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")
@@ -908,6 +971,7 @@ class Network:
 
         self.unsettled, self.undecided = [], []
         old_value = node.truth_value
+        held = old_value == "IN" and self._justification_valid(node.justifications[index])
         removed = node.justifications.pop(index)
 
         # Clean up dependents for antecedents/outlist that no longer appear
@@ -926,7 +990,7 @@ class Network:
 
         node.truth_value = self._evaluate(node)
         self._log("remove-justification", node_id, node.truth_value)
-        changed = self._settle(node_id, old_value)
+        changed = self._settle(node_id, old_value, lost_support=held)
 
         removed_dict = {
             "type": removed.type,
@@ -1333,20 +1397,31 @@ class Network:
         return [nid for nid, node in self.nodes.items() if node.truth_value == "IN"]
 
     def recompute_all(self) -> list[str]:
-        """Recompute truth values for all nodes from the justification graph.
+        """Bring every truth value to an admissible labelling (defined in
+        the propagation section below).
 
         Labels the nodes out of place, and what rests on them, as _relabel
         does a region: strongly connected components in dependency order,
-        each from the definition (see _label_component). A retracted node (premise or derived) is OUT
-        until it is asserted. Returns list of node IDs whose truth values
-        changed; components left without a consistent value are listed in
+        each from the definition (see _label_component). Out of place are a
+        retracted node that is IN, a derived node its justifications
+        disagree with, a node marked unsettled, and a derived node that is
+        IN without founded support under the present labels
+        (_founded_nodes, one least-fixpoint pass), so that a store written
+        by an earlier version, which let a cycle hold itself IN, is
+        repaired. A retracted node (premise or derived) is OUT until it is
+        asserted. Returns list of node IDs whose truth values changed;
+        components left without a consistent value are listed in
         self.unsettled.
         """
         self.unsettled, self.undecided = [], []
-        # One sweep finds the nodes out of place: a retracted node that is
-        # IN, a derived node its justifications disagree with, a node marked
-        # unsettled. Only they and what rests on them are labelled again;
-        # every other node agrees with its inputs, none of which change.
+        # Edits made outside this class (merge, dedup, import of an agent)
+        # end with a call here or with _rebuild_dependents; the cycles of
+        # references they may have made are found again when needed.
+        self._cycle_reach_ids = None
+        founded = self._founded_nodes()
+        # One sweep finds the nodes out of place. Only they and what rests on
+        # them are labelled again; every other node agrees with its inputs,
+        # none of which change, and is founded.
         seeds = []
         for nid, node in self.nodes.items():
             metadata = node.metadata
@@ -1354,7 +1429,9 @@ class Network:
                 if node.truth_value != "OUT":
                     seeds.append(nid)
             elif metadata.get("_unsettled") or (
-                    node.justifications and self._compute_truth(node) != node.truth_value):
+                    node.justifications and (
+                        self._compute_truth(node) != node.truth_value
+                        or (node.truth_value == "IN" and nid not in founded))):
                 seeds.append(nid)
         if not seeds:
             return []
@@ -1365,15 +1442,66 @@ class Network:
             self._log("recompute", nid, self.nodes[nid].truth_value)
         return changed
 
+    def _founded_nodes(self) -> set[str]:
+        """The nodes IN with founded support under the present labels: the
+        least set holding every IN premise that is not retracted and every
+        IN node, not retracted, with a justification whose outlist nodes
+        are all OUT and whose antecedents are all in the set. Linear in the
+        size of the network: each justification waits on a count of its
+        antecedents not yet in the set."""
+        nodes = self.nodes
+        founded: set[str] = set()
+        queue: deque[str] = deque()
+        waiting: dict[str, list[tuple[str, int]]] = {}
+        missing: dict[tuple[str, int], int] = {}
+        for nid, node in nodes.items():
+            if node.truth_value != "IN" or node.metadata.get("_retracted"):
+                continue
+            if not node.justifications:
+                founded.add(nid)
+                queue.append(nid)
+                continue
+            for k, j in enumerate(node.justifications):
+                if not self._justification_valid(j):
+                    continue
+                antecedents = set(j.antecedents)
+                if not antecedents:
+                    founded.add(nid)
+                    queue.append(nid)
+                    break
+                missing[(nid, k)] = len(antecedents)
+                for a in antecedents:
+                    waiting.setdefault(a, []).append((nid, k))
+        while queue:
+            for key in waiting.get(queue.popleft(), ()):
+                missing[key] -= 1
+                if missing[key] == 0 and key[0] not in founded:
+                    founded.add(key[0])
+                    queue.append(key[0])
+        return founded
+
     # --- propagation -----------------------------------------------------
     #
-    # The value a node must hold: OUT while it is retracted; a premise keeps
-    # its value (IN unless retracted); a derived node is IN where some
-    # justification has every antecedent IN and every outlist node OUT.
+    # The labelling every operation leaves is admissible (Doyle 1979: every
+    # IN node has well-founded support; Elkan 1990: such labellings are the
+    # stable models of the justifications read as a normal logic program):
+    # (i) consistent: a retracted node is OUT; a premise keeps its value (IN
+    #     unless retracted); a derived node that is not retracted is IN iff
+    #     some justification is valid, every antecedent IN and every outlist
+    #     node OUT (an id with no node counts as OUT);
+    # (ii) founded: the IN derived nodes are exactly the least fixpoint of
+    #     the reduct: start from the IN premises and repeatedly add a node,
+    #     not retracted, with a justification whose outlist nodes are all
+    #     OUT under the labelling and whose antecedents are all already
+    #     added. Equivalently, every IN node has a chain of valid
+    #     justifications down to IN premises that does not pass through
+    #     itself; a cycle cannot hold itself IN.
     # After an edit of node X, only X's dependents, transitively, can be out
     # of place. _propagate re-evaluates them with a work-list and falls back
     # to _relabel, which labels them component by component, as soon as the
-    # work-list shows that the changes run around a cycle.
+    # work-list shows that the changes run around a cycle, or that a node
+    # which lost the justification holding it stayed IN through another and
+    # rests on a cycle through itself (_unfounded_among).
 
     # Bound on the consistency checks one search for a labelling of a
     # component with an outlist edge may make (see _solve_component): such a
@@ -1382,22 +1510,32 @@ class Network:
     # met in practice (challenge and defence, supersession) have a few nodes.
     SEARCH_BOUND = 100_000
 
-    def _settle(self, node_id: str, before: str, initial: dict[str, str] | None = None) -> list[str]:
+    def _settle(self, node_id: str, before: str, initial: dict[str, str] | None = None,
+                lost_support: bool = False) -> list[str]:
         """Propagate an edit of node_id, whose value was `before` just
         before the edit, and return the nodes whose value now differs from
         the one recorded in initial (the values before the operation, which
-        may edit several nodes), node_id first when it changed."""
+        may edit several nodes), node_id first when it changed.
+
+        lost_support: the edit took away what held the node IN and left it
+        IN through a justification (remove_justification of the one that
+        held it, add_justification to a premise).
+        No value changed, but the node may now be held only by a cycle
+        through itself; if it is (_unfounded_among), the node and what
+        rests on it are labelled again."""
         if initial is None:
             initial = {}
         initial.setdefault(node_id, before)
         node = self.nodes[node_id]
         if node.truth_value != before or node.metadata.get("_unsettled"):
-            self._propagate(node_id, initial)
+            self._propagate(node_id, initial, before=before)
+        elif lost_support and self._unfounded_among([node_id]):
+            self._propagate(node_id, initial, before=before, relabel=True)
         elif self._unsettled_marks():
             # The edit changed references or a retraction without changing a
             # value; a component left without a labelling below node_id may
             # now have one (it can have grown into a larger component).
-            self._propagate(node_id, initial, relabel=True)
+            self._propagate(node_id, initial, before=before, relabel=True)
         return self._changed_since(initial)
 
     def _changed_since(self, initial: dict[str, str]) -> list[str]:
@@ -1428,17 +1566,231 @@ class Network:
             self._unsettled_ids = {n for n, x in self.nodes.items() if x.metadata.get("_unsettled")}
         return self._unsettled_ids
 
-    def _propagate(self, changed_id: str, initial: dict[str, str] | None = None,
-                   relabel: bool = False) -> list[str]:
+    def _cycle_reach(self) -> set[str]:
+        """The nodes on a cycle of antecedent references (a node naming
+        itself among its antecedents included) and the nodes resting on
+        one through antecedents, transitively; built on first use and kept
+        while edits allow (see _insert_node and add_justification).
+
+        A node IN without founded support under a consistent labelling is
+        in this set: each of its valid justifications has an antecedent
+        that is IN and unfounded too, so following antecedents back among
+        such nodes never ends and reaches a cycle. Outlist references play
+        no part in it.
+
+        Built by peeling (Kahn): a node all of whose antecedents are peeled
+        is peeled, in order of creation where several can be; the nodes
+        never peeled are the set, and the peeling order of the others is
+        kept in _acyclic_order, a topological order of their antecedent
+        references.
+        """
+        reach = self._cycle_reach_ids
+        if reach is None:
+            nodes = self.nodes
+            feeds: dict[str, list[str]] = {}  # node -> nodes naming it as an antecedent
+            waiting: dict[str, int] = {}
+            index: dict[str, int] = {}
+            for k, nid in enumerate(nodes):
+                index[nid] = k
+                antecedents = {a for j in nodes[nid].justifications for a in j.antecedents
+                               if a in nodes}
+                waiting[nid] = len(antecedents)
+                for a in antecedents:
+                    feeds.setdefault(a, []).append(nid)
+            heap = [(index[n], n) for n, count in waiting.items() if count == 0]
+            heapify(heap)
+            order: dict[str, int] = {}
+            while heap:
+                v = heappop(heap)[1]
+                order[v] = len(order)
+                for d in feeds.get(v, ()):
+                    waiting[d] -= 1
+                    if waiting[d] == 0:
+                        heappush(heap, (index[d], d))
+            reach = {n for n in nodes if n not in order}
+            self._cycle_reach_ids = reach
+            self._acyclic_order = order
+        return reach
+
+    def _join_cycle_reach(self, node_id: str) -> None:
+        """Add node_id and the nodes resting on it through antecedents,
+        transitively, to _cycle_reach."""
+        nodes = self.nodes
+        reach = self._cycle_reach_ids
+        if reach is None:
+            return
+        stack = [node_id]
+        while stack:
+            v = stack.pop()
+            if v in reach:
+                continue
+            reach.add(v)
+            stack.extend(d for d in nodes[v].dependents if d in nodes and d not in reach and any(
+                v in j.antecedents for j in nodes[d].justifications))
+
+    def _unfounded_among(self, candidates: list[str]) -> bool:
+        """Whether some candidate is IN without founded support, the
+        labelling being consistent (the values final).
+
+        An IN node outside _cycle_reach is founded, so only candidates in
+        it are checked: first whether a valid justification names no node
+        in it, then by a search for a proof (_prove_founded), and where
+        that search is inconclusive by the least fixpoint of the reduct
+        over the IN nodes in it that the candidates rest on through valid
+        justifications, transitively (the nodes they rest on outside it
+        are founded)."""
+        nodes = self.nodes
+        reach = self._cycle_reach()
+        todo = [v for v in candidates
+                if v in reach and nodes[v].truth_value == "IN" and not any(
+                    self._justification_valid(j) and reach.isdisjoint(j.antecedents)
+                    for j in nodes[v].justifications)]
+        if not todo:
+            return False
+        proved = self._prove_founded(todo, reach)
+        if proved is not None:
+            return not proved
+        closure: set[str] = set()
+        stack = list(todo)
+        while stack:
+            v = stack.pop()
+            if v in closure:
+                continue
+            closure.add(v)
+            for j in nodes[v].justifications:
+                if self._justification_valid(j):
+                    stack.extend(a for a in j.antecedents if a in reach and a not in closure)
+        founded: set[str] = set()
+        queue: deque[str] = deque()
+        waiting: dict[str, list[tuple[str, int]]] = {}
+        missing: dict[tuple[str, int], int] = {}
+        for v in sorted(closure):
+            for k, j in enumerate(nodes[v].justifications):
+                if not self._justification_valid(j):
+                    continue
+                inside = {a for a in j.antecedents if a in closure}
+                if not inside:
+                    founded.add(v)
+                    queue.append(v)
+                    break
+                missing[(v, k)] = len(inside)
+                for a in inside:
+                    waiting.setdefault(a, []).append((v, k))
+        while queue:
+            for key in waiting.get(queue.popleft(), ()):
+                missing[key] -= 1
+                if missing[key] == 0 and key[0] not in founded:
+                    founded.add(key[0])
+                    queue.append(key[0])
+        return not founded.issuperset(todo)
+
+    # Bound on the nodes one _prove_founded search expands before it leaves
+    # the answer to the exact least fixpoint; the search is a shortcut for
+    # the common case, a proof found a few steps down, and the bound keeps a
+    # search that wanders from costing more than the fixpoint it stands for.
+    PROOF_SEARCH_BOUND = 2_000
+
+    def _prove_founded(self, todo: list[str], reach: set[str]) -> bool | None:
+        """Whether every node in todo is founded, decided by a depth-first
+        search for a proof: a node is proved by a valid justification whose
+        antecedents in reach are all proved (those outside it are founded),
+        trying first the justifications with fewest antecedents in reach and
+        stopping at the first that is proved. True when all are proved,
+        False when one fails without the search having skipped a node on
+        its own path (a definite failure), None when a failure rests on such
+        a skip (a cycle the search does not settle) or the search expands
+        PROOF_SEARCH_BOUND nodes; the caller then decides exactly."""
+        nodes = self.nodes
+        status: dict[str, bool] = {}
+        expanded = [0]
+
+        def options(v: str) -> list[list[str]]:
+            expanded[0] += 1
+            found = [[a for a in j.antecedents if a in reach]
+                     for j in nodes[v].justifications if self._justification_valid(j)]
+            found.sort(key=len)
+            return found
+
+        for start in todo:
+            # frame: node, its options, option index, antecedent index, skipped
+            stack: list[list] = [[start, options(start), 0, 0, False]]
+            on_path = {start}
+            while stack:
+                if expanded[0] > self.PROOF_SEARCH_BOUND:
+                    return None
+                frame = stack[-1]
+                v, opts, oi, ai = frame[0], frame[1], frame[2], frame[3]
+                if oi == len(opts):
+                    if frame[4]:
+                        return None
+                    status[v] = False
+                    stack.pop()
+                    on_path.discard(v)
+                    if stack:
+                        stack[-1][2] += 1
+                        stack[-1][3] = 0
+                    continue
+                if ai == len(opts[oi]):
+                    status[v] = True
+                    stack.pop()
+                    on_path.discard(v)
+                    if stack:
+                        stack[-1][3] += 1
+                    continue
+                a = opts[oi][ai]
+                known = status.get(a)
+                if known is True:
+                    frame[3] += 1
+                elif known is False:
+                    frame[2] += 1
+                    frame[3] = 0
+                elif a in on_path:
+                    frame[4] = True
+                    frame[2] += 1
+                    frame[3] = 0
+                else:
+                    on_path.add(a)
+                    stack.append([a, options(a), 0, 0, False])
+            if not status[start]:
+                return False
+        return True
+
+    def _held_by(self, node: Node, ref: str, value: str) -> bool:
+        """Whether some justification of node naming ref among its
+        antecedents (value IN) or in its outlist (value OUT) was valid
+        while ref had that value and every other node its present one:
+        the support node loses when ref leaves that value."""
+        nodes = self.nodes
+
+        def holds(x: str, wanted: str) -> bool:
+            if x == ref:
+                return value == wanted
+            if wanted == "IN":
+                return x in nodes and nodes[x].truth_value == "IN"
+            return x not in nodes or nodes[x].truth_value == "OUT"
+
+        for j in node.justifications:
+            if j.type not in ("SL", "CP"):
+                continue
+            if ref not in (j.antecedents if value == "IN" else j.outlist):
+                continue
+            if all(holds(a, "IN") for a in j.antecedents) and \
+                    all(holds(o, "OUT") for o in j.outlist):
+                return True
+        return False
+
+    def _propagate(self, changed_id: str, initial: dict[str, str] | None, *,
+                   before: str, relabel: bool = False) -> list[str]:
         """Bring the dependents of changed_id, transitively, to the values
         the definition gives, after changed_id's value or justifications
-        changed. Records in initial the value each node had before its first
-        change, logs each node whose value differs at the end, and returns
-        those nodes except changed_id.
+        changed (before: its value just before the edit, the support its
+        dependents lose). Records in initial the value each node had before
+        its first change, logs each node whose value differs at the end, and
+        returns those nodes except changed_id.
         """
         pass_initial: dict[str, str] = {}
         if relabel or self.nodes[changed_id].metadata.get("_unsettled") or \
-                not self._reevaluate(changed_id, pass_initial):
+                not self._reevaluate(changed_id, pass_initial, before):
             self._reached = {nid: self.nodes[nid].truth_value for nid in pass_initial}
             for nid, value in pass_initial.items():
                 self.nodes[nid].truth_value = value
@@ -1456,16 +1808,19 @@ class Network:
                 self._log("propagate", nid, self.nodes[nid].truth_value)
         return changed
 
-    def _reevaluate(self, changed_id: str, initial: dict[str, str]) -> bool:
-        """A work-list over the dependents of changed_id: each node is
-        queued again whenever something in its inlist or outlist changes,
-        also after it was evaluated in this pass, and a node already queued
-        is not queued twice. Returns True when the queue empties, which
-        leaves every node it reached agreeing with its justifications.
+    def _reevaluate(self, changed_id: str, initial: dict[str, str], before: str) -> bool:
+        """A work-list over the dependents of changed_id, whose value was
+        `before` just before the edit: each node is queued again whenever
+        something in its inlist or outlist changes, also after it was
+        evaluated in this pass, and a node already queued is not queued
+        twice. Returns True when the queue empties, which leaves every node
+        it reached agreeing with its justifications, and founded.
 
         Returns False, leaving the rest to _relabel, as soon as it meets a
-        node marked unsettled or the changes are seen to run around a cycle.
-        Two tests, each a proof of a cycle:
+        node marked unsettled or the changes are seen to run around a
+        cycle, or when the queue empties with a node that lost founded
+        support while keeping its value.
+        Two tests prove a cycle:
         - A node queued at generation g (the dependents of changed_id are
           generation 1, the dependents of a node changed at generation g are
           g + 1) rests on a chain of g nodes, changed_id and g - 1 changed
@@ -1480,18 +1835,40 @@ class Network:
           where the first test waits until g passes the number of changed
           nodes.
         Neither needs an assumption about the values before the pass.
+
+        Founded support: a node IN whose justification that was valid
+        loses validity (an antecedent goes IN -> OUT, an outlist node OUT ->
+        IN) is marked when it is queued; evaluated while marked, if it stays
+        IN through another justification it may be held by a cycle through
+        itself, and is kept as a candidate. When the queue empties, the
+        values are final and consistent, and the pass hands over if a
+        candidate still IN is not founded (_unfounded_among). This is
+        complete: if some node is IN without founded support when the
+        queue empties, take, among such nodes, one whose last change in the
+        pass came first (a node that did not change counts as earliest, the
+        earliest of them by its old founded order); the justification that
+        held it then is invalid at the end, or valid through an antecedent
+        that changed later and so went OUT in between. Either way it lost
+        that justification after its last change, was marked, and was
+        evaluated while marked and stayed IN: it is a candidate.
         """
         nodes = self.nodes
         queue: deque[str] = deque()
         generation: dict[str, int] = {}
         cause: dict[str, str] = {}
+        lost: set[str] = set()
+        candidates: list[str] = []
 
-        def enqueue_dependents(node_id: str, g: int) -> None:
+        def enqueue_dependents(node_id: str, g: int, old_value: str) -> None:
             for dep_id in sorted(nodes[node_id].dependents):
-                if dep_id in generation:
-                    continue
                 if dep_id not in nodes:
-                    self._log("warn", dep_id, f"dangling dependent of {node_id}")
+                    if dep_id not in generation:
+                        self._log("warn", dep_id, f"dangling dependent of {node_id}")
+                    continue
+                dep = nodes[dep_id]
+                if dep.truth_value == "IN" and self._held_by(dep, node_id, old_value):
+                    lost.add(dep_id)
+                if dep_id in generation:
                     continue
                 generation[dep_id] = g
                 cause[dep_id] = node_id
@@ -1507,10 +1884,12 @@ class Network:
                 current = cause.get(current)
             return False
 
-        enqueue_dependents(changed_id, 1)
+        enqueue_dependents(changed_id, 1, before)
         while queue:
             dep_id = queue.popleft()
             g = generation.pop(dep_id)
+            was_held = dep_id in lost
+            lost.discard(dep_id)
             dep = nodes[dep_id]
             metadata = dep.metadata
             if metadata.get("_retracted"):
@@ -1520,15 +1899,18 @@ class Network:
                 return False
             new_value = self._compute_truth(dep)
             if new_value == dep.truth_value:
+                if was_held:
+                    candidates.append(dep_id)
                 continue
             if dep_id in initial:
                 if closes_a_cycle(dep_id):
                     return False
             else:
                 initial[dep_id] = dep.truth_value
+            old_value = dep.truth_value
             dep.truth_value = new_value
-            enqueue_dependents(dep_id, g + 1)
-        return True
+            enqueue_dependents(dep_id, g + 1, old_value)
+        return not (candidates and self._unfounded_among(sorted(set(candidates))))
 
     def _relabel(self, seeds: list[str], initial: dict[str, str]) -> None:
         """Label the seeds and every node resting on them, transitively.
@@ -1569,32 +1951,39 @@ class Network:
                       if d in members and not nodes[d].metadata.get("_retracted"))
 
     def _components(self, region: list[str], members: set[str]) -> list[list[str]]:
-        """Strongly connected components of the region (Tarjan, without
-        recursion), the components a node rests on before it."""
+        """Strongly connected components of the region, the components a
+        node rests on before it."""
+        return self._tarjan(region, lambda v: self._successors(v, members))
+
+    @staticmethod
+    def _tarjan(roots: list[str], successors) -> list[list[str]]:
+        """Strongly connected components of the graph reached from roots
+        (Tarjan, without recursion), in topological order: a component
+        comes before every component its nodes lead to."""
         index: dict[str, int] = {}
         low: dict[str, int] = {}
         on_stack: set[str] = set()
         stack: list[str] = []
         components: list[list[str]] = []
         counter = 0
-        for root in region:
+        for root in roots:
             if root in index:
                 continue
             index[root] = low[root] = counter
             counter += 1
             stack.append(root)
             on_stack.add(root)
-            work = [(root, iter(self._successors(root, members)))]
+            work = [(root, iter(successors(root)))]
             while work:
-                v, successors = work[-1]
+                v, succ = work[-1]
                 descended = False
-                for w in successors:
+                for w in succ:
                     if w not in index:
                         index[w] = low[w] = counter
                         counter += 1
                         stack.append(w)
                         on_stack.add(w)
-                        work.append((w, iter(self._successors(w, members))))
+                        work.append((w, iter(successors(w))))
                         descended = True
                         break
                     if w in on_stack:
@@ -1614,30 +2003,33 @@ class Network:
                         if w == v:
                             break
                     components.append(component)
-        components.reverse()  # Tarjan emits a component after those resting on it
+        components.reverse()  # Tarjan emits a component after those it leads to
         return components
 
     def _label_component(self, component: list[str], initial: dict[str, str]) -> None:
-        """Label one component, everything outside it it rests on final.
+        """Label one component admissibly (consistent and founded, see the
+        propagation section), everything outside it it rests on final.
 
         - A retracted node is OUT; a premise keeps its value.
         - A single node not referring to itself takes its justifications'
           value.
-        - A cycle through antecedents only: nodes IN without a valid
-          justification go OUT, repeatedly, then nodes OUT with one go IN,
-          repeatedly. Inside the component a node going OUT can only take
-          support away and a node going IN only give it, so each step moves
-          each node at most once and ends at a consistent labelling; one
-          that was consistent already is kept, as is a cycle that supports
-          itself.
-        - A cycle through an outlist may have several labellings or none:
-          the present one is kept if it is consistent, else the first found
-          by a search over the nodes in order of id, trying each node's
-          present value first (_solve_component). With none (an odd cycle
-          through an outlist) or none found within SEARCH_BOUND, its nodes
-          are set OUT, marked unsettled, logged once and listed in
-          self.unsettled; any later operation that reaches one of them
-          labels the component again.
+        - A component with no outlist edge inside it (a cycle through
+          antecedents only) has one admissible labelling, the least
+          fixpoint (_least_labelling): every node OUT, then a node with a
+          valid justification IN, repeatedly, from the values outside the
+          component. Present values are not consulted, so a cycle that
+          nothing outside it supports is OUT, whatever it was before.
+        - A component with an outlist edge inside it may have several
+          admissible labellings or none: the present one is kept if it is
+          consistent and founded, else the first found by a search over the
+          nodes in order of id, trying each node's present value first,
+          that accepts a complete assignment only if it is consistent and
+          founded (_solve_component). With none (an odd cycle through an
+          outlist, or a cycle every consistent labelling of which holds
+          itself IN) or none found within SEARCH_BOUND, its nodes are set
+          OUT, marked unsettled, logged once and listed in self.unsettled
+          (self.undecided for a stopped search); any later operation that
+          reaches one of them labels the component again.
         """
         def set_value(nid: str, value: str) -> None:
             node = self.nodes[nid]
@@ -1676,7 +2068,7 @@ class Network:
         if through_outlist:
             solution, stopped = self._solve_component(variables, refs)
         else:
-            solution = self._settle_antecedent_cycle(variables, inside)
+            solution = self._least_labelling(variables, inside)
         if solution is None:
             for v in variables:
                 set_value(v, "OUT")
@@ -1692,8 +2084,8 @@ class Network:
             else:
                 self.unsettled.append(names)
                 self._log("warn", names[0],
-                          f"no consistent value for {', '.join(names)} (a cycle through an "
-                          f"outlist); left OUT")
+                          f"no consistent founded value for {', '.join(names)} (a cycle through "
+                          f"an outlist); left OUT")
             return
         for v in variables:
             set_value(v, solution[v])
@@ -1705,28 +2097,64 @@ class Network:
         if self.nodes[node_id].metadata.pop("_unsettled", None):
             self._unsettled_marks().discard(node_id)
 
-    def _settle_antecedent_cycle(self, variables: list[str], inside: set[str]) -> dict[str, str]:
-        present = {v: self.nodes[v].truth_value for v in variables}
-        for direction, start in (("OUT", "IN"), ("IN", "OUT")):
-            queue = deque(v for v in variables if self.nodes[v].truth_value == start)
-            while queue:
-                v = queue.popleft()
-                node = self.nodes[v]
-                if node.truth_value == start and self._compute_truth(node) == direction:
-                    node.truth_value = direction
-                    queue.extend(d for d in sorted(node.dependents)
-                                 if d in inside and self.nodes[d].truth_value == start)
-        solution = {v: self.nodes[v].truth_value for v in variables}
+    def _least_labelling(self, variables: list[str], inside: set[str]) -> dict[str, str]:
+        """The least fixpoint of a component with no outlist edge inside:
+        every node OUT, then each node with a valid justification IN,
+        repeatedly. Inside such a component a node going IN can only give
+        support, so each node moves at most once. The values in the network
+        are restored before returning."""
+        nodes = self.nodes
+        present = {v: nodes[v].truth_value for v in variables}
         for v in variables:
-            self.nodes[v].truth_value = present[v]
+            nodes[v].truth_value = "OUT"
+        queue = deque(variables)
+        while queue:
+            node = nodes[queue.popleft()]
+            if node.truth_value == "OUT" and self._compute_truth(node) == "IN":
+                node.truth_value = "IN"
+                queue.extend(d for d in sorted(node.dependents)
+                             if d in inside and nodes[d].truth_value == "OUT")
+        solution = {v: nodes[v].truth_value for v in variables}
+        for v in variables:
+            nodes[v].truth_value = present[v]
         return solution
+
+    def _founded_in(self, variables: list[str], inside: set[str]) -> bool:
+        """Whether the present values of a component's nodes are founded,
+        everything outside it final: the least fixpoint of the reduct
+        inside the component (nodes added when a justification has every
+        outlist node OUT under the present values and every antecedent IN
+        outside the component or added already) holds every node that is
+        IN."""
+        nodes = self.nodes
+        held = [v for v in variables if nodes[v].truth_value == "IN"]
+        founded: set[str] = set()
+        grown = True
+        while grown:
+            grown = False
+            for v in held:
+                if v in founded:
+                    continue
+                for j in nodes[v].justifications:
+                    if j.type in ("SL", "CP") and all(
+                            o not in nodes or nodes[o].truth_value == "OUT"
+                            for o in j.outlist) and all(
+                            a in nodes and nodes[a].truth_value == "IN"
+                            and (a not in inside or a in founded)
+                            for a in j.antecedents):
+                        founded.add(v)
+                        grown = True
+                        break
+        return len(founded) == len(held)
 
     def _solve_component(self, variables: list[str],
                          refs: dict[str, set[str]]) -> tuple[dict[str, str] | None, bool]:
-        """A consistent labelling of a component with an outlist edge, and
-        whether the search stopped at SEARCH_BOUND checks before deciding.
+        """An admissible labelling (consistent and founded) of a component
+        with an outlist edge, and whether the search stopped at
+        SEARCH_BOUND checks before deciding.
 
-        Tried in turn, each check of a node counting against the bound:
+        Tried in turn, each consistency check of a node counting against
+        the bound (the foundedness check of a complete candidate does not):
         - the present values (the values before the operation);
         - the values the work-list reached before it handed over, if any;
         - re-evaluation inside the component from the present values, one
@@ -1736,12 +2164,16 @@ class Network:
           present value tried first. A node's own check runs as soon as it
           and everything it refers to inside the component have a value, so
           a node that many others rest on, assigned early, lets their checks
-          cut a wrong partial assignment at once.
-        None with stopped False means no labelling exists. The values in the
-        network are restored before returning.
+          cut a wrong partial assignment at once. A complete consistent
+          assignment that is not founded is rejected and the search goes on.
+        Each candidate is accepted only if consistent and founded
+        (_founded_in). None with stopped False means no admissible
+        labelling exists. The values in the network are restored before
+        returning.
         """
         nodes = self.nodes
         present = {v: nodes[v].truth_value for v in variables}
+        inside = set(variables)
         budget = [self.SEARCH_BOUND]
 
         def consistent(names) -> bool:
@@ -1762,7 +2194,7 @@ class Network:
         for candidate in candidates:
             for v in variables:
                 nodes[v].truth_value = candidate[v]
-            if consistent(variables):
+            if consistent(variables) and self._founded_in(variables, inside):
                 restore()
                 return candidate, False
             if budget[0] < 0:
@@ -1792,7 +2224,7 @@ class Network:
                     if d in present and d not in queued:
                         queued.add(d)
                         queue.append(d)
-        if not queue and consistent(variables):
+        if not queue and consistent(variables) and self._founded_in(variables, inside):
             solution = {v: nodes[v].truth_value for v in variables}
             restore()
             return solution, False
@@ -1815,10 +2247,12 @@ class Network:
                 continue
             v = order[i]
             nodes[v].truth_value = present[v] if tried[i] == 0 else flip[present[v]]
-            if consistent(check_at[i]):
+            if not consistent(check_at[i]):
+                tried[i] += 1
+            elif i + 1 < len(order) or self._founded_in(variables, inside):
                 i += 1
             else:
-                tried[i] += 1
+                tried[i] += 1  # complete and consistent, but held IN by itself
             if budget[0] < 0:
                 break
         solution = {v: nodes[v].truth_value for v in order} if i == len(order) else None

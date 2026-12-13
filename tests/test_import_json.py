@@ -217,9 +217,9 @@ class TestImportOwnOutlist:
 
 
 class TestImportKeepsALabellingOfACycle:
-    """An export whose values are a consistent labelling of a cycle comes
-    back with the same values, though import adds a cycle's nodes before
-    what they rest on."""
+    """An export whose values are a consistent and founded labelling of a
+    cycle comes back with the same values, though import adds a cycle's
+    nodes before what they rest on."""
 
     def _round_trip(self, net, tmp_path):
         from reasons.storage import Storage
@@ -236,15 +236,32 @@ class TestImportKeepsALabellingOfACycle:
         store.close()
         return {n: x.truth_value for n, x in back.nodes.items()}
 
-    def test_cycle_that_supports_itself(self, tmp_path):
-        """a: (p) or (b); b: (a); p retracted: a and b hold each other IN."""
+    def test_cycle_that_lost_its_ground_is_out_and_stays_out(self, tmp_path):
+        """a: (p) or (b); b: (a); p retracted: nothing outside the cycle
+        holds a or b, and a cycle does not hold itself IN, so both are OUT,
+        in the store and after the round trip."""
         net = Network()
         net.add_node("p", "P")
         net.add_node("a", "A", justifications=[Justification(type="SL", antecedents=["p"])])
         net.add_node("b", "B", justifications=[Justification(type="SL", antecedents=["a"])])
         net.add_justification("a", Justification(type="SL", antecedents=["b"]))
         net.retract("p")
-        assert self._round_trip(net, tmp_path) == {"p": "OUT", "a": "IN", "b": "IN"}
+        assert {n: x.truth_value for n, x in net.nodes.items()} == \
+            {"p": "OUT", "a": "OUT", "b": "OUT"}
+        assert self._round_trip(net, tmp_path) == {"p": "OUT", "a": "OUT", "b": "OUT"}
+
+    def test_cycle_held_in_by_itself_in_an_older_store_is_repaired(self, tmp_path):
+        """The same network as written by a version that let a and b hold
+        each other IN: the export records them IN, and import labels them
+        from the definition, OUT."""
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("a", "A", justifications=[Justification(type="SL", antecedents=["p"])])
+        net.add_node("b", "B", justifications=[Justification(type="SL", antecedents=["a"])])
+        net.add_justification("a", Justification(type="SL", antecedents=["b"]))
+        net.retract("p")
+        net.nodes["a"].truth_value = net.nodes["b"].truth_value = "IN"
+        assert self._round_trip(net, tmp_path) == {"p": "OUT", "a": "OUT", "b": "OUT"}
 
     def test_even_cycle_through_outlists_keeps_its_choice(self, tmp_path):
         """x: (unless y); y: (unless x); the export holds y IN, x OUT."""

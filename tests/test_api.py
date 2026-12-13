@@ -112,6 +112,42 @@ class TestPropagate:
         assert "b" in result["changed"]
         assert api.show_node("b", db_path=db_path)["truth_value"] == "IN"
 
+    def test_repairs_a_cycle_an_older_version_held_in(self, db_path):
+        """A store written by a version that let a: (b), b: (a) hold each
+        other IN loads as stored (load does not relabel); propagate takes
+        them OUT."""
+        api.add_node("a", "A", sl="b", db_path=db_path)
+        api.add_node("b", "B", sl="a", db_path=db_path)
+        from reasons.storage import Storage
+        store = Storage(db_path)
+        net = store.load()
+        net.nodes["a"].truth_value = net.nodes["b"].truth_value = "IN"
+        store.save(net)
+        store.close()
+        api.clear_network_cache(db_path)
+        store = Storage(db_path)
+        loaded = store.load()
+        store.close()
+        assert (loaded.nodes["a"].truth_value, loaded.nodes["b"].truth_value) == ("IN", "IN")
+        result = api.propagate(db_path=db_path)
+        assert sorted(result["changed"]) == ["a", "b"]
+        assert api.show_node("a", db_path=db_path)["truth_value"] == "OUT"
+        assert api.show_node("b", db_path=db_path)["truth_value"] == "OUT"
+
+
+class TestWhatIfRetract:
+
+    def test_cycle_that_loses_its_ground_is_listed(self, db_path):
+        """ground; a: (ground) or (b); b: (a)."""
+        api.add_node("ground", "G", db_path=db_path)
+        api.add_node("a", "A", sl="ground", db_path=db_path)
+        api.add_node("b", "B", sl="a", db_path=db_path)
+        api.add_justification("a", sl="b", db_path=db_path)
+        result = api.what_if_retract("ground", db_path=db_path)
+        assert [c["id"] for c in result["retracted"]] == ["a", "b"]
+        assert result["total_affected"] == 2
+        assert api.show_node("a", db_path=db_path)["truth_value"] == "IN"
+
 
 class TestGetStatus:
 
@@ -163,14 +199,19 @@ class TestExplainNode:
 
 
     def test_explain_circular_dependency(self, db_path):
+        """x: (p) or (y); y: (x). With p IN both are IN, and the explanation
+        of x through (y) meets x again; with p retracted the cycle holds
+        nothing IN."""
         api.add_node("p", "Premise", db_path=db_path)
         api.add_node("x", "Derived X", sl="p", db_path=db_path)
         api.add_justification("x", sl="y", db_path=db_path)
         api.add_node("y", "Derived Y", sl="x", db_path=db_path)
-        api.retract_node("p", db_path=db_path)
         result = api.explain_node("x", db_path=db_path)
         reasons = [s["reason"] for s in result["steps"]]
         assert any("circular" in r for r in reasons)
+        api.retract_node("p", db_path=db_path)
+        assert api.show_node("x", db_path=db_path)["truth_value"] == "OUT"
+        assert api.show_node("y", db_path=db_path)["truth_value"] == "OUT"
 
     def test_explain_diamond_no_false_circular(self, db_path):
         api.add_node("root", "Root premise", db_path=db_path)

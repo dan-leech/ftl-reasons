@@ -669,6 +669,19 @@ class TestWhatIf:
         assert "What if" in out
         assert "[+] b" in out
 
+    def test_what_if_retract_lists_a_cycle_that_loses_its_ground(self, db_path):
+        """ground; a: (ground) or (b); b: (a). Retracting ground leaves
+        nothing founded under a and b."""
+        run_cli("init", db_path=db_path)
+        run_cli("add", "ground", "G", db_path=db_path)
+        run_cli("add", "a", "A", "--sl", "ground", db_path=db_path)
+        run_cli("add", "b", "B", "--sl", "a", db_path=db_path)
+        run_cli("add-justification", "a", "--sl", "b", db_path=db_path)
+        out, err, code = run_cli("what-if", "retract", "ground", db_path=db_path)
+        assert code == 0, err
+        assert "[-] a" in out and "[-] b" in out
+        assert "2 would go OUT" in out
+
     def test_what_if_no_effect(self, db_path):
         run_cli("init", db_path=db_path)
         run_cli("add", "a", "A", db_path=db_path)

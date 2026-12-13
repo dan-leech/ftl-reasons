@@ -8,9 +8,14 @@ test keeps its own model of the network (justifications and retractions
 as the operations state them) and recomputes every value from scratch
 after each step, independently of the network's propagation.
 
-A cycle through an outlist may have no consistent value; the network then
-marks the nodes of that cycle unsettled, and the test checks that no
-labelling of them exists given the rest.
+With cycles the values must also be founded: every IN node has a chain
+of valid justifications down to IN premises that does not pass through
+itself, so a cycle never holds itself IN (Doyle 1979; Elkan 1990: these
+labellings are the stable models of the justifications read as a normal
+logic program). A cycle through an outlist may have no consistent founded
+value; the network then marks the nodes of that cycle unsettled, and the
+test checks that no consistent founded labelling of them exists given the
+rest.
 
 Only the standard library is used: random with fixed seeds. A failure
 prints its seed and the shortest operation list found by dropping
@@ -46,17 +51,21 @@ N_OPS = 40
 # ("what_if", id)                              retract on a copy only
 
 
-def generate(rng, n_ops, cyclic=False, assert_derived=False, retract_derived=False):
+def generate(rng, n_ops, cyclic=False, assert_derived=False, retract_derived=False,
+             loops=False):
     """A random operation list. Without cyclic, every reference points to an
-    earlier node, so the network stays acyclic."""
+    earlier node, so the network stays acyclic. With loops, half the added
+    justifications name only nodes created after their node, as antecedents,
+    which closes cycles through antecedents that rest on the premises the
+    earlier justifications reach; retractions then take that ground away."""
     ops = []
     ids = []
     shape = {}  # id -> number of justifications, to draw valid operations
 
-    def pick_refs(pool):
+    def pick_refs(pool, outlist=True):
         k = rng.randint(1, min(3, len(pool)))
         refs = rng.sample(pool, k)
-        n_out = rng.randint(0, k - 1) if rng.random() < 0.4 else 0
+        n_out = rng.randint(0, k - 1) if outlist and rng.random() < 0.4 else 0
         return refs[n_out:], refs[:n_out]
 
     for _ in range(n_ops):
@@ -77,6 +86,12 @@ def generate(rng, n_ops, cyclic=False, assert_derived=False, retract_derived=Fal
             if not derived:
                 continue
             nid = rng.choice(derived)
+            later = ids[ids.index(nid) + 1:]
+            if loops and later and rng.random() < 0.5:
+                ants, outs = pick_refs(later, outlist=False)
+                ops.append(("justify", nid, ants, outs))
+                shape[nid] += 1
+                continue
             pool = ids if cyclic else ids[:ids.index(nid)]
             if not pool:
                 continue
@@ -159,6 +174,26 @@ class Model:
         for nid in self.order:
             values[nid] = self.value(nid, values)
         return values
+
+    def founded(self, values):
+        """The IN nodes with founded support: the least set holding every IN
+        premise not retracted and every IN node, not retracted, with a
+        justification whose outlist nodes are not IN and whose antecedents
+        are all in the set."""
+        held = set()
+        grown = True
+        while grown:
+            grown = False
+            for nid in self.order:
+                if nid in held or nid in self.retracted or values.get(nid) != "IN":
+                    continue
+                js = self.justs[nid]
+                if not js or any(all(a in held for a in ants) and
+                                 all(values.get(o) != "IN" for o in outs)
+                                 for ants, outs in js):
+                    held.add(nid)
+                    grown = True
+        return held
 
 
 def apply(net, model, op):
@@ -267,11 +302,13 @@ def unsettled_nodes(net):
     return sorted(n for n, x in net.nodes.items() if x.metadata.get("_unsettled"))
 
 
-def check_fixed_point(net, model):
-    """With cycles there is no creation order; every value must agree with
-    the definition evaluated on the current values (a fixed point), except
-    at nodes the network marks unsettled, which must have no consistent
-    labelling given the values of all other nodes."""
+def check_admissible(net, model):
+    """With cycles there is no creation order; every value must be
+    consistent, agreeing with the definition evaluated on the current
+    values (a fixed point), and founded (model.founded holds every IN
+    node), except at nodes the network marks unsettled, which must be OUT
+    and have no consistent founded labelling given the values of all other
+    nodes."""
     got = actual(net)
     unsettled = unsettled_nodes(net)
     wrong = [nid for nid in model.order
@@ -281,12 +318,18 @@ def check_fixed_point(net, model):
     held_in = [n for n in unsettled if got[n] != "OUT"]
     if held_in:
         return f"marked unsettled but not OUT: {held_in}"
+    unfounded = sorted(n for n, v in got.items() if v == "IN" and n not in model.founded(got))
+    if unfounded:
+        return f"IN without founded support: {unfounded}"
     if unsettled and len(unsettled) <= UNSETTLED_CHECK_LIMIT:
         trial = dict(got)
         for labels in itertools.product(("IN", "OUT"), repeat=len(unsettled)):
             trial.update(zip(unsettled, labels))
             if all(model.value(n, trial) == trial[n] for n in unsettled):
-                return f"marked unsettled {unsettled} but {dict(zip(unsettled, labels))} is consistent"
+                founded = model.founded(trial)
+                if all(trial[n] == "OUT" or n in founded for n in unsettled):
+                    return (f"marked unsettled {unsettled} but {dict(zip(unsettled, labels))} "
+                            f"is consistent and founded")
     return None
 
 
@@ -319,7 +362,7 @@ def test_every_value_follows_the_definition_after_every_step():
             pytest.fail(report(seed, ops, check_definition))
 
 
-def test_cyclic_networks_reach_a_fixed_point_after_every_step():
+def test_cyclic_networks_stay_admissible_after_every_step():
     """Justifications added later may name any node, as the API allows,
     so cycles form, through outlists too."""
     with_outlist_cycle = 0
@@ -327,8 +370,8 @@ def test_cyclic_networks_reach_a_fixed_point_after_every_step():
         ops = generate(random.Random(seed), N_OPS, cyclic=True)
         _, model = build(ops)
         with_outlist_cycle += model.negative_cycle()
-        if first_divergence(ops, check_fixed_point):
-            pytest.fail(report(seed, ops, check_fixed_point))
+        if first_divergence(ops, check_admissible):
+            pytest.fail(report(seed, ops, check_admissible))
     assert with_outlist_cycle > N_SEEDS // 10
 
 
@@ -342,13 +385,85 @@ def test_retract_and_assert_of_derived_nodes_follow_the_definition():
             pytest.fail(report(seed, ops, check_definition))
 
 
-def test_cyclic_networks_with_derived_retract_and_assert_reach_a_fixed_point():
+def test_cyclic_networks_with_derived_retract_and_assert_stay_admissible():
     """The cyclic family, with retract and assert drawn from every node."""
     for seed in SEEDS:
         ops = generate(random.Random(seed), N_OPS, cyclic=True,
                        assert_derived=True, retract_derived=True)
-        if first_divergence(ops, check_fixed_point):
-            pytest.fail(report(seed, ops, check_fixed_point))
+        if first_divergence(ops, check_admissible):
+            pytest.fail(report(seed, ops, check_admissible))
+
+
+def antecedent_cycle(model):
+    """Nodes on a cycle of antecedent references."""
+    edges = {n: {d for d, js in model.justs.items() for ants, _ in js if n in ants}
+             for n in model.order}
+    on_cycle = set()
+    for start in model.order:
+        seen, stack = set(), list(edges[start])
+        while stack:
+            cur = stack.pop()
+            if cur == start:
+                on_cycle.add(start)
+                break
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(edges[cur])
+    return on_cycle
+
+
+def test_cycles_through_antecedents_lose_their_ground_after_every_step():
+    """Cycles through antecedents that rest on premises outside them, and
+    retractions of those premises and of the cycle's own nodes: after every
+    step each IN node is founded, so a cycle whose ground is taken away is
+    OUT, and comes back IN when it is restored. The family must actually
+    produce such a cycle losing its ground: counted on the final networks."""
+    lost_ground = 0
+    for seed in SEEDS:
+        ops = generate(random.Random(seed), N_OPS, cyclic=True, loops=True,
+                       assert_derived=True, retract_derived=True)
+        if first_divergence(ops, check_admissible):
+            pytest.fail(report(seed, ops, check_admissible))
+        net, model = build(ops)
+        cycle = antecedent_cycle(model)
+        got = actual(net)
+        # an OUT node on a cycle whose values alone would hold it IN
+        lost_ground += any(
+            got[n] == "OUT" and n not in model.retracted and
+            model.value(n, {**got, **{c: "IN" for c in cycle}}) == "IN"
+            for n in cycle)
+    assert lost_ground > N_SEEDS // 10, lost_ground
+
+
+def scratch_labelling(model):
+    """The same final network built in one go: every node added in creation
+    order with its final justifications, then the final retractions."""
+    net = Network()
+    for nid in model.order:
+        js = model.justs[nid]
+        net.add_node(nid, f"text of {nid}", justifications=[
+            Justification(type="SL", antecedents=list(a), outlist=list(o)) for a, o in js
+        ] or None)
+    for nid in sorted(model.retracted):
+        net.retract(nid)
+    return actual(net)
+
+
+def test_labelling_does_not_depend_on_the_history_of_operations():
+    """Without an outlist reference on a cycle a network has exactly one
+    admissible labelling, so the values a sequence of operations leaves
+    equal those of the final network built from scratch. Seeds whose final
+    network has an outlist reference on a cycle are skipped and counted."""
+    compared = 0
+    for seed in SEEDS:
+        ops = generate(random.Random(seed), N_OPS, cyclic=True, loops=True,
+                       assert_derived=True, retract_derived=True)
+        net, model = build(ops)
+        if model.negative_cycle():
+            continue
+        compared += 1
+        assert actual(net) == scratch_labelling(model), f"seed {seed}: {ops}"
+    assert compared > N_SEEDS // 2, compared
 
 
 # --- properties that hold -------------------------------------------------
@@ -478,11 +593,11 @@ def test_values_left_by_a_cycle_through_an_outlist_settle_once_it_is_removed():
         ("justify", "n3", ["n4"], []),
     ])
     assert unsettled_nodes(net) == ["n3", "n4"]
-    assert check_fixed_point(net, model) is None
+    assert check_admissible(net, model) is None
     apply(net, model, ("unjustify", "n3", 1))
     assert unsettled_nodes(net) == []
     assert net.nodes["n4"].truth_value == "IN"
-    assert check_fixed_point(net, model) is None
+    assert check_admissible(net, model) is None
 
 
 # --- the wider operation set ----------------------------------------------
@@ -492,7 +607,7 @@ def test_values_left_by_a_cycle_through_an_outlist_settle_once_it_is_removed():
 # save and load between steps, and export with import. The model follows each
 # operation's documented effect on justifications and retractions; after each
 # step the test checks the network's justifications and retraction marks
-# against the model, the values against the definition (check_fixed_point),
+# against the model, the values against the definition (check_admissible),
 # and the list of changed nodes the operation returns.
 
 WIDE_SHARE = 8  # the wider families run N_SEEDS // WIDE_SHARE seeds each (storage makes them slower)
@@ -715,7 +830,7 @@ def wide_apply(state, model, op):
         marks = lambda n: {i: bool(x.metadata.get("_retracted")) for i, x in n.nodes.items()}  # noqa: E731
         assert marks(back) == marks(net), "export and import changed a retraction mark"
         assert actual(back) == actual(net), "export and import changed a value"
-        problem = check_fixed_point(back, model)
+        problem = check_admissible(back, model)
         assert problem is None, f"imported network: {problem}"
         return True, None
     if kind == "what_if":
@@ -743,7 +858,7 @@ def wide_divergence(ops, tmp_dir):
                 return step, f"justifications of {n}: {got} != {model.justs[n]}"
             if bool(net.nodes[n].metadata.get("_retracted")) != (n in model.retracted):
                 return step, f"retraction mark of {n}"
-        problem = check_fixed_point(net, model)
+        problem = check_admissible(net, model)
         if problem:
             return step, problem
         if changed is not None:
@@ -826,7 +941,7 @@ def test_components_near_the_search_bound_are_labelled():
                 net.assert_node(target)
                 model.retracted.discard(target)
                 steps.append(("assert", target))
-            problem = check_fixed_point(net, model)
+            problem = check_admissible(net, model)
             if not problem and (net.unsettled or net.undecided):
                 problem = f"reported {net.unsettled} {net.undecided} though a labelling exists"
             assert problem is None, f"seed {seed}, k {k}, steps {steps}: {problem}"
