@@ -167,7 +167,14 @@ class TestApiRemoveJustification:
 
 class TestCliRemoveJustification:
     def test_cli_remove_justification(self, tmp_path):
+        """The command run as a separate process, by the interpreter and the
+        reasons package of this test run: nothing is installed or synced, so
+        the run writes nothing into the checkout."""
+        import os
         import subprocess
+        import sys
+
+        import reasons
         db = str(tmp_path / "test.db")
         api.init_db(db_path=db)
         api.add_node("a", "Premise A", db_path=db)
@@ -175,9 +182,14 @@ class TestCliRemoveJustification:
         api.add_node("c", "Derived C", sl="a", db_path=db)
         api.add_justification("c", sl="b", label="keep-this", db_path=db)
 
+        package_root = os.path.dirname(os.path.dirname(os.path.abspath(reasons.__file__)))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (package_root, env.get("PYTHONPATH", "")) if p)
         result = subprocess.run(
-            ["uv", "run", "reasons", "--db", db, "remove-justification", "c", "0"],
-            capture_output=True, text=True,
+            [sys.executable, "-c", "from reasons.cli import main; main()",
+             "--db", db, "remove-justification", "c", "0"],
+            capture_output=True, text=True, cwd=tmp_path, env=env,
         )
         assert result.returncode == 0
         assert "Removed justification 0" in result.stdout
