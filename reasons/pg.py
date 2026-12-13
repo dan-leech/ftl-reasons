@@ -596,19 +596,36 @@ class PgApi:
                      j.get("label", "")),
                 )
 
-        # As Network.add_node: a justification naming the node in its own
-        # outlist is read back (imports) with a warning, and labelled.
         net = self._network(cur)
+        node = self._settle_new_node(net, node_id)
+        net.write()
+        return node.truth_value
+
+    @staticmethod
+    def _settle_new_node(net, node_id, initial=None):
+        """Label a node whose rows were just inserted, as Network._insert_node
+        labels a node it puts in, and return it.
+
+        The node takes the value its justifications give, evaluated from
+        OUT (a justification naming the node among its antecedents gives it
+        no support), or IN as a premise. A justification naming the node in
+        its own outlist is read back (imports) with a warning, and labelled.
+        The nodes that named its id before it existed, which counted it
+        OUT, are its dependents now (_StoredNodes reads them from the
+        justifications) and are propagated to, recording in initial (when
+        given) the value each had before it changed."""
         node = net.nodes[node_id]
-        node.truth_value = net._compute_truth(node) if node.justifications else "IN"
+        if node.justifications:
+            node.truth_value = "OUT"
+            node.truth_value = net._compute_truth(node)
+        else:
+            node.truth_value = "IN"
         net._log("add", node_id, node.truth_value)
         if any(node_id in j.outlist for j in node.justifications):
             net._log("warn", node_id, "node is in the outlist of its own justification")
         if node.dependents:
-            # Before it existed the node counted as OUT.
-            net._propagate(node_id, None, before="OUT", relabel=bool(net._unsettled_marks()))
-        net.write()
-        return node.truth_value
+            net._propagate(node_id, initial, before="OUT", relabel=bool(net._unsettled_marks()))
+        return node
 
     def add_node(self, node_id, text, sl="", cp="", unless="", label="",
                  source="", source_url="", access_tags=None,
@@ -2113,10 +2130,9 @@ class PgApi:
 
             self._inherit_access_tags(cur, summary_id, justifications)
 
+            # As Network.summarize, which adds the node with add_node.
             net = self._network(cur)
-            node = net.nodes[summary_id]
-            node.truth_value = truth = net._compute_truth(node)
-            net._log("add", summary_id, truth)
+            truth = self._settle_new_node(net, summary_id).truth_value
             net.write()
 
             for nid in over:
@@ -2518,7 +2534,10 @@ class PgApi:
                      f"Agent '{namespace}' beliefs are trusted",
                      now, json.dumps(metadata)),
                 )
-                self._log(cur, "add", active_id, "IN")
+                # As api.ensure_namespace, which adds it with add_node.
+                net = self._network(cur)
+                self._settle_new_node(net, active_id)
+                net.write()
 
         # Also where nothing was created: the transaction holds the lock.
         self.conn.commit()
@@ -3390,7 +3409,10 @@ class PgApi:
             if cur.fetchone():
                 raise ValueError(f"Challenge node '{challenge_id}' already exists")
 
-        # Create challenge node as premise
+        # Create challenge node as premise. As Network.challenge, which
+        # puts it in through _insert_node before it edits the target: the
+        # nodes that named its id before it existed are labelled first,
+        # each value before the operation recorded in initial.
         now = datetime.now().isoformat(timespec="seconds")
         challenge_meta = {"challenge_target": target_id}
         cur.execute(
@@ -3398,7 +3420,10 @@ class PgApi:
             "VALUES (%s, %s, %s, 'IN', 'challenge', %s, %s)",
             (challenge_id, pid, reason, now, json.dumps(challenge_meta)),
         )
-        self._log(cur, "add", challenge_id, "IN")
+        inserted = self._network(cur)
+        initial: dict[str, str] = {}
+        self._settle_new_node(inserted, challenge_id, initial)
+        inserted.write()
 
         # Add challenge to target's outlist
         cur.execute(
@@ -3420,17 +3445,20 @@ class PgApi:
                 (target_id, pid, json.dumps([challenge_id])),
             )
 
-        # Update target metadata with challenges list
+        # Update target metadata with challenges list (that key alone: the
+        # labelling above may have set or cleared others)
         challenges = target_meta.get("challenges", [])
         challenges.append(challenge_id)
-        target_meta["challenges"] = challenges
         cur.execute(
-            "UPDATE rms_nodes SET metadata = %s WHERE id = %s AND domain_id = %s",
-            (json.dumps(target_meta), target_id, pid),
+            "UPDATE rms_nodes SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb "
+            "WHERE id = %s AND domain_id = %s",
+            (json.dumps({"challenges": challenges}), target_id, pid),
         )
 
-        # As Network.challenge: evaluate the target and propagate.
+        # As Network.challenge: evaluate the target and propagate, the
+        # changes and unsettled components of the insertion included.
         net = self._network(cur)
+        net.unsettled, net.undecided = inserted.unsettled, inserted.undecided
         target = net.nodes[target_id]
         old_value = target.truth_value
         new_value = net._evaluate(target)
@@ -3439,7 +3467,7 @@ class PgApi:
             net._log("challenge", target_id, new_value)
         else:
             net._log("challenge", target_id, f"unchanged ({old_value})")
-        changed = net._settle(target_id, old_value)
+        changed = net._settle(target_id, old_value, initial)
         net.write()
         return net._with_unsettled(
             {"challenge_id": challenge_id, "target_id": target_id, "changed": changed})

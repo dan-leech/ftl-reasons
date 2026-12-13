@@ -1493,6 +1493,81 @@ class TestFoundedSupportOverStoredNodes:
         pg_api.conn.rollback()
 
 
+class TestNewNodeLabelsWhatNamedIt:
+    """A node created by import, challenge, summarize or ensure_namespace is
+    labelled as Network._insert_node labels it: from OUT where it names
+    itself, and the nodes that named its id before it existed are labelled
+    again. Each case runs on PostgreSQL and on the SQLite store."""
+
+    @staticmethod
+    def _both(pg_api, tmp_path, nodes, operation):
+        """Import nodes into both stores, run operation(store, db_path) on
+        each (db_path None for PostgreSQL) and return both results and the
+        values each store holds."""
+        from reasons import api as sqlite_api
+
+        db_path = str(tmp_path / "reasons.db")
+        sqlite_api.init_db(db_path=db_path)
+        export = tmp_path / "export.json"
+        export.write_text(json.dumps({"nodes": nodes, "nogoods": []}))
+        sqlite_api.import_json(str(export), db_path=db_path)
+        pg_api.import_json({"nodes": nodes, "nogoods": []})
+        results = (operation(pg_api, None), operation(sqlite_api, db_path))
+        ids = [n["id"] for n in pg_api.list_nodes()["nodes"]]
+        pg = {n: pg_api.show_node(n)["truth_value"] for n in ids}
+        lite = {n: sqlite_api.show_node(n, db_path=db_path)["truth_value"] for n in ids}
+        assert pg == lite
+        return results, pg
+
+    @staticmethod
+    def _derived(*antecedents, outlist=(), value="IN"):
+        return {"text": "t", "truth_value": value, "justifications": [
+            {"type": "SL", "antecedents": list(antecedents), "outlist": list(outlist)}]}
+
+    def test_node_naming_itself_as_antecedent_is_out(self, pg_api, tmp_path):
+        """a: (a), exported IN as a version that let it hold itself IN
+        would; b: (a)."""
+        nodes = {"a": self._derived("a"), "b": self._derived("a")}
+        _, values = self._both(pg_api, tmp_path, nodes, lambda store, db: None)
+        assert values == {"a": "OUT", "b": "OUT"}
+
+    def test_challenge_labels_a_node_that_named_its_id(self, pg_api, tmp_path):
+        """p, t; x: (p unless challenge-t), imported before challenge-t
+        exists; challenge t."""
+        nodes = {"p": {"text": "P"}, "t": {"text": "T"},
+                 "x": self._derived("p", outlist=["challenge-t"])}
+
+        def challenge(store, db_path):
+            kwargs = {} if db_path is None else {"db_path": db_path}
+            return store.challenge("t", "why", challenge_id="challenge-t", **kwargs)
+
+        results, values = self._both(pg_api, tmp_path, nodes, challenge)
+        assert values == {"p": "IN", "t": "OUT", "x": "OUT", "challenge-t": "IN"}
+        for result in results:
+            assert sorted(result["changed"]) == ["t", "x"]
+
+    def test_ensure_namespace_labels_a_node_that_named_its_id(self, pg_api, tmp_path):
+        nodes = {"ag:x": self._derived("ag:active", value="OUT")}
+
+        def ensure(store, db_path):
+            kwargs = {} if db_path is None else {"db_path": db_path}
+            return store.ensure_namespace("ag", **kwargs)
+
+        _, values = self._both(pg_api, tmp_path, nodes, ensure)
+        assert values == {"ag:active": "IN", "ag:x": "IN"}
+
+    def test_summarize_labels_a_node_that_named_its_id(self, pg_api, tmp_path):
+        nodes = {"p": {"text": "P"}, "y": self._derived("s", value="OUT")}
+
+        def summarize(store, db_path):
+            kwargs = {} if db_path is None else {"db_path": db_path}
+            return store.summarize("s", "S", ["p"], **kwargs)
+
+        results, values = self._both(pg_api, tmp_path, nodes, summarize)
+        assert values == {"p": "IN", "s": "IN", "y": "IN"}
+        assert [r["truth_value"] for r in results] == ["IN", "IN"]
+
+
 class TestRetractedNodeUnderJustificationEdits:
     """A retracted node is OUT until a new reason or an assert ends the
     retraction; editing its justifications never leaves it IN and marked."""
