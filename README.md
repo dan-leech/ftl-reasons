@@ -353,7 +353,7 @@ These commands are SQLite only.
 | `reasons export` | Export network as JSON |
 | `reasons export-markdown` | Export as beliefs.md-compatible markdown (`-o FILE` to write) |
 | `reasons check-stale` | Check IN nodes for source file hash changes (a node pinned to lines is stale only when those lines' text changed; text found at other lines is reported as MOVED). A pin made before lines hashes existed is checked against the whole file until it has one; `--git` takes it from the pinned commit where that text still stands at the pinned lines, `--upgrade-hashes` from an unchanged file. Binary or non-UTF-8 files are checked whole |
-| `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--format json`, `--strict`, `--visible-to`) |
+| `reasons check-quotes` | Check that quotations in belief text (`«…»`, `“…”`, `"…"`) stand in the source files; exits 1 on a missing one (`--all`, `--node ID`, `--min-length N`, `--format json`, `--strict`, `--visible-to`) |
 | `reasons check-links` | List justifications whose antecedent or outlist text changed since written (exit 1 if any), and each link with no fingerprint, which is unwatched (exit 3 if no link is suspect but one is unstamped; this command calls no model, so its 3 never means a refused model call) |
 | `reasons review-link ID` | Clear suspect links of a node after review (`--index N` for one justification) |
 | `reasons stamp-links` | Take missing link fingerprints from current text, which records that text as read (stores written before fingerprints) |
@@ -631,7 +631,7 @@ the network's own justifications and nogoods.
 uv run --extra test pytest tests/ -v
 ```
 
-3,558 tests covering propagation, retraction cascades, restoration, multiple justifications, diamond dependencies, nogoods, dependency-directed backtracking, non-monotonic justifications (outlist), dialectical argumentation (challenge/defend), explain traces, SQLite round-trips, beliefs.md import, export-markdown, check-stale, check-quotes, hash-sources, compact, search, and list.
+3,558 tests covering propagation, retraction cascades, restoration, multiple justifications, diamond dependencies, nogoods, dependency-directed backtracking, non-monotonic justifications (outlist), dialectical argumentation (challenge/defend), explain traces, SQLite round-trips, beliefs.md import, export-markdown, check-stale, check-quotes, suspect links, hash-sources, compact, search, and list.
 
 ## References
 
