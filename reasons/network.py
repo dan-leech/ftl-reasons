@@ -185,15 +185,18 @@ class Network:
         reach = self._cycle_reach_ids
         if reach is not None:
             antecedents = {a for j in node.justifications for a in j.antecedents}
-            if referrers or id in antecedents:
-                # The node can close a cycle of antecedents; computed again
-                # when needed.
-                self._cycle_reach_ids = None
-            elif not antecedents.isdisjoint(reach):
-                reach.add(id)
+            if id in antecedents or not antecedents.isdisjoint(reach):
+                self._join_cycle_reach(id)
             else:
-                # Nothing rests on it yet: last in the order.
+                # Last in the order; a node that named it before it existed
+                # and is ordered before it is moved after it, unless it rests
+                # on it, which closes a cycle.
                 self._acyclic_order[id] = len(self._acyclic_order)
+                if not all(self._order_antecedent_edge(id, r)
+                           for r in sorted(node.dependents)
+                           if r not in reach and any(
+                               id in j.antecedents for j in self.nodes[r].justifications)):
+                    self._join_cycle_reach(id)
 
         # Compute Merkle hashes
         if not node.text_hash:
@@ -746,12 +749,10 @@ class Network:
             # before node_id in the order leaves the order topological; one
             # after it may close a cycle, and the set is computed again when
             # needed.
-            order = self._acyclic_order
             antecedents = [a for a in justification.antecedents if a in self.nodes]
-            if any(a in reach for a in antecedents):
+            if any(a in reach for a in antecedents) or not all(
+                    self._order_antecedent_edge(a, node_id) for a in antecedents):
                 self._join_cycle_reach(node_id)
-            elif any(order[a] >= order[node_id] for a in antecedents):
-                self._cycle_reach_ids = None
 
         node.justifications.append(justification)
         self._stamp_links(justification)
@@ -1653,6 +1654,53 @@ class Network:
             self._cycle_reach_ids = reach
             self._acyclic_order = order
         return reach
+
+    def _order_antecedent_edge(self, src: str, dst: str) -> bool:
+        """Keep _acyclic_order topological once dst names src among its
+        antecedents, both outside _cycle_reach; False when that closes a
+        cycle (dst reaches src through antecedent references, or src is
+        dst), the order then left as it was.
+
+        Pearce and Kelly (2006): with src after dst, only the nodes between
+        them in the order are visited, those resting on dst and those src
+        rests on, and their positions are dealt out again, the ones src
+        rests on first, each group in its old order."""
+        if src == dst:
+            return False
+        order = self._acyclic_order
+        low, high = order[dst], order[src]
+        if high < low:
+            return True
+        nodes, reach = self.nodes, self._cycle_reach_ids
+        forward, seen, stack = [], {dst}, [dst]
+        while stack:
+            v = stack.pop()
+            forward.append(v)
+            for d in nodes[v].dependents:
+                if d in seen or d not in nodes or (reach is not None and d in reach):
+                    continue
+                if not any(v in j.antecedents for j in nodes[d].justifications):
+                    continue
+                if d == src:
+                    return False
+                if order[d] < high:
+                    seen.add(d)
+                    stack.append(d)
+        backward, seen, stack = [], {src}, [src]
+        while stack:
+            v = stack.pop()
+            backward.append(v)
+            for j in nodes[v].justifications:
+                for a in j.antecedents:
+                    if a not in seen and a in nodes and order[a] > low:
+                        seen.add(a)
+                        stack.append(a)
+        backward.sort(key=order.__getitem__)
+        forward.sort(key=order.__getitem__)
+        moved = backward + forward
+        for v, k in zip(moved, sorted(order[v] for v in moved)):
+            order[v] = k
+        return True
 
     def _join_cycle_reach(self, node_id: str) -> None:
         """Add node_id and the nodes resting on it through antecedents,

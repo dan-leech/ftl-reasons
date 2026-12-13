@@ -1027,6 +1027,61 @@ class TestFoundedSupport:
         assert net._unfounded_among(["y"]) is False
 
 
+def _cycle_cache_problems(net):
+    """What the kept cycle set and order get wrong against a fresh build:
+    a node on or after a cycle missing from the set, or an antecedent
+    edge between nodes outside it that the order does not respect."""
+    reach, order = net._cycle_reach_ids, net._acyclic_order
+    fresh = Network()
+    fresh.nodes = net.nodes
+    problems = sorted(fresh._cycle_reach() - reach)
+    for nid, node in net.nodes.items():
+        if nid in reach:
+            continue
+        for j in node.justifications:
+            for a in j.antecedents:
+                if a in net.nodes and a not in reach and order[a] >= order[nid]:
+                    problems.append((a, nid))
+    return problems
+
+
+class TestCycleSetKeptByEdits:
+    """The set of nodes on or after a cycle of antecedents and the order of
+    the others are kept by the edits that add antecedent references, so an
+    edit does not cost a pass over the whole network."""
+
+    def _chain(self):
+        """p0, p1 premises; a: (p0); b: (a); c: (b); q, a premise made after c."""
+        net = Network()
+        net.add_node("p0", "P0")
+        net.add_node("a", "A", justifications=[_sl(["p0"])])
+        net.add_node("b", "B", justifications=[_sl(["a"])])
+        net.add_node("c", "C", justifications=[_sl(["b"])])
+        net.add_node("q", "Q")
+        assert net._cycle_reach() == set()
+        return net
+
+    def test_reference_to_a_later_node_closing_no_cycle_keeps_the_set(self):
+        net = self._chain()
+        net.add_justification("a", _sl(["q"]))
+        assert net._cycle_reach_ids == set()
+        assert _cycle_cache_problems(net) == []
+        net.add_justification("q", _sl(["c"]))  # closes a -> b -> c -> q -> a
+        assert net._cycle_reach_ids == {"a", "b", "c", "q"}
+        assert _cycle_cache_problems(net) == []
+
+    def test_node_named_before_it_exists_takes_its_place_in_the_order(self):
+        net = self._chain()
+        net.add_justification("a", _sl(["later"]))
+        net.add_node("later", "L", justifications=[_sl(["q"])])
+        assert net._cycle_reach_ids == set()
+        assert _cycle_cache_problems(net) == []
+        net.add_node("closer", "X", justifications=[_sl(["c"])])
+        net.add_justification("later", _sl(["closer"]))
+        assert net._cycle_reach_ids == {"a", "b", "c", "closer", "later"}
+        assert _cycle_cache_problems(net) == []
+
+
 class TestChallengeReachesEarlierReferences:
 
     def test_node_naming_the_challenge_before_it_exists_is_evaluated(self):

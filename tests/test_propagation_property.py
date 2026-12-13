@@ -345,6 +345,26 @@ def components_marked(model, unsettled):
     return [c for c in comps if marked.intersection(c)]
 
 
+def cycle_cache_problems(net):
+    """Where the network keeps its set of nodes on or after a cycle of
+    antecedents and a topological order of the others: a node a fresh
+    build puts in the set missing from it, or an antecedent edge between
+    nodes outside it that the order does not respect."""
+    reach, order = net._cycle_reach_ids, net._acyclic_order
+    if reach is None:
+        return []
+    fresh = Network()
+    fresh.nodes = net.nodes
+    problems = sorted(fresh._cycle_reach() - reach)
+    for nid, node in net.nodes.items():
+        if nid in reach:
+            continue
+        for j in node.justifications:
+            problems += [(a, nid) for a in j.antecedents
+                         if a in net.nodes and a not in reach and order[a] >= order[nid]]
+    return problems
+
+
 def check_admissible(net, model):
     """With cycles there is no creation order; every value must be
     consistent, agreeing with the definition evaluated on the current
@@ -365,6 +385,9 @@ def check_admissible(net, model):
     unfounded = sorted(n for n, v in got.items() if v == "IN" and n not in model.founded(got))
     if unfounded:
         return f"IN without founded support: {unfounded}"
+    stale = cycle_cache_problems(net)
+    if stale:
+        return f"kept cycle set or order wrong: {stale}"
     for comp in components_marked(model, unsettled):
         variables = [n for n in comp if model.justs[n]]
         unmarked = [n for n in variables if n not in unsettled]
