@@ -1674,6 +1674,10 @@ class Network:
         waiting: dict[str, list[tuple[str, int]]] = {}
         missing: dict[tuple[str, int], int] = {}
         for v in sorted(closure):
+            if not nodes[v].justifications and self._is_founded_premise(nodes[v]):
+                founded.add(v)
+                queue.append(v)
+                continue
             for k, j in enumerate(nodes[v].justifications):
                 if not self._justification_valid(j):
                     continue
@@ -1693,6 +1697,12 @@ class Network:
                     queue.append(key[0])
         return not founded.issuperset(todo)
 
+    @staticmethod
+    def _is_founded_premise(node: Node) -> bool:
+        """A premise (no justifications) that is IN and not retracted."""
+        return (not node.justifications and node.truth_value == "IN"
+                and not node.metadata.get("_retracted"))
+
     # Bound on the nodes one _prove_founded search expands before it leaves
     # the answer to the exact least fixpoint; the search is a shortcut for
     # the common case, a proof found a few steps down, and the bound keeps a
@@ -1708,13 +1718,20 @@ class Network:
         False when one fails without the search having skipped a node on
         its own path (a definite failure), None when a failure rests on such
         a skip (a cycle the search does not settle) or the search expands
-        PROOF_SEARCH_BOUND nodes; the caller then decides exactly."""
+        PROOF_SEARCH_BOUND nodes; the caller then decides exactly. A premise
+        IN and not retracted is proved."""
         nodes = self.nodes
         status: dict[str, bool] = {}
         expanded = [0]
 
         def options(v: str) -> list[list[str]]:
             expanded[0] += 1
+            node = nodes[v]
+            if not node.justifications:
+                # A premise (the set reach may still hold one that was on a
+                # cycle before it became a premise): proved while IN and not
+                # retracted.
+                return [[]] if self._is_founded_premise(node) else []
             found = [[a for a in j.antecedents if a in reach]
                      for j in nodes[v].justifications if self._justification_valid(j)]
             found.sort(key=len)

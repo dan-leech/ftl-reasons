@@ -1000,6 +1000,32 @@ class TestFoundedSupport:
         assert sorted(trial.retract("ground")) == ["a", "b", "ground"]
         assert _values(net) == {"ground": "IN", "a": "IN", "b": "IN"}
 
+    def _premise_left_in_the_cycle_set(self):
+        """x: (x) is on a cycle; convert_to_premise leaves x in the set the
+        network keeps of the nodes on or after a cycle; y: (x) or (q)."""
+        net = Network()
+        net.add_node("x", "X", justifications=[_sl(["x"])])
+        net.add_node("q", "Q")
+        assert net._cycle_reach() == {"x"}
+        net.convert_to_premise("x")
+        net.add_node("y", "Y", justifications=[_sl(["x"])])
+        net.add_justification("y", _sl(["q"]))
+        net.remove_justification("y", 1)
+        assert _values(net) == {"x": "IN", "q": "IN", "y": "IN"}
+        assert "x" in net._cycle_reach()
+        return net
+
+    def test_premise_in_the_cycle_set_is_proved(self):
+        net = self._premise_left_in_the_cycle_set()
+        assert net._prove_founded(["y"], net._cycle_reach()) is True
+        assert net._unfounded_among(["y"]) is False
+
+    def test_premise_in_the_cycle_set_is_founded_by_the_exact_fallback(self):
+        net = self._premise_left_in_the_cycle_set()
+        net.PROOF_SEARCH_BOUND = 0  # the search gives up; the fixpoint decides
+        assert net._prove_founded(["y"], net._cycle_reach()) is None
+        assert net._unfounded_among(["y"]) is False
+
 
 class TestChallengeReachesEarlierReferences:
 
