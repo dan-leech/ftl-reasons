@@ -103,6 +103,16 @@ def _timestamp(value):
     return value.isoformat(timespec="seconds") if value else ""
 
 
+# SET clauses that set and clear the retraction mark with the retraction
+# time, as Network._mark_retracted and _clear_retraction do: export and
+# import read a retraction from the two together, so a mark without a time
+# would not survive a round trip. A time already set is kept.
+_MARK_RETRACTED = ("metadata = COALESCE(metadata, '{}'::jsonb) || '{\"_retracted\": true}'::jsonb, "
+                   "retracted_at = COALESCE(retracted_at, now())")
+_CLEAR_RETRACTION = ("metadata = COALESCE(metadata, '{}'::jsonb) - '_retracted', "
+                     "retracted_at = NULL")
+
+
 class _Dependents(set):
     """A node's dependents, read from the store when first used (only the
     nodes whose change is propagated need them); iterating them asks the
@@ -2699,10 +2709,12 @@ class PgApi:
 
         with self._locked() as cur:
             for nid, ndata in data.get("nodes", {}).items():
-                # Restore exact timestamps AFTER truth-value fixup
+                # Restore exact timestamps AFTER truth-value fixup; the
+                # retraction time was restored with the mark
+                # (_restore_retraction)
                 ts_updates = []
                 ts_params = []
-                for ts_col in ("updated_at", "reviewed_at", "verified_at", "retracted_at"):
+                for ts_col in ("updated_at", "reviewed_at", "verified_at"):
                     ts_val = ndata.get(ts_col, "")
                     if ts_val:
                         ts_updates.append(f"{ts_col} = %s")
@@ -2842,10 +2854,9 @@ class PgApi:
             with self._locked() as cur:
                 for nid in retract_after:
                     cur.execute(
-                        "UPDATE rms_nodes SET truth_value = 'OUT', "
-                        "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                        "WHERE id = %s AND domain_id = %s",
-                        (json.dumps({"_retracted": True}), nid, pid),
+                        "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                        + " WHERE id = %s AND domain_id = %s",
+                        (nid, pid),
                     )
                     self._log(cur, "retract", nid, "OUT")
                     retracted += 1
@@ -2976,10 +2987,9 @@ class PgApi:
                     retract_after.append(node_id)
                 elif claim["is_out"]:
                     cur.execute(
-                        "UPDATE rms_nodes SET truth_value = 'OUT', "
-                        "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                        "WHERE id = %s AND domain_id = %s",
-                        (json.dumps({"_retracted": True}), node_id, pid),
+                        "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                        + " WHERE id = %s AND domain_id = %s",
+                        (node_id, pid),
                     )
 
         self.conn.commit()
@@ -2990,10 +3000,9 @@ class PgApi:
             with self._locked() as cur:
                 for nid in retract_after:
                     cur.execute(
-                        "UPDATE rms_nodes SET truth_value = 'OUT', "
-                        "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                        "WHERE id = %s AND domain_id = %s",
-                        (json.dumps({"_retracted": True}), nid, pid),
+                        "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                        + " WHERE id = %s AND domain_id = %s",
+                        (nid, pid),
                     )
                     self._log(cur, "retract", nid, "OUT")
                     retracted += 1
@@ -3191,9 +3200,10 @@ class PgApi:
                         if not old_meta.get("_retracted"):
                             new_meta["_retracted"] = True
                             changed = True
+                        # marked: the retraction time with the mark
                         cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'OUT', "
-                            "metadata = %s, retracted_at = COALESCE(retracted_at, now()) "
+                            "UPDATE rms_nodes SET truth_value = 'OUT', metadata = %s, "
+                            "retracted_at = COALESCE(retracted_at, now()) "
                             "WHERE id = %s AND domain_id = %s",
                             (json.dumps(new_meta), node_id, pid),
                         )
@@ -3204,6 +3214,7 @@ class PgApi:
                         if old_tv == "OUT":
                             assert_after.append(node_id)
                             changed = True
+                        # not retracted: no retraction time either
                         cur.execute(
                             "UPDATE rms_nodes SET metadata = %s, retracted_at = NULL "
                             "WHERE id = %s AND domain_id = %s",
@@ -3238,10 +3249,9 @@ class PgApi:
                         retract_after.append(node_id)
                     elif is_out:
                         cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'OUT', "
-                            "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), node_id, pid),
+                            "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                            + " WHERE id = %s AND domain_id = %s",
+                            (node_id, pid),
                         )
 
         self.conn.commit()
@@ -3264,19 +3274,17 @@ class PgApi:
                         meta = json.loads(meta)
                     if tv == "IN":
                         cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'OUT', "
-                            "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), node_id, pid),
+                            "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                            + " WHERE id = %s AND domain_id = %s",
+                            (node_id, pid),
                         )
                         self._log(cur, "retract", node_id, "OUT")
                         beliefs_removed += 1
                     elif not meta.get("_retracted"):
                         cur.execute(
-                            "UPDATE rms_nodes SET metadata = metadata || %s, "
-                            "retracted_at = COALESCE(retracted_at, now()) "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), node_id, pid),
+                            "UPDATE rms_nodes SET " + _MARK_RETRACTED
+                            + " WHERE id = %s AND domain_id = %s",
+                            (node_id, pid),
                         )
                         beliefs_removed += 1
             self.conn.commit()
@@ -3285,9 +3293,8 @@ class PgApi:
             with self._locked() as cur:
                 for node_id in assert_after:
                     cur.execute(
-                        "UPDATE rms_nodes SET metadata = metadata - '_retracted', "
-                        "retracted_at = NULL "
-                        "WHERE id = %s AND domain_id = %s",
+                        "UPDATE rms_nodes SET " + _CLEAR_RETRACTION
+                        + " WHERE id = %s AND domain_id = %s",
                         (node_id, pid),
                     )
             self.conn.commit()
@@ -3306,18 +3313,16 @@ class PgApi:
                     row = cur.fetchone()
                     if row and row[0] != "OUT":
                         cur.execute(
-                            "UPDATE rms_nodes SET truth_value = 'OUT', "
-                            "metadata = metadata || %s, retracted_at = COALESCE(retracted_at, now()) "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), node_id, pid),
+                            "UPDATE rms_nodes SET truth_value = 'OUT', " + _MARK_RETRACTED
+                            + " WHERE id = %s AND domain_id = %s",
+                            (node_id, pid),
                         )
                         self._log(cur, "retract", node_id, "OUT")
                     else:
                         cur.execute(
-                            "UPDATE rms_nodes SET metadata = metadata || %s, "
-                            "retracted_at = COALESCE(retracted_at, now()) "
-                            "WHERE id = %s AND domain_id = %s",
-                            (json.dumps({"_retracted": True}), node_id, pid),
+                            "UPDATE rms_nodes SET " + _MARK_RETRACTED
+                            + " WHERE id = %s AND domain_id = %s",
+                            (node_id, pid),
                         )
                     beliefs_retracted += 1
             self.conn.commit()

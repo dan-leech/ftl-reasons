@@ -1568,6 +1568,74 @@ class TestNewNodeLabelsWhatNamedIt:
         assert [r["truth_value"] for r in results] == ["IN", "IN"]
 
 
+class TestRetractionMarkKeepsItsTime:
+    """The retraction mark and the retraction time are set and cleared
+    together, as Network._mark_retracted and _clear_retraction do; export
+    and import read a retraction from the two."""
+
+    @staticmethod
+    def _marks(pg_api):
+        """{id: (marked, has a retraction time)} for every node."""
+        with pg_api.conn.cursor() as cur:
+            cur.execute("SELECT id, metadata ? '_retracted', retracted_at IS NOT NULL "
+                        "FROM rms_nodes WHERE domain_id = %s", (pg_api.domain_id,))
+            marks = {nid: (marked, timed) for nid, marked, timed in cur.fetchall()}
+        pg_api.conn.commit()
+        return marks
+
+    @staticmethod
+    def _claim(claim_id, is_out=False, antecedents=None):
+        raw = [] if antecedents is None else [
+            {"type": "SL", "antecedents": antecedents, "outlist": [], "label": None}]
+        return {"id": claim_id, "text": claim_id, "is_out": is_out, "source": "",
+                "source_hash": "", "date": "", "metadata": {}, "raw_justifications": raw}
+
+    def test_import_beliefs_retracts_a_stale_claim_with_a_time(self, pg_api):
+        pg_api.import_beliefs(
+            "## Claims\n\n### p [IN] OBSERVATION\nP\n\n"
+            "### d [STALE] DERIVED\nD\n- Depends on: p\n")
+        assert self._marks(pg_api) == {"p": (False, False), "d": (True, True)}
+
+    def test_import_agent_marks_out_claims_with_a_time(self, pg_api):
+        pg_api.import_agent("ag", [
+            self._claim("p"),
+            self._claim("d", is_out=True, antecedents=["p"]),
+            self._claim("q", is_out=True),
+        ], [])
+        marks = self._marks(pg_api)
+        assert marks["ag:d"] == (True, True)
+        assert marks["ag:q"] == (True, True)
+        assert marks["ag:p"] == (False, False)
+
+    def test_sync_agent_sets_and_clears_the_time_with_the_mark(self, pg_api):
+        claims = lambda out: [self._claim("p"),  # noqa: E731
+                              self._claim("d", is_out=out, antecedents=["p"])]
+        pg_api.sync_agent("ag", claims(False), [])
+        assert self._marks(pg_api)["ag:d"] == (False, False)
+        pg_api.sync_agent("ag", claims(True), [])
+        assert self._marks(pg_api)["ag:d"] == (True, True)
+        pg_api.sync_agent("ag", claims(False), [])
+        assert self._marks(pg_api)["ag:d"] == (False, False)
+        assert pg_api.show_node("ag:d")["truth_value"] == "IN"
+        pg_api.sync_agent("ag", [self._claim("p")], [])  # d removed remotely
+        assert self._marks(pg_api)["ag:d"] == (True, True)
+
+    def test_import_json_keeps_the_time_with_the_mark(self, pg_api):
+        """q, an export of an earlier version: retracted with no time; d,
+        OUT by its justification, not retracted, with a time the export
+        carries: it is imported without one."""
+        pg_api.import_json({"nodes": {
+            "p": {"text": "P"},
+            "q": {"text": "Q", "truth_value": "OUT", "retracted": True},
+            "d": {"text": "D", "truth_value": "OUT", "retracted": False,
+                  "retracted_at": "2026-01-02T03:04:05+00:00",
+                  "justifications": [{"type": "SL", "antecedents": ["p"], "outlist": ["e"]}]},
+            "e": {"text": "E"},
+        }, "nogoods": []})
+        assert self._marks(pg_api) == {
+            "p": (False, False), "q": (True, True), "d": (False, False), "e": (False, False)}
+
+
 class TestRetractedNodeUnderJustificationEdits:
     """A retracted node is OUT until a new reason or an assert ends the
     retraction; editing its justifications never leaves it IN and marked."""
