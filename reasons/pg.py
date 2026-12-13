@@ -1153,7 +1153,24 @@ class PgApi:
         return self._format_results(matched, neighbors, format)
 
     def hash_sources(self, force=False, repos=None):
-        """Backfill source hashes for nodes with source paths but no stored hash."""
+        """Store the hash of each node's source file.
+
+        Hashes the nodes that have a source and no stored hash, or with
+        force every node that has a source, replacing its hash. A source is
+        resolved to a file by check_stale.resolve_source_path, with the
+        node's agent (metadata "agent") and the repositories given, else
+        those stored for the domain; a node whose source resolves to no
+        file is skipped. The hashes are written under the domain's lock
+        and committed.
+
+        Args:
+            force: hash also the nodes that have a hash.
+            repos: repository name -> path, used instead of the stored
+                repositories.
+
+        Returns: {"hashed": [{"node_id", "source", "hash", "was_empty"}, ...]
+        in order of id (was_empty: the node had no hash), "count": int}
+        """
         from pathlib import Path
         from .check_stale import hash_file, resolve_source_path
 
@@ -1210,7 +1227,31 @@ class PgApi:
         return {"hashed": results, "count": len(results)}
 
     def check_stale(self, repos=None, upgrade_hashes=False, git_aware=False):
-        """Check all IN nodes for source file staleness."""
+        """Compare the stored source hash of nodes with their source files.
+
+        Checks the nodes that are IN and have both a source and a source
+        hash, the source resolved as in hash_sources. A node is stale with
+        reason "source_deleted" where its source resolves to no file,
+        "truncated_hash" where the stored hash is a 16-character prefix of
+        the file's hash, and "content_changed" where the hashes differ
+        otherwise. With upgrade_hashes a truncated hash is replaced by the
+        file's hash instead, written under the domain's lock and committed,
+        and counted as upgraded, not stale. Lines pinned with pin-lines are
+        not read: a pinned node is checked against the whole file.
+
+        Args:
+            repos: repository name -> path, used instead of the stored
+                repositories.
+            upgrade_hashes: replace a truncated hash the file's hash
+                extends.
+            git_aware: accepted as api.check_stale accepts it, and not
+                used: every node checked is hashed.
+
+        Returns: {"stale": [{"node_id", "old_hash", "new_hash", "source",
+        "source_path", "reason"}, ...] in order of id (new_hash and
+        source_path None for "source_deleted"), "checked": int (the nodes
+        checked), "stale_count": int, "upgraded": int, "sha_bumped": 0}
+        """
         from pathlib import Path
         from .check_stale import hash_file, resolve_source_path
 
@@ -1489,7 +1530,26 @@ class PgApi:
         return None
 
     def list_negative(self, visible_to=None, model="claude", skip_llm=False):
-        """Find IN beliefs describing problems/defects/risks."""
+        """Find IN nodes whose text describes a problem, defect or risk.
+
+        The IN nodes the reader may see are filtered by the keywords of
+        api.NEGATIVE_TERMS. Unless skip_llm, the candidates are then sent
+        to a language model (llm.invoke_model) in batches of
+        api.NEGATIVE_BATCH_SIZE, with progress printed to stderr, and the
+        ids it returns as negative are kept. With skip_llm no model is
+        called and every candidate is returned.
+
+        Args:
+            visible_to: the reader's access tags; a node it may not see is
+                left out. None: every node.
+            model: the model invoke_model is asked to use.
+            skip_llm: return the keyword candidates without calling a
+                model.
+
+        Returns: {"negative": [{"id", "text"}, ...] in order of id, "count":
+        int, "candidates": int (the keyword matches), "total": int (the IN
+        nodes the reader may see)}
+        """
         import sys
         from .api import NEGATIVE_TERMS, NEGATIVE_CLASSIFY_PROMPT, NEGATIVE_BATCH_SIZE
 
@@ -2757,7 +2817,28 @@ class PgApi:
         net.write()
 
     def import_beliefs(self, beliefs_text, nogoods_text=None):
-        """Import beliefs from markdown text."""
+        """Import claims from beliefs markdown and nogoods from nogoods
+        markdown.
+
+        The frontmatter's schema_version, project_name and created_at are
+        stored as the domain's metadata. Each claim whose id is not a node
+        yet is added, in dependency order: its "Depends on" and "Unless"
+        ids that are claims of the text make one SL justification
+        (antecedents and outlist), and a claim with neither is a premise;
+        a claim whose id exists is skipped. The network is then labelled
+        again (propagate); each added claim with status STALE or OUT is
+        retracted, OUT with the retraction mark and time, and the network
+        labelled again. With nogoods_text, each nogood that names at least
+        two nodes of the domain is recorded under its id, naming those
+        nodes, unless that id is recorded; recording it retracts nothing.
+
+        Args:
+            beliefs_text: beliefs.md text.
+            nogoods_text: nogoods.md text, or None.
+
+        Returns: {"claims_imported": int, "claims_skipped": int,
+        "claims_retracted": int, "nogoods_imported": int}
+        """
         from .import_beliefs import parse_beliefs, parse_nogoods, strip_frontmatter
 
         beliefs_text, frontmatter = strip_frontmatter(beliefs_text)
@@ -2897,9 +2978,33 @@ class PgApi:
         }
 
     def import_agent(self, agent_name, claims, nogoods, source_path=""):
-        """Import another agent's beliefs with namespacing.
+        """Import another agent's claims and nogoods under its namespace.
 
-        Takes pre-normalized claim dicts from import_agent._normalize_*.
+        Ensures the premise agent_name:active, and creates
+        agent_name:inactive, IN while agent_name:active is OUT. Each claim
+        becomes the node agent_name:<id>, added in dependency order unless
+        it exists: its justifications name prefixed ids and have
+        agent_name:inactive in their outlist, and a claim with none gets
+        the justification (unless agent_name:inactive). A claim the agent
+        holds OUT is retracted, OUT with the retraction mark and time: one
+        with justifications as it is added, one without after the network
+        is labelled again (propagate), which is then repeated. Each nogood
+        whose prefixed nodes include at least two nodes of the domain is
+        recorded as agent_name:<id> naming those nodes, unless that id is
+        recorded.
+
+        Args:
+            agent_name: the namespace, and the prefix of every id.
+            claims: claim dicts made by import_agent._normalize_markdown or
+                _normalize_json.
+            nogoods: nogood dicts ({"id", "nodes", "discovered",
+                "resolution"}) made by import_agent._normalize_nogoods_*.
+            source_path: stored as imported_from in each claim's metadata.
+
+        Returns: {"agent", "prefix", "active_node", "created_premise" (False
+        where agent_name:inactive existed), "claims_imported",
+        "claims_skipped", "claims_retracted", "claims_propagated": 0,
+        "nogoods_imported"}
         """
         from .import_agent import _topo_sort_claims
 
@@ -3025,9 +3130,34 @@ class PgApi:
         }
 
     def sync_agent(self, agent_name, claims, nogoods, source_path=""):
-        """Sync another agent's beliefs (remote wins).
+        """Bring the agent's namespace to its claims and nogoods; the agent
+        wins.
 
-        Takes pre-normalized claim dicts from import_agent._normalize_*.
+        A claim whose node does not exist is added as import_agent adds
+        it. A claim whose node exists takes the agent's text, and its
+        source, source_url, source_hash and date where the claim has them,
+        its metadata keys except those starting with "_", and its
+        justifications where they differ. A claim the agent holds OUT is
+        retracted, OUT with the retraction mark and time (one without
+        justifications after the network is labelled again); one it holds
+        IN has its retraction mark and time cleared. A node of the
+        namespace the agent no longer has is retracted, OUT if it was IN.
+        The network is labelled again (propagate) after these changes and
+        after the late retractions. Nogoods are recorded as import_agent
+        records them.
+
+        Args:
+            agent_name: the namespace, and the prefix of every id.
+            claims: claim dicts made by import_agent._normalize_markdown or
+                _normalize_json.
+            nogoods: nogood dicts ({"id", "nodes", "discovered",
+                "resolution"}) made by import_agent._normalize_nogoods_*.
+            source_path: stored as imported_from in each claim's metadata.
+
+        Returns: {"agent", "prefix", "active_node", "created_premise" (False
+        where agent_name:inactive existed), "beliefs_added",
+        "beliefs_updated", "beliefs_removed", "beliefs_retracted",
+        "beliefs_unchanged", "beliefs_propagated": 0, "nogoods_imported"}
         """
         from .import_agent import _topo_sort_claims
 

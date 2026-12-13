@@ -412,10 +412,15 @@ class Network:
                     queue.append(dep_id)
 
     def trace_access_tags(self, node_id: str) -> list[str]:
-        """Return the union of all access_tags in the dependency subgraph.
+        """Return the access_tags of the node and of every node it rests on
+        through antecedents, transitively, as one sorted list.
 
-        Traces backward through all justification chains, collecting
-        access_tags from every node visited (not just premises).
+        Walks back through the antecedents of every justification, valid
+        or not, collecting the access_tags of each node visited, premises
+        and derived nodes alike; outlist nodes are not followed, and an id
+        that names no node is skipped.
+
+        Raises KeyError if node_id is not in the network.
         """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")

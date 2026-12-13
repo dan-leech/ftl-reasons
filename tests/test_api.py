@@ -268,7 +268,9 @@ class TestExportNetwork:
 
 
 class TestEndToEnd:
-    """Full workflow through the API — same scenarios as test_network.py."""
+    """A retract and an assert of a premise carried down a chain (a; b: (a);
+    c: (b)) through the API with the SQLite store; the propagation cases
+    themselves are tested on the network in test_network.py."""
 
     def test_retract_and_restore_chain(self, db_path):
         api.add_node("a", "Premise A", db_path=db_path)
