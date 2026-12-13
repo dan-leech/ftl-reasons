@@ -367,3 +367,69 @@ class TestImportLeavesNodesItSkips:
         assert after == before
         c = api.show_node("c", db_path=db)
         assert (c["reviewed_at"], c["verified_at"]) == (self.T, self.T)
+
+
+class TestImportLeavesTheLabelsOfNodesItSkips:
+    """A node the store already holds is skipped: it keeps its value and its
+    retraction, whatever the export records for it."""
+
+    @staticmethod
+    def _even_cycle(db, first, second):
+        """x; a: (x unless b); b: (x unless a). The node added first is IN."""
+        api.add_node("x", "X", db_path=db)
+        api.add_node(first, first, sl="x", unless=second, db_path=db)
+        api.add_node(second, second, sl="x", unless=first, db_path=db)
+
+    @staticmethod
+    def _import(src, dst, tmp_path):
+        json_file = tmp_path / "export.json"
+        json_file.write_text(json.dumps(api.export_network(db_path=src)))
+        return api.import_json(str(json_file), db_path=dst)
+
+    @staticmethod
+    def _state(db):
+        from reasons.storage import Storage
+        store = Storage(db)
+        net = store.load()
+        store.close()
+        return {n: (x.truth_value, bool(x.metadata.get("_retracted")), x.retracted_at)
+                for n, x in net.nodes.items()}
+
+    def test_even_cycle_the_store_holds_keeps_its_choice(self, tmp_path):
+        """The store holds a IN and b OUT; the export holds the other
+        choice, b IN and a OUT, and a node c the store lacks."""
+        src = str(tmp_path / "src.db")
+        dst = str(tmp_path / "dst.db")
+        self._even_cycle(src, "b", "a")
+        api.add_node("c", "C", sl="x", db_path=src)
+        self._even_cycle(dst, "a", "b")
+        before = self._state(dst)
+        assert (before["a"][0], before["b"][0]) == ("IN", "OUT")
+        assert self._state(src)["a"][0] == "OUT"
+
+        result = self._import(src, dst, tmp_path)
+
+        assert result["nodes_imported"] == 1
+        after = self._state(dst)
+        assert {n: after[n] for n in before} == before
+        assert after["c"][0] == "IN"
+
+    def test_retraction_is_neither_taken_nor_dropped_on_a_skipped_node(self, tmp_path):
+        """The export records a retracted (so b IN) and p IN; the store holds
+        a IN and not retracted (so b OUT), and p retracted."""
+        src = str(tmp_path / "src.db")
+        dst = str(tmp_path / "dst.db")
+        for db in (src, dst):
+            self._even_cycle(db, "a", "b")
+            api.add_node("p", "P", db_path=db)
+        api.retract_node("a", db_path=src)
+        api.retract_node("p", db_path=dst)
+        exported = self._state(src)
+        assert exported["a"][:2] == ("OUT", True) and exported["b"][0] == "IN"
+        before = self._state(dst)
+        assert before["a"][:2] == ("IN", False) and before["p"][:2] == ("OUT", True)
+
+        result = self._import(src, dst, tmp_path)
+
+        assert result["nodes_imported"] == 0
+        assert self._state(dst) == before
