@@ -9,8 +9,11 @@ cyclic networks every value must be consistent, a fixed point of the
 definition, and founded, every IN node held by a chain of valid
 justifications down to IN premises (that file's check_admissible), except
 nodes marked unsettled, which must be OUT and have no consistent founded
-labelling. In acyclic networks of the first families the values are also
-compared with the in-memory network fed the same operations.
+labelling. Where no cycle passes through an outlist that labelling is the
+only admissible one, and the values are also compared with the in-memory
+network fed the same operations. The family of cycles through
+antecedents that lose their ground (generate with loops) also compares
+the values a sequence leaves with the final network built from scratch.
 
 The wider families add supersession, challenge and defence, nogoods, CP
 justifications, conversion to a premise and export and import, through
@@ -38,8 +41,8 @@ from reasons import Justification, Node
 from reasons.network import Network
 from tests.conftest import skip_no_pg
 from tests.test_propagation_property import (
-    N_OPS, Model, WideModel, actual, apply, check_admissible, generate,
-    wide_apply, wide_generate,
+    N_OPS, Model, WideModel, actual, apply, check_admissible, generate, lost_ground,
+    scratch_labelling, wide_apply, wide_generate,
 )
 
 pytestmark = [pytest.mark.pg, skip_no_pg]
@@ -177,12 +180,23 @@ def what_if_leaves_values(api, nid):
 
 
 def check(api, net, model, cyclic):
+    """The first problem with the values the domain holds, or None. In a
+    cyclic network they must be admissible (check_admissible); where no
+    cycle passes through an outlist that is the only admissible labelling,
+    so the in-memory network fed the same operations must hold the same
+    values. In an acyclic network they must equal the definition evaluated
+    in creation order, and so must the in-memory values."""
     snapshot = Snapshot(api)
-    if cyclic:
-        return check_admissible(snapshot, model)
     got = actual(snapshot)
-    expected = model.truth_acyclic()
     memory = actual(net)
+    if cyclic:
+        problem = check_admissible(snapshot, model)
+        if problem or got == memory or model.negative_cycle():
+            return problem
+        return "the one admissible labelling differs (postgresql/in-memory): " + ", ".join(
+            f"{nid}={got.get(nid)}/{memory.get(nid)}" for nid in sorted(model.order)
+            if got.get(nid) != memory.get(nid))
+    expected = model.truth_acyclic()
     wrong = {nid: (got.get(nid), want, memory.get(nid))
              for nid, want in expected.items()
              if got.get(nid) != want or memory.get(nid) != want}
@@ -192,8 +206,11 @@ def check(api, net, model, cyclic):
     return None
 
 
-def first_divergence(conn, ops, cyclic):
-    """Replay ops on a fresh domain; (step, message) of the first failed check."""
+def replay(conn, ops, cyclic):
+    """Replay ops on a fresh domain and on the in-memory network. Returns
+    the (step, message) of the first failed check, or None, with the
+    values the domain holds at the end (None after a failed check) and the
+    model."""
     net, model = Network(), Model()
     with fresh_domain(conn) as api:
         for step, op in enumerate(ops):
@@ -207,8 +224,8 @@ def first_divergence(conn, ops, cyclic):
             apply_pg(api, model, op)
             problem = check(api, net, model, cyclic)
             if problem:
-                return step, problem
-    return None
+                return (step, problem), None, model
+        return None, pg_values(api), model
 
 
 def fail_with(seed, step, problem, ops):
@@ -218,27 +235,60 @@ def fail_with(seed, step, problem, ops):
 
 
 def run_family(conn, **kinds):
+    """Replay the family's sequences, failing at the first failed check;
+    yields (seed, ops, the values left, model) for each sequence."""
     for seed in range(N_SEEDS):
         ops = generate(random.Random(seed), N_OPS, **kinds)
-        found = first_divergence(conn, ops, kinds.get("cyclic", False))
+        found, values, model = replay(conn, ops, kinds.get("cyclic", False))
         if found:
             fail_with(seed, *found, ops)
+        yield seed, ops, values, model
 
 
 def test_every_value_follows_the_definition_after_every_step(pg_conn):
-    run_family(pg_conn)
+    for _ in run_family(pg_conn):
+        pass
 
 
 def test_retract_and_assert_of_derived_nodes_follow_the_definition(pg_conn):
-    run_family(pg_conn, assert_derived=True, retract_derived=True)
+    for _ in run_family(pg_conn, assert_derived=True, retract_derived=True):
+        pass
 
 
 def test_cyclic_networks_stay_admissible_after_every_step(pg_conn):
-    run_family(pg_conn, cyclic=True)
+    for _ in run_family(pg_conn, cyclic=True):
+        pass
 
 
 def test_cyclic_networks_with_derived_retract_and_assert_stay_admissible(pg_conn):
-    run_family(pg_conn, cyclic=True, assert_derived=True, retract_derived=True)
+    for _ in run_family(pg_conn, cyclic=True, assert_derived=True, retract_derived=True):
+        pass
+
+
+def test_cycles_through_antecedents_lose_their_ground_after_every_step(pg_conn):
+    """The in-memory family of the same name (generate with loops): cycles
+    through antecedents resting on premises outside them, and retractions
+    of those premises and of the cycle's nodes; after every step each IN
+    node is founded. The family must produce a cycle that lost its ground,
+    counted on the final stores."""
+    count = sum(lost_ground(model, values) for _, _, values, model in run_family(
+        pg_conn, cyclic=True, loops=True, assert_derived=True, retract_derived=True))
+    assert count > N_SEEDS // 10, count
+
+
+def test_labelling_does_not_depend_on_the_history_of_operations(pg_conn):
+    """As the in-memory test of the same name: without an outlist reference
+    on a cycle the values a sequence leaves in the domain equal those of
+    the final network built from scratch in memory. Seeds whose final
+    network has an outlist reference on a cycle are skipped and counted."""
+    compared = 0
+    for seed, ops, values, model in run_family(
+            pg_conn, cyclic=True, loops=True, assert_derived=True, retract_derived=True):
+        if model.negative_cycle():
+            continue
+        compared += 1
+        assert values == scratch_labelling(model), f"seed {seed}: {ops}"
+    assert compared > N_SEEDS // 2, compared
 
 
 # --- the wider operations ----------------------------------------------------

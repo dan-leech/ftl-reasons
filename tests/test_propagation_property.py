@@ -487,27 +487,32 @@ def antecedent_cycle(model):
     return on_cycle
 
 
+def lost_ground(model, values):
+    """Whether an OUT node on a cycle of antecedent references, not
+    retracted, would be held IN by the cycle's values alone: a cycle that
+    lost its ground."""
+    cycle = antecedent_cycle(model)
+    return any(
+        values[n] == "OUT" and n not in model.retracted and
+        model.value(n, {**values, **{c: "IN" for c in cycle}}) == "IN"
+        for n in cycle)
+
+
 def test_cycles_through_antecedents_lose_their_ground_after_every_step():
     """Cycles through antecedents that rest on premises outside them, and
     retractions of those premises and of the cycle's own nodes: after every
     step each IN node is founded, so a cycle whose ground is taken away is
     OUT, and comes back IN when it is restored. The family must actually
     produce such a cycle losing its ground: counted on the final networks."""
-    lost_ground = 0
+    lost = 0
     for seed in SEEDS:
         ops = generate(random.Random(seed), N_OPS, cyclic=True, loops=True,
                        assert_derived=True, retract_derived=True)
         if first_divergence(ops, check_admissible):
             pytest.fail(report(seed, ops, check_admissible))
         net, model = build(ops)
-        cycle = antecedent_cycle(model)
-        got = actual(net)
-        # an OUT node on a cycle whose values alone would hold it IN
-        lost_ground += any(
-            got[n] == "OUT" and n not in model.retracted and
-            model.value(n, {**got, **{c: "IN" for c in cycle}}) == "IN"
-            for n in cycle)
-    assert lost_ground > N_SEEDS // 10, lost_ground
+        lost += lost_ground(model, actual(net))
+    assert lost > N_SEEDS // 10, lost
 
 
 def scratch_labelling(model):
