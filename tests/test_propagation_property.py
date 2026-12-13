@@ -27,14 +27,17 @@ REASONS_PROPERTY_SEEDS=10000 for a long run.
 """
 
 import copy
+import datetime
 import itertools
 import json
 import os
+import pickle
 import random
+from unittest.mock import patch
 
 import pytest
 
-from reasons import Justification, api
+from reasons import Justification, api, network
 from reasons.network import Network
 from reasons.storage import Storage
 
@@ -247,12 +250,38 @@ def apply(net, model, op):
     elif kind == "what_if":
         if not model.has(nid):
             return False
-        before = {i: n.truth_value for i, n in net.nodes.items()}
-        trial = copy.deepcopy(net)
-        trial.retract(nid)
-        after = {i: n.truth_value for i, n in net.nodes.items()}
-        assert before == after, "what-if changed the network it was asked about"
+        problem = copy_problem(net, nid)
+        assert problem is None, problem
     return True
+
+
+class FixedClock(datetime.datetime):
+    """A datetime whose now() is always one instant."""
+
+    @classmethod
+    def now(cls, tz=None):
+        instant = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+
+def copy_problem(net, nid):
+    """Where the copy a what-if works on (Network.copy) is not what
+    copy.deepcopy gives, before and after a retraction on each, or the
+    retraction on the copy changed the network: the pickles, which keep
+    every value, the engine's kept state and any object reached twice.
+    Both retractions read one fixed clock, so that the times they write
+    agree."""
+    held = pickle.dumps(net)
+    trial, deep = net.copy(), copy.deepcopy(net)
+    if pickle.dumps(trial) != pickle.dumps(deep):
+        return "the copy differs from copy.deepcopy"
+    with patch.object(network, "datetime", FixedClock):
+        changed = trial.retract(nid)
+        if changed != deep.retract(nid) or pickle.dumps(trial) != pickle.dumps(deep):
+            return "a retraction on the copy differs from one on copy.deepcopy"
+    if pickle.dumps(net) != held:
+        return "what-if changed the network it was asked about"
+    return None
 
 
 def actual(net):
@@ -943,9 +972,8 @@ def wide_apply(state, model, op):
     if kind == "what_if":
         if not model.has(op[1]):
             return False, None
-        before = actual(net)
-        copy.deepcopy(net).retract(op[1])
-        assert actual(net) == before, "what-if changed the network"
+        problem = copy_problem(net, op[1])
+        assert problem is None, problem
         return True, None
     raise ValueError(kind)
 
