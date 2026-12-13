@@ -302,13 +302,55 @@ def unsettled_nodes(net):
     return sorted(n for n, x in net.nodes.items() if x.metadata.get("_unsettled"))
 
 
+def components_marked(model, unsettled):
+    """The strongly connected components of the whole reference graph
+    (a node to the nodes naming it, as antecedent or in an outlist; a
+    retracted node is fixed OUT and joins none) that hold a node marked
+    unsettled."""
+    live = [n for n in model.order if n not in model.retracted]
+    succ = {n: set() for n in live}
+    for nid in live:
+        for ants, outs in model.justs[nid]:
+            for r in (*ants, *outs):
+                if r in succ:
+                    succ[r].add(nid)
+    index, low, on_stack, stack, comps = {}, {}, set(), [], []
+
+    def strong(v):
+        index[v] = low[v] = len(index)
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(succ[v]):
+            if w not in index:
+                strong(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                comp.append(w)
+                if w == v:
+                    break
+            comps.append(sorted(comp))
+
+    for v in live:
+        if v not in index:
+            strong(v)
+    marked = set(unsettled)
+    return [c for c in comps if marked.intersection(c)]
+
+
 def check_admissible(net, model):
     """With cycles there is no creation order; every value must be
     consistent, agreeing with the definition evaluated on the current
     values (a fixed point), and founded (model.founded holds every IN
-    node), except at nodes the network marks unsettled, which must be OUT
-    and have no consistent founded labelling given the values of all other
-    nodes."""
+    node), except at nodes the network marks unsettled. Those must be OUT,
+    and the strongly connected component of the whole reference graph that
+    holds one must be marked throughout and have no consistent founded
+    labelling given the values outside it."""
     got = actual(net)
     unsettled = unsettled_nodes(net)
     wrong = [nid for nid in model.order
@@ -321,14 +363,20 @@ def check_admissible(net, model):
     unfounded = sorted(n for n, v in got.items() if v == "IN" and n not in model.founded(got))
     if unfounded:
         return f"IN without founded support: {unfounded}"
-    if unsettled and len(unsettled) <= UNSETTLED_CHECK_LIMIT:
+    for comp in components_marked(model, unsettled):
+        variables = [n for n in comp if model.justs[n]]
+        unmarked = [n for n in variables if n not in unsettled]
+        if unmarked:
+            return f"component {comp} marked unsettled in part, not at {unmarked}"
+        if len(variables) > UNSETTLED_CHECK_LIMIT:
+            continue
         trial = dict(got)
-        for labels in itertools.product(("IN", "OUT"), repeat=len(unsettled)):
-            trial.update(zip(unsettled, labels))
-            if all(model.value(n, trial) == trial[n] for n in unsettled):
+        for labels in itertools.product(("IN", "OUT"), repeat=len(variables)):
+            trial.update(zip(variables, labels))
+            if all(model.value(n, trial) == trial[n] for n in variables):
                 founded = model.founded(trial)
-                if all(trial[n] == "OUT" or n in founded for n in unsettled):
-                    return (f"marked unsettled {unsettled} but {dict(zip(unsettled, labels))} "
+                if all(trial[n] == "OUT" or n in founded for n in variables):
+                    return (f"marked unsettled {comp} but {dict(zip(variables, labels))} "
                             f"is consistent and founded")
     return None
 
