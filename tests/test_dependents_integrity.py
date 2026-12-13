@@ -373,3 +373,22 @@ class TestEdgeCases:
         assert "unless-old" in net.nodes["new"].dependents
         assert "unless-old" not in net.nodes["old"].dependents
         assert_clean(net)
+
+    def test_api_rewrite_dependents_closing_a_cycle_is_seen(self):
+        """g; a: (g) or (old); b: (a). Rewriting old to b closes a -> b ->
+        a; once g is retracted nothing founded holds a or b. The network
+        knew its antecedent cycles before the rewrite (none), so it must
+        drop what it knew."""
+        from reasons.api import _rewrite_dependents
+        net = Network()
+        net.add_node("g", "G")
+        net.add_node("old", "Old belief")
+        net.add_node("a", "A", justifications=[Justification(type="SL", antecedents=["g"])])
+        net.add_justification("a", Justification(type="SL", antecedents=["old"]))
+        net.add_node("b", "B", justifications=[Justification(type="SL", antecedents=["a"])])
+        assert net._cycle_reach() == set()
+        _rewrite_dependents(net, "old", "b")
+        net.retract("old")
+        net.retract("g")
+        assert (net.nodes["a"].truth_value, net.nodes["b"].truth_value) == ("OUT", "OUT")
+        assert_clean(net)
