@@ -48,6 +48,11 @@ class Network:
         # references where they can, and dropped where they cannot.
         self._cycle_reach_ids: set[str] | None = None
         self._acyclic_order: dict[str, int] = {}
+        # Expansions of _prove_founded so far, and what proofs without the
+        # set may still spend before it is built (_unfounded_among); None
+        # until the first such proof after the set was dropped.
+        self._proof_expansions = 0
+        self._proof_budget: int | None = None
 
     def _rebuild_dependents(self) -> None:
         """Rebuild the dependents reverse index from justifications.
@@ -58,6 +63,7 @@ class Network:
         self._pending_refs = None
         self._unsettled_ids = None
         self._cycle_reach_ids = None
+        self._proof_budget = None
         for node in self.nodes.values():
             node.dependents = set()
         for node in self.nodes.values():
@@ -1454,6 +1460,7 @@ class Network:
         # end with a call here or with _rebuild_dependents; the cycles of
         # references they may have made are found again when needed.
         self._cycle_reach_ids = None
+        self._proof_budget = None
         founded = self._founded_nodes()
         # One sweep finds the nodes out of place. Only they and what rests on
         # them are labelled again; every other node agrees with its inputs,
@@ -1733,6 +1740,24 @@ class Network:
         justifications, transitively (the nodes they rest on outside it
         are founded)."""
         nodes = self.nodes
+        if self._cycle_reach_ids is None:
+            # Before the set is built (one pass over the network), a proof
+            # with every antecedent to be proved is tried, as long as the
+            # expansions spent on such proofs since the set was dropped stay
+            # below an eighth of the nodes: proofs are short where chains
+            # are, and the network that keeps needing them pays for the pass
+            # once, at most an eighth more than building it at once.
+            held = [v for v in candidates if nodes[v].truth_value == "IN"]
+            if not held:
+                return False
+            if self._proof_budget is None:
+                self._proof_budget = len(nodes) // 8
+            if self._proof_budget > 0:
+                spent = self._proof_expansions
+                proved = self._prove_founded(held, None, self._proof_budget)
+                self._proof_budget -= self._proof_expansions - spent
+                if proved is True:
+                    return False
         reach = self._cycle_reach()
         todo = [v for v in candidates
                 if v in reach and nodes[v].truth_value == "IN" and not any(
@@ -1793,7 +1818,8 @@ class Network:
     # search that wanders from costing more than the fixpoint it stands for.
     PROOF_SEARCH_BOUND = 2_000
 
-    def _prove_founded(self, todo: list[str], reach: set[str]) -> bool | None:
+    def _prove_founded(self, todo: list[str], reach: set[str] | None,
+                       bound: int | None = None) -> bool | None:
         """Whether every node in todo is founded, decided by a depth-first
         search for a proof: a node is proved by a valid justification whose
         antecedents in reach are all proved (those outside it are founded),
@@ -1802,21 +1828,24 @@ class Network:
         False when one fails without the search having skipped a node on
         its own path (a definite failure), None when a failure rests on such
         a skip (a cycle the search does not settle) or the search expands
-        PROOF_SEARCH_BOUND nodes; the caller then decides exactly. A premise
-        IN and not retracted is proved."""
+        more than bound nodes (PROOF_SEARCH_BOUND by default); the caller
+        then decides exactly. A premise IN and not retracted is proved.
+        reach None: every antecedent is to be proved. The expansions are
+        counted in _proof_expansions."""
         nodes = self.nodes
         status: dict[str, bool] = {}
-        expanded = [0]
+        first = self._proof_expansions
+        limit = self.PROOF_SEARCH_BOUND if bound is None else bound
 
         def options(v: str) -> list[list[str]]:
-            expanded[0] += 1
+            self._proof_expansions += 1
             node = nodes[v]
             if not node.justifications:
                 # A premise (the set reach may still hold one that was on a
                 # cycle before it became a premise): proved while IN and not
                 # retracted.
                 return [[]] if self._is_founded_premise(node) else []
-            found = [[a for a in j.antecedents if a in reach]
+            found = [[a for a in j.antecedents if reach is None or a in reach]
                      for j in nodes[v].justifications if self._justification_valid(j)]
             found.sort(key=len)
             return found
@@ -1826,7 +1855,7 @@ class Network:
             stack: list[list] = [[start, options(start), 0, 0, False]]
             on_path = {start}
             while stack:
-                if expanded[0] > self.PROOF_SEARCH_BOUND:
+                if self._proof_expansions - first > limit:
                     return None
                 frame = stack[-1]
                 v, opts, oi, ai = frame[0], frame[1], frame[2], frame[3]

@@ -1082,6 +1082,41 @@ class TestCycleSetKeptByEdits:
         assert _cycle_cache_problems(net) == []
 
 
+class TestFoundedSupportWithoutTheCycleSet:
+    """Before the cycle set is built (after a load), a candidate's founded
+    support is first sought by a proof to the premises, while such proofs
+    have spent less than an eighth of the nodes; past that the set is
+    built."""
+
+    def test_short_proof_spares_the_pass_over_the_network(self):
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("q", "Q")
+        net.add_node("d", "D", justifications=[_sl(["p"]), _sl(["q"])])
+        net.add_node("e", "E", justifications=[_sl(["d"])])
+        for i in range(40):
+            net.add_node(f"x{i}", "X")
+        assert net._cycle_reach_ids is None
+        net.retract("p")
+        assert _values(net)["d"] == "IN" and _values(net)["e"] == "IN"
+        assert net._cycle_reach_ids is None
+        assert net._proof_expansions <= len(net.nodes) // 8
+
+    def test_proofs_past_the_budget_build_the_set(self):
+        net = Network()
+        net.add_node("g", "G")
+        net.add_node("q", "Q")
+        net.add_node("c0", "C", justifications=[_sl(["g"])])
+        for i in range(1, 40):
+            net.add_node(f"c{i}", "C", justifications=[_sl([f"c{i - 1}"])])
+        net.add_node("d", "D", justifications=[_sl(["c39"]), _sl(["q"])])
+        budget = len(net.nodes) // 8
+        net.retract("q")
+        assert _values(net)["d"] == "IN"
+        assert net._cycle_reach_ids == set()
+        assert net._proof_expansions <= budget + 1
+
+
 class TestChallengeReachesEarlierReferences:
 
     def test_node_naming_the_challenge_before_it_exists_is_evaluated(self):
