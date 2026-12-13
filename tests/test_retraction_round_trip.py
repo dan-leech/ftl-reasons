@@ -129,7 +129,7 @@ class TestImportReadsTheMark:
         store.save(net)
         store.close()
         imported = reimport(db, tmp_path)
-        assert state(imported, "d")[:2] == ("OUT", True)
+        assert state(imported, "d") == ("OUT", True, True)
 
     def test_export_records_the_mark(self, db):
         api.add_node("a", "A", db_path=db)
