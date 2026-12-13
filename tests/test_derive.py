@@ -796,6 +796,81 @@ def test_deduplicate_rewrites_outlist(db):
     assert "gl108-safety-validation-disabled" not in node["justifications"][0]["outlist"]
 
 
+def _labels_and_supports(db):
+    status = api.get_status(db_path=db)
+    return {n["id"]: (n["truth_value"],
+                      [j["antecedents"] for j in api.show_node(n["id"], db_path=db)["justifications"]])
+            for n in status["nodes"]}
+
+
+def test_deduplicate_kept_node_resting_on_its_duplicate(db):
+    """ground; alpha: (ground); beta: (alpha); x, y: (beta). beta is kept
+    (most dependents) and alpha retracted. beta's support "because alpha"
+    names beta itself once alpha is read as beta, so it is replaced by
+    alpha's own support, and the labels need no repair afterwards."""
+    api.add_node("ground", "premise", db_path=db)
+    api.add_node("cache-layer-alpha", "A", sl="ground", db_path=db)
+    api.add_node("cache-layer-beta", "B", sl="cache-layer-alpha", db_path=db)
+    api.add_node("x", "X", sl="cache-layer-beta", db_path=db)
+    api.add_node("y", "Y", sl="cache-layer-beta", db_path=db)
+
+    result = api.deduplicate(threshold=0.5, auto=True, db_path=db)
+    assert result["retracted"] == ["cache-layer-alpha"]
+    labels = _labels_and_supports(db)
+    assert labels["cache-layer-beta"] == ("IN", [["ground"]])
+    assert labels["x"] == ("IN", [["cache-layer-beta"]])
+    assert labels["y"] == ("IN", [["cache-layer-beta"]])
+    assert api.propagate(db_path=db)["changed"] == []
+
+    api.retract_node("ground", db_path=db)
+    labels = _labels_and_supports(db)
+    assert [labels[n][0] for n in ("cache-layer-beta", "x", "y")] == ["OUT"] * 3
+
+
+def test_apply_dedup_plan_kept_node_resting_on_a_premise_duplicate(db):
+    """p; b: (p, q); keep b, retract p. Read as b, p is a premise, so b
+    holds as far as q holds: the reference to p is dropped, not written
+    as b naming itself."""
+    api.add_node("p", "premise p", db_path=db)
+    api.add_node("q", "premise q", db_path=db)
+    api.add_node("b", "B", sl="p,q", db_path=db)
+    api.apply_dedup_plan([{"keep": "b", "retract": ["p"]}], db_path=db)
+    labels = _labels_and_supports(db)
+    assert labels["b"] == ("IN", [["q"]])
+    api.retract_node("q", db_path=db)
+    assert _labels_and_supports(db)["b"][0] == "OUT"
+
+
+def test_apply_dedup_plan_onto_an_out_kept_node(db):
+    """x rests on claim-a; claim-b is OUT since q is retracted. Keeping
+    claim-b and retracting claim-a rewrites x onto claim-b, so x goes OUT
+    with it."""
+    api.add_node("p", "premise p", db_path=db)
+    api.add_node("q", "premise q", db_path=db)
+    api.add_node("claim-a", "A", sl="p", db_path=db)
+    api.add_node("claim-b", "B", sl="q", db_path=db)
+    api.add_node("x", "X", sl="claim-a", db_path=db)
+    api.retract_node("q", db_path=db)
+    result = api.apply_dedup_plan([{"keep": "claim-b", "retract": ["claim-a"]}], db_path=db)
+    assert result["retracted"] == ["claim-a"]
+    labels = _labels_and_supports(db)
+    assert labels["x"] == ("OUT", [["claim-b"]])
+    assert api.propagate(db_path=db)["changed"] == []
+
+
+def test_apply_dedup_plan_refuses_a_kept_node_left_without_support(db):
+    """b: (unless a) only. Read as b, a makes it "b unless b", which never
+    holds b IN; dropping it would leave b with no justification, a
+    premise. The cluster is reported and left as it was."""
+    api.add_node("a", "premise a", db_path=db)
+    api.add_node("b", "B", unless="a", db_path=db)
+    result = api.apply_dedup_plan([{"keep": "b", "retract": ["a"]}], db_path=db)
+    assert result["retracted"] == []
+    assert len(result["errors"]) == 1
+    labels = _labels_and_supports(db)
+    assert labels["a"][0] == "IN" and labels["b"][0] == "OUT"
+
+
 # --- Dedup plan workflow tests ---
 
 def test_write_and_parse_dedup_plan(tmp_path):
@@ -1097,3 +1172,30 @@ def test_build_prompt_malformed_braces(simple_network):
     template = "Output as JSON: {unclosed brace"
     with pytest.raises(ValueError, match="malformed braces"):
         build_prompt(data["nodes"], prompt_template=template)
+
+
+def test_apply_dedup_plan_keeps_the_fingerprints_of_a_rewritten_support(db):
+    """b: (a, c); a: (g). Keeping b and retracting a writes b: (c, g): each
+    link keeps the fingerprint it was written with (c from b's own
+    justification, g from a's), so no link is left unstamped and an edit
+    of g's text is still flagged."""
+    api.add_node("g", "premise g", db_path=db)
+    api.add_node("c", "premise c", db_path=db)
+    api.add_node("a", "A", sl="g", db_path=db)
+    api.add_node("b", "B", sl="a,c", db_path=db)
+    from reasons.storage import Storage
+
+    def load_network(path):
+        store = Storage(path)
+        try:
+            return store.load()
+        finally:
+            store.close()
+
+    before = load_network(db).nodes
+    expected = {"c": before["b"].justifications[0].link_hashes["c"],
+                "g": before["a"].justifications[0].link_hashes["g"]}
+    api.apply_dedup_plan([{"keep": "b", "retract": ["a"]}], db_path=db)
+    j = load_network(db).nodes["b"].justifications[0]
+    assert j.antecedents == ["c", "g"]
+    assert j.link_hashes == expected

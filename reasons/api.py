@@ -6611,26 +6611,98 @@ def apply_contradiction_plan(
 def _rewrite_dependents(net, old_id: str, new_id: str):
     """Rewrite justifications that reference old_id to point at new_id.
 
-    Updates both the justification antecedents/outlist and the dependents
-    reverse index so that derived beliefs survive deduplication. The
-    rewrite can close a cycle of antecedents, so the network's indexes of
-    references are rebuilt (_rebuild_dependents), which also drops what it
-    knew of its cycles.
+    old_id is a duplicate of new_id, the node kept. A dependent's
+    antecedents and outlist are rewritten from old_id to new_id, so that
+    derived beliefs survive deduplication. The kept node itself is never
+    written as naming itself, since a justification that names its own node
+    never holds it IN:
+    - "new because old, rest" takes old's place by old's own support: one
+      justification (rest plus that justification) for each of old's, any
+      of them naming old or new dropped; when old is a premise this drops
+      the reference, and if nothing is left the kept node holds outright and
+      becomes a premise, as old was;
+    - "new unless old" is dropped.
+    If that would leave the kept node with no justification, the rewrite
+    would make it a premise it never was, so ValueError is raised before
+    anything is written.
+
+    The labels are left as they were: the caller brings them to an
+    admissible labelling (Network.recompute_all) once its rewrites are done.
+    The reference indexes are rebuilt (_rebuild_dependents), which also
+    drops what the network knew of its cycles, since a rewrite can close a
+    cycle of antecedents.
     """
     old_node = net.nodes[old_id]
-    for dep_id in list(old_node.dependents):
-        dep = net.nodes[dep_id]
-        for j in dep.justifications:
-            if old_id in j.antecedents:
-                j.antecedents = [new_id if a == old_id else a for a in j.antecedents]
-            if old_id in j.outlist:
-                j.outlist = [new_id if o == old_id else o for o in j.outlist]
+    keep = net.nodes[new_id]
+    if new_id in old_node.dependents:
+        keep.justifications = _justifications_read_as_one(keep, old_node)
+    for dep_id in sorted(old_node.dependents - {new_id}):
+        for j in net.nodes[dep_id].justifications:
+            j.antecedents = _renamed(j.antecedents, old_id, new_id)
+            j.outlist = _renamed(j.outlist, old_id, new_id)
             # The dependent was justified against old_id's text; keep that
             # fingerprint so check-links flags the link if new_id says
             # something else.
             if old_id in j.link_hashes:
                 j.link_hashes.setdefault(new_id, j.link_hashes.pop(old_id))
     net._rebuild_dependents()
+
+
+def _renamed(ids: list[str], old_id: str, new_id: str) -> list[str]:
+    """ids with old_id read as new_id, each id once, in order."""
+    out: list[str] = []
+    for i in ids:
+        i = new_id if i == old_id else i
+        if i not in out:
+            out.append(i)
+    return out
+
+
+def _links_kept(ids: list[str], *sources) -> dict[str, str]:
+    """The fingerprints the justifications in sources hold for ids, the
+    first source's where two hold one: a rewritten justification keeps the
+    text each of its links was written against."""
+    kept: dict[str, str] = {}
+    for j in sources:
+        for i in ids:
+            if i in j.link_hashes:
+                kept.setdefault(i, j.link_hashes[i])
+    return kept
+
+
+def _justifications_read_as_one(keep, old_node) -> list[Justification]:
+    """keep's justifications once old_node is read as keep (see
+    _rewrite_dependents). An empty list means keep holds outright, a
+    premise, as old_node was; ValueError when nothing would be left."""
+    names = {keep.id, old_node.id}
+    result: list[Justification] = []
+    for j in keep.justifications:
+        if old_node.id in j.outlist:
+            continue
+        if old_node.id not in j.antecedents:
+            result.append(j)
+            continue
+        rest = [a for a in j.antecedents if a != old_node.id]
+        if not old_node.justifications:
+            if not rest and not j.outlist:
+                return []
+            result.append(Justification(type=j.type, antecedents=rest,
+                                        outlist=list(j.outlist), label=j.label,
+                                        link_hashes=_links_kept(rest + j.outlist, j)))
+            continue
+        for d in old_node.justifications:
+            if names.intersection(d.antecedents) or names.intersection(d.outlist):
+                continue
+            antecedents = rest + [a for a in d.antecedents if a not in rest]
+            outlist = list(j.outlist) + [o for o in d.outlist if o not in j.outlist]
+            result.append(Justification(
+                type=j.type, antecedents=antecedents, outlist=outlist, label=j.label,
+                link_hashes=_links_kept(antecedents + outlist, j, d)))
+    if not result:
+        raise ValueError(
+            f"{keep.id} rests on {old_node.id} only in a way that names "
+            f"{keep.id} itself once {old_node.id} is read as {keep.id}")
+    return result
 
 
 def list_clusters(
@@ -6758,11 +6830,18 @@ def deduplicate(
 
             if auto:
                 for nid in members:
-                    if nid != keep:
+                    if nid == keep:
+                        continue
+                    try:
                         _rewrite_dependents(net, old_id=nid, new_id=keep)
-                        net.retract(nid)
-                        retracted.append(nid)
+                    except ValueError:
+                        # Left IN and not listed as retracted.
+                        continue
+                    net.retract(nid)
+                    retracted.append(nid)
 
+        if retracted:
+            net.recompute_all()
         clusters.sort(key=lambda c: -c["size"])
         return {"clusters": clusters, "retracted": retracted}
 
@@ -6853,9 +6932,15 @@ def apply_dedup_plan(
                     continue
                 if net.nodes[old_id].truth_value == "OUT":
                     continue
-                _rewrite_dependents(net, old_id=old_id, new_id=keep)
+                try:
+                    _rewrite_dependents(net, old_id=old_id, new_id=keep)
+                except ValueError as e:
+                    errors.append(f"not applied: {e}")
+                    continue
                 net.retract(old_id)
                 retracted.append(old_id)
+        if retracted:
+            net.recompute_all()
         return {"applied": len(plan), "retracted": retracted, "errors": errors}
 
 
