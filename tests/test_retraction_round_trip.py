@@ -162,3 +162,80 @@ class TestImportReadsTheMark:
         p = tmp_path / "network.json"
         p.write_text(json.dumps(data))
         assert api.sync_status(str(p), db_path=db)["in_sync"] is True
+
+
+def export_file(db, tmp_path, name, edit=None):
+    data = api.export_network(db_path=db)
+    if edit:
+        edit(data["nodes"])
+    p = tmp_path / name
+    p.write_text(json.dumps(data))
+    return str(p)
+
+
+class TestMergeReadsTheMark:
+    """merge reads a retraction from their export as import does: the mark
+    and the time together, and only where the export records one."""
+
+    def test_node_only_in_theirs_keeps_its_retraction_and_time(self, db, tmp_path):
+        theirs = str(tmp_path / "theirs.db")
+        api.init_db(db_path=theirs)
+        api.add_node("a", "A", db_path=theirs)
+        api.add_node("d", "D", sl="a", db_path=theirs)
+        api.retract_node("d", db_path=theirs)
+        when = load(theirs).nodes["d"].retracted_at
+        api.add_node("a", "A", db_path=db)
+        api.merge_networks(export_file(theirs, tmp_path, "t.json"), strategy="theirs", db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        assert load(db).nodes["d"].retracted_at == when
+
+    def test_node_only_in_theirs_out_by_its_justifications_is_not_retracted(self, db, tmp_path):
+        """Theirs holds d: (a) OUT because their a is retracted; ours keeps
+        a IN (strategy ours), so d is IN here, not retracted to match."""
+        theirs = str(tmp_path / "theirs.db")
+        api.init_db(db_path=theirs)
+        api.add_node("a", "A", db_path=theirs)
+        api.add_node("d", "D", sl="a", db_path=theirs)
+        api.retract_node("a", db_path=theirs)
+        api.add_node("a", "A", db_path=db)
+        api.merge_networks(export_file(theirs, tmp_path, "t.json"), strategy="ours", db_path=db)
+        assert state(db, "a") == ("IN", False, False)
+        assert state(db, "d") == ("IN", False, False)
+
+    def test_conflict_taken_from_theirs_takes_their_retraction(self, db, tmp_path):
+        """d differs in text; theirs has d retracted. With strategy theirs
+        d is retracted with their time, and e: (d) follows."""
+        api.add_node("a", "A", db_path=db)
+        api.add_node("d", "D", sl="a", db_path=db)
+        api.add_node("e", "E", sl="d", db_path=db)
+
+        def edit(nodes):
+            nodes["d"].update(text="D edited", truth_value="OUT", retracted=True,
+                              retracted_at="2030-01-01T00:00:00+00:00")
+            nodes["e"]["truth_value"] = "OUT"
+        api.merge_networks(export_file(db, tmp_path, "t.json", edit), strategy="theirs",
+                           db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        assert load(db).nodes["d"].retracted_at == "2030-01-01T00:00:00+00:00"
+        assert state(db, "e") == ("OUT", False, False)
+        imported = reimport(db, tmp_path)
+        assert [state(imported, n) for n in "ade"] == [state(db, n) for n in "ade"]
+
+    def test_conflict_taken_from_theirs_ends_our_retraction(self, db, tmp_path):
+        api.add_node("a", "A", db_path=db)
+        api.add_node("d", "D", sl="a", db_path=db)
+        exported = export_file(db, tmp_path, "t.json",
+                               lambda nodes: nodes["d"].update(text="D edited"))
+        api.retract_node("d", db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
+        api.merge_networks(exported, strategy="theirs", db_path=db)
+        assert state(db, "d") == ("IN", False, False)
+
+    def test_conflict_kept_from_ours_keeps_our_retraction(self, db, tmp_path):
+        api.add_node("a", "A", db_path=db)
+        api.add_node("d", "D", sl="a", db_path=db)
+        exported = export_file(db, tmp_path, "t.json",
+                               lambda nodes: nodes["d"].update(text="D edited"))
+        api.retract_node("d", db_path=db)
+        api.merge_networks(exported, strategy="ours", db_path=db)
+        assert state(db, "d") == ("OUT", True, True)
