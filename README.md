@@ -631,7 +631,7 @@ the network's own justifications and nogoods.
 uv run --extra test pytest tests/ -v
 ```
 
-3,600 tests covering propagation, retraction cascades, restoration, multiple justifications, diamond dependencies, nogoods, dependency-directed backtracking, non-monotonic justifications (outlist), dialectical argumentation (challenge/defend), explain traces, SQLite round-trips, beliefs.md import, export-markdown, check-stale, check-quotes, suspect links, hash-sources, compact, search, and list.
+3,606 tests covering propagation, retraction cascades, restoration, multiple justifications, diamond dependencies, nogoods, dependency-directed backtracking, non-monotonic justifications (outlist), dialectical argumentation (challenge/defend), explain traces, SQLite round-trips, beliefs.md import, export-markdown, check-stale, check-quotes, suspect links, hash-sources, compact, search, and list.
 
 ## References
 
