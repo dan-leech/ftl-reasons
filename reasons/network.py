@@ -29,8 +29,10 @@ class Network:
         self.meta: dict[str, str] = {}  # schema_version, project_name, etc.
         # Nodes left without a consistent value by the last operation, one list
         # per strongly connected component (see _label_component): unsettled,
-        # where no labelling exists; undecided, where the search for one
-        # stopped at SEARCH_BOUND.
+        # where the component has no admissible labelling given the values it
+        # rests on outside it (a different labelling of a component upstream
+        # may give it one, so the whole network can still have one);
+        # undecided, where the search for one stopped at SEARCH_BOUND.
         self.unsettled: list[list[str]] = []
         self.undecided: list[list[str]] = []
         # Values the work-list reached before it handed over to _relabel; the
@@ -1419,8 +1421,8 @@ class Network:
         by an earlier version, which let a cycle hold itself IN, is
         repaired. A retracted node (premise or derived) is OUT until it is
         asserted. Returns list of node IDs whose truth values changed;
-        components left without a consistent value are listed in
-        self.unsettled.
+        components left without a consistent value, given the values they
+        rest on, are listed in self.unsettled.
         """
         self.unsettled, self.undecided = [], []
         # Edits made outside this class (merge, dedup, import of an agent)
@@ -2061,7 +2063,10 @@ class Network:
           itself IN) or none found within SEARCH_BOUND, its nodes are set
           OUT, marked unsettled, logged once and listed in self.unsettled
           (self.undecided for a stopped search); any later operation that
-          reaches one of them labels the component again.
+          reaches one of them labels the component again. "None" holds for
+          this component given the values outside it: a component upstream
+          that admits several labellings is not labelled again to find one
+          under which this component has a labelling.
         """
         def set_value(nid: str, value: str) -> None:
             node = self.nodes[nid]
@@ -2117,7 +2122,7 @@ class Network:
                 self.unsettled.append(names)
                 self._log("warn", names[0],
                           f"no consistent founded value for {', '.join(names)} (a cycle through "
-                          f"an outlist); left OUT")
+                          f"an outlist, given the values it rests on); left OUT")
             return
         for v in variables:
             set_value(v, solution[v])

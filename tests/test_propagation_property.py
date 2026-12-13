@@ -13,9 +13,11 @@ of valid justifications down to IN premises that does not pass through
 itself, so a cycle never holds itself IN (Doyle 1979; Elkan 1990: these
 labellings are the stable models of the justifications read as a normal
 logic program). A cycle through an outlist may have no consistent founded
-value; the network then marks the nodes of that cycle unsettled, and the
-test checks that no consistent founded labelling of them exists given the
-rest.
+value given the values it rests on; the network then marks the nodes of
+its strongly connected component unsettled, and the test checks that the
+component is marked throughout and that no consistent founded labelling
+of it exists given the values outside it. That is a statement per
+component: a different labelling upstream may give it one.
 
 Only the standard library is used: random with fixed seeds. A failure
 prints its seed and the shortest operation list found by dropping

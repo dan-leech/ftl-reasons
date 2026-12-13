@@ -1106,7 +1106,8 @@ def propagate(db_path: str = DEFAULT_DB,
 
 def _add_unsettled(net, result: dict) -> dict:
     """List the components the operation left without a consistent value:
-    "unsettled", cycles through an outlist that have no labelling; and
+    "unsettled", cycles through an outlist that have no admissible
+    labelling given the values they rest on outside them; and
     "undecided", components whose search stopped at its bound first."""
     if net.unsettled:
         result["unsettled"] = [list(c) for c in net.unsettled]

@@ -69,7 +69,7 @@ def _warn_unsettled(result):
     """Print the components an operation left without a consistent value."""
     for names in result.get("unsettled", []):
         print(f"  Warning: no consistent value for {', '.join(names)} "
-              f"(a cycle through an outlist); left OUT")
+              f"(a cycle through an outlist, given the values it rests on); left OUT")
     for names in result.get("undecided", []):
         print(f"  Warning: search stopped before a labelling was found for "
               f"{', '.join(names)}; left OUT")
