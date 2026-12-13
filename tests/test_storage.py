@@ -136,18 +136,24 @@ class TestRoundTrip:
         store.close()
 
     def test_save_overwrites(self, db_path):
-        """Saving twice replaces the previous state."""
+        """Saving twice replaces the previous state: a node gone from the
+        network is gone from the store, and a changed text is the new one
+        (a save that appended would keep b and the old text)."""
         net = Network()
         net.add_node("a", "Premise A")
+        net.add_node("b", "Premise B")
 
         store = Storage(db_path)
         store.save(net)
 
-        net.add_node("b", "Premise B")
+        del net.nodes["b"]
+        net.nodes["a"].text = "Premise A, revised"
+        net.add_node("c", "Premise C")
         store.save(net)
 
         loaded = store.load()
-        assert set(loaded.nodes.keys()) == {"a", "b"}
+        assert set(loaded.nodes.keys()) == {"a", "c"}
+        assert loaded.nodes["a"].text == "Premise A, revised"
         store.close()
 
 

@@ -2,9 +2,18 @@
 
 This module provides standalone functions that any Python caller can use
 (CLI, LangGraph tools, scripts) without dealing with Storage lifecycle
-or argparse. Each function opens the database, operates, saves, and closes.
+or argparse. A function that reads or changes a network takes db_path
+(or a PostgreSQL connection) and loads the network through _with_network,
+which keeps the last network loaded from each path in memory while the
+file is unchanged; a function that changes the network saves it before
+returning. The what-if functions work on a copy and save nothing;
+clear_network_cache only drops that memory; the functions whose names
+start with an underscore are helpers.
 
-All functions return dicts suitable for JSON serialization.
+Most functions return dicts suitable for JSON serialization; a few return
+a string (export_markdown, export_card, compact, lookup, search, and the
+writers of plan files), a list (get_belief_set, list_nogoods, the plan
+parsers) or nothing (clear_network_cache), as their annotations state.
 """
 
 import copy

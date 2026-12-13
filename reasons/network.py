@@ -432,8 +432,12 @@ class Network:
     def trace_assumptions(self, node_id: str) -> list[str]:
         """Trace backward through justification chains to find all premises.
 
-        Returns the set of premise IDs (nodes with no justifications) that
-        support this node. These are the assumptions the conclusion rests on.
+        Returns the ids of the premises (nodes with no justifications)
+        reached through the antecedents of any of the node's justifications,
+        transitively, each once, in the order a depth-first walk meets them.
+        These are the assumptions the conclusion rests on.
+
+        Raises KeyError if node_id is not in the network.
         """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")
