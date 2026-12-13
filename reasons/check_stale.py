@@ -786,15 +786,33 @@ def pin_lines(
 _LINES_HASH = re.compile(r"[0-9a-f]{64}")
 
 
+# Commits commit_exists found in this process, as (directory git ran in,
+# sha). Only a found commit named in full is kept: a commit a repository
+# holds stays there (git removes one only by a gc after a rewrite of
+# history, which no command here runs), while a commit not found may come
+# with a fetch, and an abbreviated name may become ambiguous, and so not
+# found, as objects arrive. Rebuilding the map store asked git 1755 times
+# about 55 such pairs, one process of about 10 ms each.
+_FOUND_COMMITS: set[tuple[str, str]] = set()
+_FULL_COMMIT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
 def commit_exists(path: Path, sha: str) -> bool:
     """Whether the git repository holding path has commit sha (False on any error)."""
+    key = (str(path.parent), sha)
+    if key in _FOUND_COMMITS:
+        return True
     try:
         result = subprocess.run(
             ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
             capture_output=True, cwd=str(path.parent), timeout=30)
     except (subprocess.TimeoutExpired, OSError):
         return False
-    return result.returncode == 0
+    if result.returncode != 0:
+        return False
+    if _FULL_COMMIT_NAME.fullmatch(sha):
+        _FOUND_COMMITS.add(key)
+    return True
 
 
 def _pin_from_data(node, line_start, line_end, lines_hash, sha, path) -> dict:

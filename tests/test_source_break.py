@@ -17,7 +17,7 @@ import sys
 
 import pytest
 
-from reasons import api
+from reasons import api, check_stale
 from reasons.check_stale import hash_lines
 from tests.test_cli import run_cli
 
@@ -120,6 +120,53 @@ def _keep_root_trusted(repo, db):
 
 
 # --- The pin is settable from data ---
+
+
+class TestCommitsFoundAreKept:
+    """pin-lines asks git once per directory for a commit named in full that
+    it found; a commit not found, or named in part, is asked again."""
+
+    @pytest.fixture
+    def asked(self, monkeypatch):
+        monkeypatch.setattr(check_stale, "_FOUND_COMMITS", set(), raising=False)
+        calls = []
+        run = subprocess.run
+
+        def counting(args, **kwargs):
+            if args[:2] == ["git", "cat-file"]:
+                calls.append(args[-1])
+            return run(args, **kwargs)
+        monkeypatch.setattr(check_stale.subprocess, "run", counting)
+        return calls
+
+    def test_a_found_commit_is_asked_once(self, repo, db, asked):
+        sha = _git(repo, "rev-parse", "HEAD")
+        for nid in ("a", "b", "c"):
+            api.add_node(nid, "The parser is strict", source="guide.md", db_path=db)
+            assert api.pin_lines(nid, 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        assert asked == [f"{sha}^{{commit}}"]
+
+    def test_a_commit_not_found_is_asked_again_and_found_after_a_fetch(self, repo, db, asked,
+                                                                        tmp_path_factory):
+        other = tmp_path_factory.mktemp("other")
+        _git(other, "init", "-q")
+        _git(other, "config", "user.email", "test@example.com")
+        _git(other, "config", "user.name", "Test")
+        _write(other / "notes.md", ["elsewhere"])
+        sha = _commit(other, "elsewhere")
+        api.add_node("a", "The parser is strict", source="guide.md", db_path=db)
+        assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        _git(repo, "fetch", "-q", str(other), "HEAD")
+        assert api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        assert len(asked) == 3
+
+    def test_a_commit_named_in_part_is_asked_each_time(self, repo, db, asked):
+        short = _git(repo, "rev-parse", "--short", "HEAD")
+        api.add_node("a", "The parser is strict", source="guide.md", db_path=db)
+        for _ in range(2):
+            assert api.pin_lines("a", 3, 4, lines_hash=H, sha=short, db_path=db)["sha_verified"]
+        assert len(asked) == 2
 
 
 class TestPinFromData:
