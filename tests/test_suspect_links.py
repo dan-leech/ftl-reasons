@@ -324,6 +324,29 @@ class TestOldStore:
         assert suspects(db) == [("d1", 0, "p1")]
 
 
+class TestPostgresRefused:
+    """Fingerprints are SQLite only: a PostgreSQL caller is refused, never
+    served from a SQLite file."""
+
+    @pytest.mark.parametrize("call", [
+        lambda db: api.check_links(db_path=db, pg_conninfo="postgresql://x", domain_id="d"),
+        lambda db: api.review_link("d1", db_path=db, pg_conninfo="postgresql://x", domain_id="d"),
+        lambda db: api.stamp_links(db_path=db, pg_conninfo="postgresql://x", domain_id="d"),
+        lambda db: api.stamp_links(db_path=db, from_export="missing.json",
+                                   pg_conninfo="postgresql://x", domain_id="d"),
+    ], ids=["check_links", "review_link", "stamp_links", "stamp_links_from"])
+    def test_pg_not_supported(self, db, call, tmp_path, monkeypatch):
+        small_network(db)
+        rewrite_text(db, "p1", "Water boils at 100 C at standard pressure")
+        monkeypatch.chdir(tmp_path)
+        api.clear_network_cache(db)
+        before = Path(db).read_bytes()
+        with pytest.raises(NotImplementedError, match="PostgreSQL"):
+            call(db)
+        assert Path(db).read_bytes() == before
+        assert suspects(db) == [("d1", 0, "p1")]
+
+
 class TestCli:
 
     def test_check_links_exit_status(self, db):
