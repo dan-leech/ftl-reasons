@@ -1007,7 +1007,7 @@ def what_if_supersede(old_id: str, new_text: str, new_id: str | None = None,
 
         old_node = net.nodes[old_id]
         old_tags = old_node.metadata.get("access_tags")
-        metadata = {"access_tags": old_tags} if old_tags else {}
+        metadata = {"access_tags": list(old_tags)} if old_tags else {}
         net.add_node(
             id=new_id,
             text=new_text,
@@ -1613,7 +1613,7 @@ def supersede_with_text(
 
         old_node = net.nodes[old_id]
         old_tags = old_node.metadata.get("access_tags")
-        metadata = {"access_tags": old_tags} if old_tags else {}
+        metadata = {"access_tags": list(old_tags)} if old_tags else {}
         net.add_node(
             id=new_id,
             text=new_text,

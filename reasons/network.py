@@ -31,9 +31,9 @@ def _copied(value):
     a set built from a list of its elements, a record (Node, Justification,
     Nogood) as a new instance whose attributes are copies of value's, in
     their order. Unlike copy.deepcopy, an object reachable twice is copied
-    twice; the tests compare the pickles of both copies, which keep any
-    such sharing, on every network the property families and the command
-    sequences reach.
+    twice; tests/test_propagation_property.py compares the pickles of
+    both copies, which keep any such sharing, at every what-if step of the
+    property families and after a supersede with a text.
     """
     kind = type(value)
     if kind in _ATOMS:
