@@ -1531,19 +1531,25 @@ class Network:
         held it, add_justification to a premise).
         No value changed, but the node may now be held only by a cycle
         through itself; if it is (_unfounded_among), the node and what
-        rests on it are labelled again."""
+        rests on it are labelled again.
+
+        While some component is marked unsettled, node_id and every node
+        resting on it are labelled again from the definition (_relabel),
+        whether or not a value changed: the edit can join node_id, or a node
+        whose value it changes, to a marked component, or split one, and a
+        component must be marked throughout or labelled. The cost is linear
+        in the nodes resting on node_id, apart from the bounded search in a
+        component with an outlist edge; with no mark the work-list pass
+        alone runs."""
         if initial is None:
             initial = {}
         initial.setdefault(node_id, before)
         node = self.nodes[node_id]
-        if node.truth_value != before or node.metadata.get("_unsettled"):
+        if self._unsettled_marks():
+            self._propagate(node_id, initial, before=before, relabel=True)
+        elif node.truth_value != before:
             self._propagate(node_id, initial, before=before)
         elif lost_support and self._unfounded_among([node_id]):
-            self._propagate(node_id, initial, before=before, relabel=True)
-        elif self._unsettled_marks():
-            # The edit changed references or a retraction without changing a
-            # value; a component left without a labelling below node_id may
-            # now have one (it can have grown into a larger component).
             self._propagate(node_id, initial, before=before, relabel=True)
         return self._changed_since(initial)
 

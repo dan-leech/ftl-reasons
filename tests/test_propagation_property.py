@@ -381,6 +381,31 @@ def check_admissible(net, model):
     return None
 
 
+PARTLY_UNSETTLED = [
+    # z OUT; a: (z) or (unless b), b: (a) is an odd loop, unsettled.
+    ("premise", "z"), ("retract", "z"),
+    ("derived", "a", [(["z"], [])]), ("derived", "b", [(["a"], [])]),
+    ("justify", "a", [], ["b"]),
+    # x: (z) OUT; y: (x, y) OUT. a: (y) and x: (unless a) close
+    # x -> y -> a -> x, one component with a and b.
+    ("derived", "x", [(["z"], [])]), ("derived", "y", [(["x"], [])]),
+    ("justify", "y", ["x", "y"], []), ("unjustify", "y", 0),
+    ("justify", "a", ["y"], []),
+    ("justify", "x", [], ["a"]),
+]
+
+
+def test_a_component_joined_to_an_unsettled_one_is_marked_throughout():
+    """x: (unless a) joins x and y to the unsettled component of a and b.
+    Labelled from the definition the joined component has no consistent
+    founded labelling (x IN brings y, a and b nowhere; x OUT makes a IN
+    through unless b, b IN, a OUT): all four are OUT and marked."""
+    problem = first_divergence(PARTLY_UNSETTLED, check_admissible)
+    assert problem is None, problem
+    net, _ = build(PARTLY_UNSETTLED)
+    assert unsettled_nodes(net) == ["a", "b", "x", "y"]
+
+
 def report(seed, ops, check):
     minimal = shrink(ops, check)
     _, problem = first_divergence(minimal, check)
