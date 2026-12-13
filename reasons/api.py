@@ -3271,14 +3271,25 @@ def check_stale(
         }
 
 
-def _extra_sources(db_path: str) -> dict[str, list[tuple[str, str]]]:
-    """node_id -> [(source_ref, pinned_lines)] of the sources added with add-source."""
+def _extra_sources(db_path: str, node_id: str | None = None) -> dict[str, list[tuple[str, str]]]:
+    """node_id -> [(source_ref, pinned_lines)] of the sources added with add-source.
+
+    With node_id, that node's rows alone, the entry the whole read gives for
+    it: a command that checks one node reads one node's rows (the index on
+    node_sources.node_id), not the 5509 rows of the map store per step.
+    """
     sources: dict[str, list[tuple[str, str]]] = {}
     conn = sqlite3.connect(db_path)
     try:
-        rows = conn.execute(
-            "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
-        ).fetchall()
+        if node_id is None:
+            rows = conn.execute(
+                "SELECT node_id, source_ref, pinned_lines FROM node_sources ORDER BY rowid"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT node_id, source_ref, pinned_lines FROM node_sources "
+                "WHERE node_id = ? ORDER BY rowid", (node_id,)
+            ).fetchall()
     except sqlite3.OperationalError:
         rows = []
     finally:
@@ -3372,7 +3383,7 @@ def review_source(
         if node_id not in net.nodes:
             raise KeyError(f"Node '{node_id}' not found")
         repo_paths = _repo_paths(repos, net)
-        quoted = _quotes(net, sources=_extra_sources(db_path), repos=repo_paths,
+        quoted = _quotes(net, sources=_extra_sources(db_path, node_id), repos=repo_paths,
                          db_dir=db_dir, node_ids=[node_id])
         before = {nid: n.truth_value for nid, n in net.nodes.items()}
         result = _review(net, node_id, repos=repo_paths, db_dir=db_dir,
@@ -3408,7 +3419,7 @@ def record_quotes(node_id: str, quotes: list[str] | None = None, was_seen: bool 
     with _with_network(db_path, write=True) as net:
         if node_id not in net.nodes:
             raise KeyError(f"Node '{node_id}' not found")
-        quoted = _quotes(net, sources=_extra_sources(db_path), repos=_repo_paths(None, net),
+        quoted = _quotes(net, sources=_extra_sources(db_path, node_id), repos=_repo_paths(None, net),
                          db_dir=db_dir, node_ids=[node_id])
         quotations = quoted["nodes"][0]["quotations"] if quoted["nodes"] else []
         return _record(net, node_id, quotations, given=quotes, was_seen=was_seen,

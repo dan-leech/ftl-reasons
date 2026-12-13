@@ -6,9 +6,11 @@ seen quotation that is no longer found breaks the node; one never found is
 reported as unverified and never breaks it.
 """
 
+import os
+
 import pytest
 
-from reasons import api
+from reasons import api, check_quotes
 from tests.test_cli import run_cli
 from reasons.check_stale import hash_lines
 from tests.test_source_break import (
@@ -394,3 +396,56 @@ class TestTrustByQuotation:
         assert code == 4, err
         assert "guide.md is absent from" in out and ANOTHER_FILE in out
         assert (_tv(db, "cache"), _tv(db, "other")) == ("IN", "IN")
+
+
+class TestIndexesKeptAcrossCalls:
+    """check_quotes keeps a file's index across calls in a process and
+    serves it only for the text it was built from."""
+
+    @pytest.fixture
+    def built(self, monkeypatch):
+        monkeypatch.setattr(check_quotes, "_INDEXES", {}, raising=False)
+        counts = []
+        index = check_quotes._FileIndex
+
+        class Counting(index):
+            def __init__(self, raw):
+                counts.append(1)
+                super().__init__(raw)
+        monkeypatch.setattr(check_quotes, "_FileIndex", Counting)
+        return counts
+
+    def test_an_unchanged_file_is_indexed_once(self, repo, db, built):
+        _premise(db, "cache", QUOTED)
+        _premise(db, "reads", "The guide says «Reads never flush the cache.»")
+        assert api.record_quotes("cache", db_path=db)["quotations_seen"] == [QUOTE]
+        assert api.record_quotes("reads", db_path=db)["quotations_seen"] == \
+            ["Reads never flush the cache."]
+        assert len(built) == 1
+
+    def test_a_file_rewritten_with_its_size_and_time_kept_is_read_again(self, repo, db, built):
+        _premise(db, "cache", QUOTED)
+        found = api.check_quotes(node_id="cache", db_path=db)
+        assert found["nodes"][0]["quotations"][0]["status"] == "FOUND"
+        path = repo / "guide.md"
+        before = os.stat(path)
+        path.write_text(path.read_text().replace("on every write.", "on every wrote."))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = os.stat(path)
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        gone = api.check_quotes(node_id="cache", db_path=db)
+        assert gone["nodes"][0]["quotations"][0]["status"] == "MISSING"
+        assert len(built) == 2
+
+
+def test_one_nodes_extra_sources_are_its_entry_of_the_whole_read(repo, db):
+    _premise(db, "cache", QUOTED)
+    _premise(db, "never", NEVER)
+    _premise(db, "bare", "No source added")
+    api.add_source("cache", "other.md", label="second", db_path=db)
+    api.add_source("cache", "third.md", db_path=db)
+    api.add_source("never", "other.md", db_path=db)
+    whole = api._extra_sources(db)
+    for nid in ("cache", "never", "bare", "absent"):
+        assert api._extra_sources(db, nid) == ({nid: whole[nid]} if nid in whole else {})
+    assert len(whole["cache"]) == 3

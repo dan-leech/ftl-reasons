@@ -247,11 +247,11 @@ class CollapsedText:
 
 
 class _FileIndex:
-    """Collapsed texts of one file: whole, and per pinned line range."""
+    """Collapsed texts of one file's text: whole, and per pinned line range."""
 
-    def __init__(self, path: Path):
-        self.raw = path.read_text(encoding="utf-8", errors="replace")
-        self.whole = CollapsedText(self.raw)
+    def __init__(self, raw: str):
+        self.raw = raw
+        self.whole = CollapsedText(raw)
         self._ranges: dict[tuple[int, int], CollapsedText] = {}
 
     def lines(self, first: int, last: int) -> CollapsedText:
@@ -260,6 +260,29 @@ class _FileIndex:
             selected = self.raw.split("\n")[first - 1:last]
             self._ranges[key] = CollapsedText("\n".join(selected), first_line=first)
         return self._ranges[key]
+
+
+# The index of each file check_quotes has read in this process, with the
+# text it was built from. The file is read on every use and its index is
+# served only when the text read equals that text: the index is a function
+# of the text alone, so a changed file is never served stale, whatever its
+# modification time and size say (a write within the clock's resolution,
+# or a copy that keeps them, leaves both). Reading is 2 ms on a 2.2 MB file
+# against 30 ms for building its index, which record-quotes did once per
+# node in a batch. It holds at most the files one check of every node
+# holds at once.
+_INDEXES: dict[Path, tuple[str, _FileIndex]] = {}
+
+
+def _file_index(path: Path) -> _FileIndex:
+    """The index of path's current text (OSError where it cannot be read)."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    held = _INDEXES.get(path)
+    if held is not None and held[0] == raw:
+        return held[1]
+    index = _FileIndex(raw)
+    _INDEXES[path] = (raw, index)
+    return index
 
 
 def _check_pieces(
@@ -364,7 +387,7 @@ def check_quotes(
                 continue
             if path not in indexes:
                 try:
-                    indexes[path] = _FileIndex(path)
+                    indexes[path] = _file_index(path)
                 except OSError:
                     unresolved.append(ref)
                     continue
