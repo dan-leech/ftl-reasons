@@ -349,7 +349,11 @@ def cycle_cache_problems(net):
     """Where the network keeps its set of nodes on or after a cycle of
     antecedents and a topological order of the others: a node a fresh
     build puts in the set missing from it, or an antecedent edge between
-    nodes outside it that the order does not respect."""
+    nodes outside it that the order does not respect. The snapshot of a
+    PostgreSQL domain that test_pg_propagation_property.py checks keeps
+    neither, and has none."""
+    if not isinstance(net, Network):
+        return []
     reach, order = net._cycle_reach_ids, net._acyclic_order
     if reach is None:
         return []
