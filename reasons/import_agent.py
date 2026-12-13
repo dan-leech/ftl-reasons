@@ -151,7 +151,11 @@ def _normalize_json(data, only_in=False):
     normalized = []
     for nid, ndata in nodes.items():
         is_out = ndata.get("truth_value") == "OUT"
-        meta = dict(ndata.get("metadata", {}))
+        # Private keys are not taken, as for a claim already present: a
+        # claim OUT is retracted below, and a version before April could
+        # keep the retraction mark on a claim it held IN.
+        meta = {k: v for k, v in ndata.get("metadata", {}).items()
+                if not k.startswith("_")}
 
         raw_justs = []
         for j in ndata.get("justifications", []):

@@ -213,6 +213,35 @@ class TestTheMarkInsideMetadata:
         assert state(db, "d") == ("OUT", True, True)
         assert state(db, "e") == ("OUT", False, False)
 
+    def held_in(self, tmp_path, name):
+        """d exported IN on (p) with the mark inside its metadata, e on (d):
+        a version before April kept the mark on a node it held IN (as
+        convert_to_premise did)."""
+        p = tmp_path / name
+        p.write_text(json.dumps({"nodes": {
+            "p": {"text": "P", "truth_value": "IN", "justifications": [], "metadata": {}},
+            "d": {"text": "D", "truth_value": "IN",
+                  "justifications": [{"type": "SL", "antecedents": ["p"], "outlist": []}],
+                  "metadata": {"_retracted": True}, "retracted_at": ""},
+            "e": {"text": "E", "truth_value": "IN",
+                  "justifications": [{"type": "SL", "antecedents": ["d"], "outlist": []}],
+                  "metadata": {}}}}))
+        return str(p)
+
+    def test_import_reads_a_mark_on_a_node_exported_in_as_storage_does(self, db, tmp_path):
+        api.import_json(self.held_in(tmp_path, "old.json"), db_path=db)
+        assert [state(db, n) for n in "de"] == [("IN", False, False)] * 2
+
+    def test_merge_reads_a_mark_on_a_node_exported_in_as_storage_does(self, db, tmp_path):
+        api.add_node("p", "P", db_path=db)
+        api.merge_networks(self.held_in(tmp_path, "old.json"), strategy="theirs", db_path=db)
+        assert [state(db, n) for n in "de"] == [("IN", False, False)] * 2
+
+    def test_sync_agent_reads_a_mark_on_a_claim_exported_in_as_storage_does(self, db, tmp_path):
+        nodes = json.loads(open(self.held_in(tmp_path, "old.json")).read())["nodes"]
+        api.sync_agent("ag", agent_file(tmp_path, "a.json", nodes), db_path=db)
+        assert [state(db, f"ag:{n}") for n in "de"] == [("IN", False, False)] * 2
+
     def test_network_add_node_honours_a_supplied_mark(self):
         from reasons import Justification
         from reasons.network import Network

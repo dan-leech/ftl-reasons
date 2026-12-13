@@ -2554,6 +2554,18 @@ def _exported_retraction(ndata: dict) -> bool:
     return recorded or not ndata.get("justifications")
 
 
+def _metadata_to_add(ndata: dict) -> dict:
+    """The metadata an exported node is added with. The retraction mark
+    inside it (an export written before 2026-04-18) is kept only where the
+    export records the node as retracted (_exported_retraction); a version
+    before April could keep the mark on a node it held IN, which is read as
+    not retracted, as storage.load reads such a stored node."""
+    metadata = dict(ndata.get("metadata", {}))
+    if not _exported_retraction(ndata):
+        metadata.pop("_retracted", None)
+    return metadata
+
+
 def _restore_retraction(net, nid: str, ndata: dict) -> None:
     """Retract a node the export records as retracted (_exported_retraction)
     again, also where its justifications gave OUT when it was added (a node
@@ -2680,7 +2692,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                         source_url=ndata.get("source_url", ""),
                         source_hash=ndata.get("source_hash", ""),
                         date=ndata.get("date", ""),
-                        metadata=ndata.get("metadata", {}),
+                        metadata=_metadata_to_add(ndata),
                         created_at=ndata.get("created_at", ""),
                         updated_at=ndata.get("updated_at", ""),
                     )
@@ -2721,7 +2733,7 @@ def import_json(json_file: str, db_path: str = DEFAULT_DB,
                         source_url=ndata.get("source_url", ""),
                         source_hash=ndata.get("source_hash", ""),
                         date=ndata.get("date", ""),
-                        metadata=ndata.get("metadata", {}),
+                        metadata=_metadata_to_add(ndata),
                         created_at=ndata.get("created_at", ""),
                         updated_at=ndata.get("updated_at", ""),
                     )
