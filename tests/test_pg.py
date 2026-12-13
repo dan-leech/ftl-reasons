@@ -2299,3 +2299,35 @@ class TestNogoodCulprit:
             pg_api.add_node(f"x{i}", "X", sl=f"p{i}")
         result = pg_api.add_nogood([f"x{i}" for i in range(1, 7)])
         assert result["backtracked_to"] == "p1"
+
+
+class TestImportJsonLeavesNodesItSkips:
+    """As the SQLite import: a node the domain already holds is skipped,
+    and its value, retraction and times stay as they are, whatever the
+    export holds for the same id."""
+
+    T = "2030-01-02T03:04:05+00:00"
+    FIELDS = ("truth_value", "updated_at", "reviewed_at", "verified_at", "retracted_at")
+
+    def test_skipped_nodes_keep_value_and_times(self, pg_api):
+        pg_api.add_node("a", "A")
+        pg_api.add_node("b", "B")
+        pg_api.retract_node("b")
+        before = {n: {f: pg_api.show_node(n)[f] for f in self.FIELDS} for n in "ab"}
+        data = {"nodes": {
+            "a": {"text": "A", "truth_value": "OUT", "retracted": True,
+                  "updated_at": self.T, "reviewed_at": self.T,
+                  "verified_at": self.T, "retracted_at": self.T},
+            "b": {"text": "B", "truth_value": "IN", "updated_at": self.T,
+                  "reviewed_at": self.T, "verified_at": self.T},
+            "c": {"text": "C", "truth_value": "IN", "updated_at": self.T,
+                  "reviewed_at": self.T, "verified_at": self.T},
+        }, "nogoods": []}
+
+        result = pg_api.import_json(data)
+
+        assert result["nodes_imported"] == 1
+        after = {n: {f: pg_api.show_node(n)[f] for f in self.FIELDS} for n in "ab"}
+        assert after == before
+        c = pg_api.show_node("c")
+        assert c["reviewed_at"] != "" and c["verified_at"] != ""

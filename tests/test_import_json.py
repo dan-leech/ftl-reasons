@@ -329,3 +329,41 @@ class TestImportKeepsARetraction:
         api.retract_node("z", db_path=src)
         api.retract_node("z", db_path=dst)
         assert api.export_network(db_path=dst)["nodes"]["c"]["truth_value"] == "IN"
+
+
+class TestImportLeavesNodesItSkips:
+    """A node the store already holds is skipped by import_json: its
+    value, retraction and times stay as they are, whatever the export
+    holds for the same id."""
+
+    T = "2030-01-02T03:04:05+00:00"
+    FIELDS = ("truth_value", "updated_at", "reviewed_at", "verified_at", "retracted_at")
+
+    def export(self):
+        return {"nodes": {
+            "a": {"text": "A", "truth_value": "OUT", "retracted": True,
+                  "updated_at": self.T, "reviewed_at": self.T,
+                  "verified_at": self.T, "retracted_at": self.T},
+            "b": {"text": "B", "truth_value": "IN", "updated_at": self.T,
+                  "reviewed_at": self.T, "verified_at": self.T},
+            "c": {"text": "C", "truth_value": "IN", "updated_at": self.T,
+                  "reviewed_at": self.T, "verified_at": self.T},
+        }, "nogoods": []}
+
+    def test_skipped_nodes_keep_value_and_times(self, tmp_path):
+        db = str(tmp_path / "rms.db")
+        api.init_db(db_path=db)
+        api.add_node("a", "A", db_path=db)
+        api.add_node("b", "B", db_path=db)
+        api.retract_node("b", db_path=db)
+        before = {n: {f: api.show_node(n, db_path=db)[f] for f in self.FIELDS} for n in "ab"}
+        json_file = tmp_path / "export.json"
+        json_file.write_text(json.dumps(self.export()))
+
+        result = api.import_json(str(json_file), db_path=db)
+
+        assert result["nodes_imported"] == 1
+        after = {n: {f: api.show_node(n, db_path=db)[f] for f in self.FIELDS} for n in "ab"}
+        assert after == before
+        c = api.show_node("c", db_path=db)
+        assert (c["reviewed_at"], c["verified_at"]) == (self.T, self.T)

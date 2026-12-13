@@ -2665,7 +2665,9 @@ class PgApi:
         """Import a network from parsed JSON export data.
 
         Uses topological sort to add nodes in dependency order,
-        then propagates truth values and applies overrides.
+        then propagates truth values and applies overrides. A node the
+        domain already holds is skipped and left as it is: its value and
+        times are not taken from the export.
         """
         # The metadata a node is added with, as the SQLite import: the
         # retraction mark inside it only where the export records a
@@ -2714,6 +2716,9 @@ class PgApi:
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
             added = {r[0] for r in cur.fetchall()}
+            # The nodes this import adds; one the domain holds already is
+            # skipped and left as it is, as the SQLite import leaves it.
+            imported = set()
 
             all_node_ids = set(remaining.keys())
             max_passes = len(remaining) + 1
@@ -2746,6 +2751,7 @@ class PgApi:
                         )
                         self._restore_retraction(cur, nid, ndata)
                         added.add(nid)
+                        imported.add(nid)
                         nodes_imported += 1
                     else:
                         next_remaining[nid] = ndata
@@ -2768,6 +2774,7 @@ class PgApi:
                         )
                         self._restore_retraction(cur, nid, ndata)
                         added.add(nid)
+                        imported.add(nid)
                         nodes_imported += 1
                     break
                 remaining = next_remaining
@@ -2783,6 +2790,8 @@ class PgApi:
 
         with self._locked() as cur:
             for nid, ndata in data.get("nodes", {}).items():
+                if nid not in imported:
+                    continue
                 # Restore exact timestamps AFTER truth-value fixup; the
                 # retraction time was restored with the mark
                 # (_restore_retraction)
