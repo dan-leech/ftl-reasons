@@ -1370,6 +1370,31 @@ class TestPropagationFollowsTheDefinition:
         assert pg_api.show_node("d")["truth_value"] == "OUT"
 
 
+class TestSupportTakenWithoutAValueChange:
+    """The two edits after which Network settles a node with lost_support:
+    the node keeps its value, but may now be held only by a cycle through
+    itself. The same cases as TestFoundedSupport in tests/test_network.py."""
+
+    def test_removing_the_ground_justification_takes_the_cycle_out(self, pg_api):
+        """ground; a: (ground) or (b); b: (a); remove (ground) from a."""
+        pg_api.add_node("ground", "G")
+        pg_api.add_node("a", "A", sl="ground")
+        pg_api.add_node("b", "B", sl="a")
+        pg_api.add_justification("a", sl="b")
+        result = pg_api.remove_justification("a", 0)
+        assert result["new_truth_value"] == "OUT"
+        assert sorted(result["changed"]) == ["a", "b"]
+        assert pg_api.show_node("b")["truth_value"] == "OUT"
+
+    def test_premise_given_a_justification_through_itself_goes_out(self, pg_api):
+        """p premise; q: (p); give p the justification (q)."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("q", "Q", sl="p")
+        result = pg_api.add_justification("p", sl="q")
+        assert result["new_truth_value"] == "OUT"
+        assert pg_api.show_node("q")["truth_value"] == "OUT"
+
+
 class TestRetractedNodeUnderJustificationEdits:
     """A retracted node is OUT until a new reason or an assert ends the
     retraction; editing its justifications never leaves it IN and marked."""
@@ -1540,7 +1565,7 @@ class TestCyclesThroughAnOutlist:
             node = pg_api.show_node(nid)
             assert node["truth_value"] == "OUT"
             assert node["metadata"].get("_unsettled") is True
-        assert any(e["action"] == "warn" and "no consistent value for a, b" in e["value"]
+        assert any(e["action"] == "warn" and "no consistent founded value for a, b" in e["value"]
                    for e in pg_api.get_log()["entries"])
         result = pg_api.convert_to_premise("b")
         assert "unsettled" not in result
@@ -1562,7 +1587,7 @@ class TestCyclesThroughAnOutlist:
 
 class TestImportJsonRoundTrip:
     """Export and import into another domain keep retractions and a
-    consistent labelling of a cycle, as the SQLite import does."""
+    consistent and founded labelling of a cycle, as the SQLite import does."""
 
     @pytest.fixture
     def round_trip(self, pg_api):
@@ -1634,16 +1659,35 @@ class TestImportJsonRoundTrip:
         assert back["ag:c6"]["metadata"].get("_retracted") is True
         assert back["ag:c6"]["retracted_at"]
 
-    def test_cycle_that_supports_itself(self, pg_api, round_trip):
-        """a: (p) or (b); b: (a); p retracted: a and b hold each other IN."""
+    def test_cycle_that_lost_its_ground_is_out_and_stays_out(self, pg_api, round_trip):
+        """a: (p) or (b); b: (a); p retracted: nothing outside the cycle
+        holds a or b, and a cycle does not hold itself IN, so both are OUT,
+        in the store and after the round trip."""
         pg_api.add_node("p", "P")
         pg_api.add_node("a", "A", sl="p")
         pg_api.add_node("b", "B", sl="a")
         pg_api.add_justification("a", sl="b")
         pg_api.retract_node("p")
+        assert [pg_api.show_node(n)["truth_value"] for n in ("a", "b")] == ["OUT", "OUT"]
         _, back = round_trip()
-        assert {n: x["truth_value"] for n, x in back.items()} == {"p": "OUT", "a": "IN", "b": "IN"}
+        assert {n: x["truth_value"] for n, x in back.items()} == {"p": "OUT", "a": "OUT", "b": "OUT"}
         assert "_retracted" not in back["a"]["metadata"]
+
+    def test_cycle_held_in_by_itself_in_an_older_store_is_repaired(self, pg_api, round_trip):
+        """The same network as written by a version that let a and b hold
+        each other IN: the export records them IN, and import labels them
+        from the definition, OUT."""
+        pg_api.add_node("p", "P")
+        pg_api.add_node("a", "A", sl="p")
+        pg_api.add_node("b", "B", sl="a")
+        pg_api.add_justification("a", sl="b")
+        pg_api.retract_node("p")
+        with pg_api.conn.cursor() as cur:
+            cur.execute("UPDATE rms_nodes SET truth_value = 'IN' "
+                        "WHERE domain_id = %s AND id IN ('a', 'b')", (pg_api.domain_id,))
+        pg_api.conn.commit()
+        _, back = round_trip()
+        assert {n: x["truth_value"] for n, x in back.items()} == {"p": "OUT", "a": "OUT", "b": "OUT"}
 
     def test_even_cycle_through_outlists_keeps_its_choice(self, pg_api, round_trip):
         """x: (p unless y); y: (p unless x); the export holds x IN, y OUT."""

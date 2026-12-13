@@ -5,8 +5,10 @@ through PgApi, and after every step each node's value is compared with the
 definition recomputed by that file's models: a node with no justification
 is IN unless retracted; a derived node that is not retracted is IN where
 some justification has all antecedents IN and every outlist node OUT. In
-cyclic networks every value must be a fixed point of the definition,
-except nodes marked unsettled, which must be OUT and have no consistent
+cyclic networks every value must be consistent, a fixed point of the
+definition, and founded, every IN node held by a chain of valid
+justifications down to IN premises (that file's check_admissible), except
+nodes marked unsettled, which must be OUT and have no consistent founded
 labelling. In acyclic networks of the first families the values are also
 compared with the in-memory network fed the same operations.
 
@@ -36,7 +38,7 @@ from reasons import Justification, Node
 from reasons.network import Network
 from tests.conftest import skip_no_pg
 from tests.test_propagation_property import (
-    N_OPS, Model, WideModel, actual, apply, check_fixed_point, generate,
+    N_OPS, Model, WideModel, actual, apply, check_admissible, generate,
     wide_apply, wide_generate,
 )
 
@@ -177,7 +179,7 @@ def what_if_leaves_values(api, nid):
 def check(api, net, model, cyclic):
     snapshot = Snapshot(api)
     if cyclic:
-        return check_fixed_point(snapshot, model)
+        return check_admissible(snapshot, model)
     got = actual(snapshot)
     expected = model.truth_acyclic()
     memory = actual(net)
@@ -231,11 +233,11 @@ def test_retract_and_assert_of_derived_nodes_follow_the_definition(pg_conn):
     run_family(pg_conn, assert_derived=True, retract_derived=True)
 
 
-def test_cyclic_networks_reach_a_fixed_point_after_every_step(pg_conn):
+def test_cyclic_networks_stay_admissible_after_every_step(pg_conn):
     run_family(pg_conn, cyclic=True)
 
 
-def test_cyclic_networks_with_derived_retract_and_assert_reach_a_fixed_point(pg_conn):
+def test_cyclic_networks_with_derived_retract_and_assert_stay_admissible(pg_conn):
     run_family(pg_conn, cyclic=True, assert_derived=True, retract_derived=True)
 
 
@@ -288,7 +290,7 @@ def roundtrip(conn, api, model):
         return "export and import changed a retraction mark"
     if actual(back) != actual(net_values):
         return "export and import changed a value"
-    problem = check_fixed_point(back, model)
+    problem = check_admissible(back, model)
     if problem:
         return f"imported network: {problem}"
     return None
@@ -320,7 +322,7 @@ def wide_divergence(conn, ops):
                     return step, f"justifications of {n}: {got} != {model.justs[n]}"
                 if bool(snapshot.nodes[n].metadata.get("_retracted")) != (n in model.retracted):
                     return step, f"retraction mark of {n}"
-            problem = check_fixed_point(snapshot, model)
+            problem = check_admissible(snapshot, model)
             if problem:
                 return step, problem
             if changed is not None:

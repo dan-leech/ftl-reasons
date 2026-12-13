@@ -16,7 +16,7 @@ Reasons — a belief tracking system based on Doyle's 1979 Truth Maintenance Sys
 - **Backtracking**: When a nogood is detected, traces backward to find the responsible premise using entrenchment scoring
 - **Challenge/Defend**: Dialectical argumentation — challenge a belief, defend against challenges
 - **Multiple justifications**: A node is IN if ANY justification is valid
-- **Well-founded support**: A node is IN only through a chain of valid justifications down to premises; a cycle never holds itself IN (the SQLite network engine; the PostgreSQL backend propagates by iteration; a store written by an earlier version needs one `reasons propagate`)
+- **Well-founded support**: A node is IN only through a chain of valid justifications down to premises; a cycle never holds itself IN (in both stores; a store written by an earlier version needs one `reasons propagate`)
 - **Summary nodes**: Abstract over groups of nodes in compact output
 
 ## Project Structure

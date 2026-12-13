@@ -494,7 +494,8 @@ class PgApi:
         if any(node_id in j.outlist for j in node.justifications):
             net._log("warn", node_id, "node is in the outlist of its own justification")
         if node.dependents:
-            net._propagate(node_id, relabel=bool(net._unsettled_marks()))
+            # Before it existed the node counted as OUT.
+            net._propagate(node_id, None, before="OUT", relabel=bool(net._unsettled_marks()))
         net.write()
         return node.truth_value
 
@@ -620,15 +621,19 @@ class PgApi:
             self._inherit_access_tags(cur, node_id, justifications)
 
             # As Network.add_justification: a new reason to believe a
-            # retracted node ends its retraction.
+            # retracted node ends its retraction, and an IN premise loses the
+            # support of being a premise (the node read here has the
+            # justifications just inserted and those it had before).
             net = self._network(cur)
             node = net.nodes[node_id]
             old_value = node.truth_value
+            was_premise = (len(node.justifications) == len(justifications)
+                           and old_value == "IN" and not node.metadata.get("_retracted"))
             if node.metadata.get("_retracted"):
                 net._clear_retraction(node)
             node.truth_value = net._evaluate(node)
             net._log("add-justification", node_id, node.truth_value)
-            changed = net._settle(node_id, old_value)
+            changed = net._settle(node_id, old_value, lost_support=was_premise)
             net.write()
 
         self.conn.commit()
@@ -1754,13 +1759,19 @@ class PgApi:
                 (j_id,),
             )
 
-            # As Network.remove_justification: a retracted node stays OUT.
+            # As Network.remove_justification: a retracted node stays OUT,
+            # and a node that stays IN after losing the justification that
+            # held it is checked for founded support. Validity depends on
+            # the values of the references only, none of which the delete
+            # changed.
             net = self._network(cur)
             node = net.nodes[node_id]
             old_value = node.truth_value
+            held = old_value == "IN" and net._justification_valid(
+                Justification(type=jtype, antecedents=list(ants), outlist=list(outs)))
             node.truth_value = net._evaluate(node)
             net._log("remove-justification", node_id, node.truth_value)
-            changed = net._settle(node_id, old_value)
+            changed = net._settle(node_id, old_value, lost_support=held)
             net.write()
 
         self.conn.commit()
