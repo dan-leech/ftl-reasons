@@ -296,6 +296,101 @@ class _StoredNodes:
                                     node.retracted_at, node.updated_at)
 
 
+# The nodes of a domain that the given ids rest on through antecedents,
+# transitively, the given ids included, each with the antecedent list of
+# each of its justifications (NULL for a node with none); a node in known is
+# left out with what is reached only through it. Antecedents that name no
+# node are not followed.
+_ANTECEDENT_ANCESTRY = """
+WITH RECURSIVE ancestry(id) AS (
+    SELECT n.id FROM rms_nodes n
+    WHERE n.domain_id = %(domain)s AND n.id = ANY(%(ids)s::text[])
+      AND NOT n.id = ANY(%(known)s::text[])
+  UNION
+    SELECT n.id
+    FROM ancestry a
+    JOIN rms_justifications j ON j.domain_id = %(domain)s AND j.node_id = a.id
+    CROSS JOIN LATERAL jsonb_array_elements_text(j.antecedents) AS r(ref)
+    JOIN rms_nodes n ON n.domain_id = %(domain)s AND n.id = r.ref
+    WHERE NOT n.id = ANY(%(known)s::text[])
+)
+SELECT a.id, j.antecedents
+FROM ancestry a
+LEFT JOIN rms_justifications j ON j.domain_id = %(domain)s AND j.node_id = a.id
+"""
+
+
+class _CycleReach:
+    """Network._cycle_reach of a stored domain: whether a node is on a cycle
+    of antecedent references or rests on one through antecedents, decided
+    from the node's antecedent ancestry, which one recursive query reads,
+    instead of from every node of the domain.
+
+    Exact for every node asked about: a node is in the set iff its ancestry
+    (the node and its antecedents, transitively) holds a cycle, and the
+    ancestry of each node in an ancestry lies inside it, so peeling (Kahn)
+    an ancestry decides each of its nodes as peeling the whole domain does;
+    a node already decided stands for its own ancestry. The justifications
+    read are those of the transaction: PgApi writes them in SQL before it
+    builds the network that asks, and the domain's lock keeps other writers
+    out until commit. Only membership is offered (in and isdisjoint, the
+    uses Network._unfounded_among makes): the set is never complete, so it
+    cannot be iterated or extended."""
+
+    def __init__(self, cur, domain_id):
+        self._cur = cur
+        self._domain_id = domain_id
+        self._known: set[str] = set()  # decided, with their ancestries
+        self._members: set[str] = set()
+
+    def cover(self, ids):
+        """Decide the given ids and their ancestries, in one query."""
+        ids = [i for i in ids if i not in self._known]
+        if not ids:
+            return
+        self._cur.execute(_ANTECEDENT_ANCESTRY, {
+            "domain": self._domain_id, "ids": ids, "known": sorted(self._known)})
+        antecedents: dict[str, set[str]] = {}
+        for nid, ants in self._cur.fetchall():
+            refs = antecedents.setdefault(nid, set())
+            if isinstance(ants, str):
+                ants = json.loads(ants)
+            refs.update(ants or ())
+        # Peel the new part: a node is peeled once every antecedent in it is
+        # peeled; one resting on a node already in the set never is.
+        waiting: dict[str, int] = {}
+        feeds: dict[str, list[str]] = {}
+        for nid, refs in antecedents.items():
+            inside = [a for a in refs if a in antecedents]
+            if any(a in self._members for a in refs):
+                continue
+            waiting[nid] = len(inside)
+            for a in inside:
+                feeds.setdefault(a, []).append(nid)
+        stack = [nid for nid, count in waiting.items() if count == 0]
+        peeled = set()
+        while stack:
+            v = stack.pop()
+            peeled.add(v)
+            for d in feeds.get(v, ()):
+                if d in waiting:
+                    waiting[d] -= 1
+                    if waiting[d] == 0:
+                        stack.append(d)
+        self._members.update(n for n in antecedents if n not in peeled)
+        self._known.update(antecedents)
+        self._known.update(ids)  # an id that names no node is not in the set
+
+    def __contains__(self, node_id):
+        self.cover([node_id])
+        return node_id in self._members
+
+    def isdisjoint(self, ids):
+        ids = list(ids)
+        self.cover(ids)
+        return self._members.isdisjoint(ids)
+
+
 class _StoredNetwork(Network):
     """The in-memory network's propagation and labelling, run on the nodes
     of a domain as _StoredNodes reads them. PgApi edits justifications and
@@ -316,6 +411,22 @@ class _StoredNetwork(Network):
                 (self._domain_id,))
             self._unsettled_ids = {row[0] for row in self._cur.fetchall()}
         return self._unsettled_ids
+
+    def _cycle_reach(self):
+        """Network._cycle_reach peels every node of the network, which here
+        would read the whole domain; _CycleReach decides each node it is
+        asked about from that node's antecedent ancestry. Built per network,
+        and so per operation: the justifications do not change while it
+        lives."""
+        if self._cycle_reach_ids is None:
+            self._cycle_reach_ids = _CycleReach(self._cur, self._domain_id)
+        return self._cycle_reach_ids
+
+    def _unfounded_among(self, candidates):
+        """Network._unfounded_among, the ancestries of all candidates read
+        in one query before it asks about them one by one."""
+        self._cycle_reach().cover(candidates)
+        return super()._unfounded_among(candidates)
 
     def write(self):
         """Write back the nodes changed and the log entries made."""

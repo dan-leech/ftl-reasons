@@ -1395,6 +1395,104 @@ class TestSupportTakenWithoutAValueChange:
         assert pg_api.show_node("q")["truth_value"] == "OUT"
 
 
+class TestFoundedSupportOverStoredNodes:
+    """A cycle through antecedents never holds itself IN, also when its
+    nodes are read from the domain only as the propagation asks for them.
+    Each sequence runs on PostgreSQL and on the SQLite store, which must
+    give the same values after every step."""
+
+    @staticmethod
+    def _both(pg_api, tmp_path, steps):
+        from reasons import api as sqlite_api
+
+        db_path = tmp_path / "reasons.db"
+        if not db_path.exists():
+            sqlite_api.init_db(db_path=str(db_path))
+        db_path = str(db_path)
+        for method, args, kwargs in steps:
+            getattr(pg_api, method)(*args, **kwargs)
+            getattr(sqlite_api, method)(*args, **kwargs, db_path=db_path)
+            ids = [n["id"] for n in pg_api.list_nodes()["nodes"]]
+            pg = {n: pg_api.show_node(n)["truth_value"] for n in ids}
+            lite = {n: sqlite_api.show_node(n, db_path=db_path)["truth_value"] for n in ids}
+            assert pg == lite, f"after {method}{args}: postgresql {pg}, sqlite {lite}"
+        return db_path
+
+    def test_cycle_goes_out_with_its_ground(self, pg_api, tmp_path):
+        """ground; dec-a: (ground) or (ev-b); ev-b: (dec-a); retract ground."""
+        from reasons import api as sqlite_api
+
+        db_path = self._both(pg_api, tmp_path, [
+            ("add_node", ("ground", "G"), {}),
+            ("add_node", ("dec-a", "A"), {"sl": "ground"}),
+            ("add_node", ("ev-b", "B"), {"sl": "dec-a"}),
+            ("add_justification", ("dec-a",), {"sl": "ev-b"}),
+        ])
+        for what_if in (pg_api.what_if_retract("ground"),
+                        sqlite_api.what_if_retract("ground", db_path=db_path)):
+            assert [c["id"] for c in what_if["retracted"]] == ["dec-a", "ev-b"]
+            assert what_if["total_affected"] == 2
+        self._both(pg_api, tmp_path, [("retract_node", ("ground",), {})])
+        assert pg_api.show_node("dec-a")["truth_value"] == "OUT"
+        assert pg_api.show_node("ev-b")["truth_value"] == "OUT"
+
+    def test_assert_of_a_derived_node_on_the_cycle(self, pg_api, tmp_path):
+        """With the ground retracted, asserting dec-a ends its retraction
+        and leaves it to its justifications, which the cycle alone does
+        not satisfy; asserting the ground brings both back."""
+        self._both(pg_api, tmp_path, [
+            ("add_node", ("ground", "G"), {}),
+            ("add_node", ("dec-a", "A"), {"sl": "ground"}),
+            ("add_node", ("ev-b", "B"), {"sl": "dec-a"}),
+            ("add_justification", ("dec-a",), {"sl": "ev-b"}),
+            ("retract_node", ("ground",), {}),
+            ("retract_node", ("dec-a",), {}),
+            ("assert_node", ("dec-a",), {}),
+        ])
+        node = pg_api.show_node("dec-a")
+        assert (node["truth_value"], node["retracted_at"]) == ("OUT", "")
+        assert "_retracted" not in node["metadata"]
+        self._both(pg_api, tmp_path, [("assert_node", ("ground",), {})])
+        assert pg_api.show_node("ev-b")["truth_value"] == "IN"
+
+    def test_node_resting_on_a_cycle_above_it(self, pg_api, tmp_path):
+        """g1, g2; c1: (g2) or (c2); c2: (c1); x: (g1) or (c1). Retracting
+        g1 leaves x IN through the cycle, which g2 grounds; retracting g2
+        takes the cycle and x OUT."""
+        self._both(pg_api, tmp_path, [
+            ("add_node", ("g1", "G1"), {}),
+            ("add_node", ("g2", "G2"), {}),
+            ("add_node", ("c1", "C1"), {"sl": "g2"}),
+            ("add_node", ("c2", "C2"), {"sl": "c1"}),
+            ("add_justification", ("c1",), {"sl": "c2"}),
+            ("add_node", ("x", "X"), {"sl": "g1"}),
+            ("add_justification", ("x",), {"sl": "c1"}),
+            ("retract_node", ("g1",), {}),
+            ("retract_node", ("g2",), {}),
+            ("assert_node", ("g2",), {}),
+        ])
+        assert pg_api.show_node("x")["truth_value"] == "IN"
+
+    def test_founded_check_reads_the_ancestry_not_the_domain(self, pg_api):
+        """The check of dec-a reads the nodes dec-a rests on through
+        antecedents, not the unrelated nodes of the domain."""
+        pg_api.add_node("ground", "G")
+        pg_api.add_node("dec-a", "A", sl="ground")
+        pg_api.add_node("ev-b", "B", sl="dec-a")
+        pg_api.add_justification("dec-a", sl="ev-b")
+        for i in range(20):
+            pg_api.add_node(f"other-{i}", "O")
+        with pg_api._locked() as cur:
+            net = pg_api._network(cur, lock=False)
+            assert sorted(net.retract("ground")) == ["dec-a", "ev-b", "ground"]
+            reach = net._cycle_reach_ids
+            assert set(reach._known) == {"dec-a", "ev-b", "ground"}
+            assert reach._members == {"dec-a", "ev-b"}
+            assert not net.nodes.complete
+            assert set(net.nodes.loaded) == {"dec-a", "ev-b", "ground"}
+        pg_api.conn.rollback()
+
+
 class TestRetractedNodeUnderJustificationEdits:
     """A retracted node is OUT until a new reason or an assert ends the
     retraction; editing its justifications never leaves it IN and marked."""
