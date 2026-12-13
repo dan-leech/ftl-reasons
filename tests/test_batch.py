@@ -66,10 +66,10 @@ CLOCK_COLUMNS = {
     ("proposals", "resolved_at"): "resolved_at     TEXT DEFAULT '',",
 }
 # Keys of network_meta that hold a clock. created_at is the time the store
-# was created (storage.py:229-234, Storage() of a new file, the init step;
-# save() at storage.py:367 sets it only where it is missing, which no store
+# was created (storage.py:251-256, Storage() of a new file, the init step;
+# save() at storage.py:511 sets it only where it is missing, which no store
 # made by init is): compared exactly in process. updated_at is the time of
-# the last save (storage.py:368): a batch saves fewer times, so it is the
+# the last save (storage.py:512): a batch saves fewer times, so it is the
 # one save-time key, compared as set or empty in every test.
 CLOCK_META_KEYS = {"created_at", "updated_at"}
 SAVE_TIME_META_KEYS = {"updated_at"}
@@ -81,16 +81,29 @@ SAVE_TIME_META_KEYS = {"updated_at"}
 # between processes only.
 CLOCK_METADATA_KEYS = {"verified_at", "broken_at", "reviewed_at", "last_premise_reviewed"}
 
-# Surrogate keys that every save() reassigns: save() deletes the rows and
-# inserts them again, and AUTOINCREMENT never reuses a number. Left out by
-# name; the order of the rows they define is kept (ORDER BY rowid).
+# Surrogate keys that a save reassigns: it deletes rows and inserts them
+# again, and AUTOINCREMENT never reuses a number. Left out by name; the
+# order of the rows they define is kept (ORDER BY rowid).
 REASSIGNED_KEYS = {
     ("justifications", "rowid"): "rowid INTEGER PRIMARY KEY AUTOINCREMENT,",
     ("propagation_log", "rowid"): "rowid INTEGER PRIMARY KEY AUTOINCREMENT,",
     ("node_sources", "rowid"): "rowid INTEGER PRIMARY KEY AUTOINCREMENT,",
 }
-# The table where SQLite keeps the AUTOINCREMENT counters named above.
-LEFT_OUT_TABLES = {"sqlite_sequence"}
+# The table where SQLite keeps the AUTOINCREMENT counters named above, and
+# the shadow tables of the full-text index: their segments are laid out by
+# the history of writes, which differs between a save of a loaded network
+# by its differences (a step alone) and a whole rewrite (the save that
+# ends a hold) of the same rows. The index is compared by what it holds,
+# the rows of nodes_fts in rowid order.
+LEFT_OUT_TABLES = {"sqlite_sequence", "nodes_fts_data", "nodes_fts_idx",
+                   "nodes_fts_docsize", "nodes_fts_config", "nodes_fts_content"}
+# Tables compared as a reader sees them, not in the order of their rows
+# across nodes, which the two saves above leave different: a node's
+# justifications and sources in their order (a load and every reader
+# group them by node, ORDER BY rowid), and a node's tags as a set (every
+# reader orders them by tag or tests membership).
+PER_NODE_TABLES = {"justifications", "node_sources"}
+SET_TABLES = {"node_tags"}
 
 # A clock value as the package writes one: a date, then a time to the
 # second at least.
@@ -298,7 +311,8 @@ def run_batch(db, steps, steps_file, clock=None, keep_going=False, check_rounds=
 # --- the store as rows ------------------------------------------------------
 
 def dump(db, exact_clock=True, replays=None, directory=None, drop=()):
-    """Every table of the store as {table: [row, ...]} in rowid order.
+    """Every table of the store as {table: [row, ...]} in rowid order,
+    those of PER_NODE_TABLES per node and SET_TABLES as sets.
 
     exact_clock False: the clock columns, the clock keys of network_meta
     and of a node's metadata as set or empty, nothing else changed. The
@@ -315,13 +329,17 @@ def dump(db, exact_clock=True, replays=None, directory=None, drop=()):
         for table in tables:
             if table in LEFT_OUT_TABLES:
                 continue
-            try:
-                cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid')
-            except sqlite3.OperationalError:
-                # a WITHOUT ROWID table (the full-text index keeps two)
-                width = len(conn.execute(f'SELECT * FROM "{table}" LIMIT 0').description)
-                order = ", ".join(str(i) for i in range(1, width + 1))
-                cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY {order}')
+            width = len(conn.execute(f'SELECT * FROM "{table}" LIMIT 0').description)
+            by_value = ", ".join(str(i) for i in range(1, width + 1))
+            if table in SET_TABLES:
+                cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY {by_value}')
+            else:
+                order = "node_id, rowid" if table in PER_NODE_TABLES else "rowid"
+                try:
+                    cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY {order}')
+                except sqlite3.OperationalError:
+                    # a WITHOUT ROWID table
+                    cur = conn.execute(f'SELECT * FROM "{table}" ORDER BY {by_value}')
             cols = [d[0] for d in cur.description]
             rows = []
             for row in cur.fetchall():
