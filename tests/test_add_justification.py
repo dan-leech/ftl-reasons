@@ -82,6 +82,38 @@ class TestNetworkAddJustification:
         assert net.nodes["d"].truth_value == "IN"
         assert "d" in result["changed"]
 
+    def test_add_justification_result_as_documented(self):
+        """The returned dict and the in-place fills the docstring names."""
+        net = Network()
+        net.add_node("a", "Premise A")
+        net.add_node("c", "Premise C")
+        net.add_node(
+            "b", "Derived B",
+            justifications=[Justification(type="SL", antecedents=["a"])],
+        )
+        net.add_node(
+            "d", "Depends on B",
+            justifications=[Justification(type="SL", antecedents=["b"])],
+        )
+        net.retract("a")
+
+        j = Justification(type="SL", antecedents=["c"])
+        result = net.add_justification("b", j)
+        assert result == {
+            "node_id": "b",
+            "old_truth_value": "OUT",
+            "new_truth_value": "IN",
+            "changed": ["b", "d"],
+        }
+        assert j.content_hash
+        assert set(j.link_hashes) == {"c"}
+
+        unchanged = net.add_justification(
+            "b", Justification(type="SL", antecedents=["a"])
+        )
+        assert unchanged["old_truth_value"] == unchanged["new_truth_value"] == "IN"
+        assert unchanged["changed"] == []
+
     def test_add_justification_with_outlist(self):
         net = Network()
         net.add_node("a", "Premise A")

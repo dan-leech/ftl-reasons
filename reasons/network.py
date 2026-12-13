@@ -689,6 +689,12 @@ class Network:
     def add_justification(self, node_id: str, justification: "Justification") -> dict:
         """Add a justification to an existing node and propagate.
 
+        The node is registered as a dependent of every antecedent and
+        outlist node already in the network; the justification is appended,
+        its missing link fingerprints are taken from the current text of
+        those nodes, and its content_hash is computed if empty. Access tags
+        are inherited from the antecedents and pushed to dependents.
+
         A new reason to believe a retracted node ends its retraction: the
         node takes the value its justifications give.
 
@@ -697,9 +703,23 @@ class Network:
         given a justification that rests on itself goes OUT with what
         rests on it.
 
-        A justification with the node in its own outlist is refused.
-        Nodes left without a consistent value (a cycle through an outlist
-        with no labelling) are listed under "unsettled" in the result.
+        A justification with the node in its own outlist is refused
+        (ValueError). Nodes left without a consistent value (a cycle
+        through an outlist with no labelling) are listed under "unsettled"
+        in the result.
+
+        Args:
+            node_id: id of the node to justify
+            justification: the justification to append (mutated in place:
+                link_hashes and content_hash are filled)
+
+        Raises KeyError if node_id is not in the network.
+
+        Returns: {"node_id": str, "old_truth_value": str,
+                  "new_truth_value": str, "changed": list[str]} where
+            changed lists the nodes whose truth value the operation
+            changed, node_id first when its own value changed; it is empty
+            when no value changed.
         """
         if node_id not in self.nodes:
             raise KeyError(f"Node '{node_id}' not found")
