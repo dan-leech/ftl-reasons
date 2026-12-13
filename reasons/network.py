@@ -13,7 +13,6 @@ Implements Doyle's (1979) TMS algorithm:
 
 from collections import deque
 from datetime import datetime, timezone
-from heapq import heapify, heappop, heappush
 
 from . import Node, Justification, Nogood
 
@@ -1622,35 +1621,39 @@ class Network:
         no part in it.
 
         Built by peeling (Kahn): a node all of whose antecedents are peeled
-        is peeled, in order of creation where several can be; the nodes
-        never peeled are the set, and the peeling order of the others is
-        kept in _acyclic_order, a topological order of their antecedent
-        references.
+        is peeled, first in first out from the nodes with none, in order of
+        creation; the nodes never peeled are the set, and the peeling order
+        of the others is kept in _acyclic_order, a topological order of
+        their antecedent references. One pass over the network.
         """
         reach = self._cycle_reach_ids
         if reach is None:
             nodes = self.nodes
             feeds: dict[str, list[str]] = {}  # node -> nodes naming it as an antecedent
             waiting: dict[str, int] = {}
-            index: dict[str, int] = {}
-            for k, nid in enumerate(nodes):
-                index[nid] = k
-                antecedents = {a for j in nodes[nid].justifications for a in j.antecedents
-                               if a in nodes}
+            peeled: list[str] = []
+            for nid, node in nodes.items():
+                antecedents = {a for j in node.justifications for a in j.antecedents
+                               if a in nodes} if node.justifications else ()
+                if not antecedents:
+                    peeled.append(nid)
+                    continue
                 waiting[nid] = len(antecedents)
                 for a in antecedents:
-                    feeds.setdefault(a, []).append(nid)
-            heap = [(index[n], n) for n, count in waiting.items() if count == 0]
-            heapify(heap)
-            order: dict[str, int] = {}
-            while heap:
-                v = heappop(heap)[1]
-                order[v] = len(order)
-                for d in feeds.get(v, ()):
+                    fed = feeds.get(a)
+                    if fed is None:
+                        feeds[a] = [nid]
+                    else:
+                        fed.append(nid)
+            k = 0
+            while k < len(peeled):
+                for d in feeds.get(peeled[k], ()):
                     waiting[d] -= 1
                     if waiting[d] == 0:
-                        heappush(heap, (index[d], d))
-            reach = {n for n in nodes if n not in order}
+                        peeled.append(d)
+                k += 1
+            order = {v: k for k, v in enumerate(peeled)}
+            reach = {n for n in waiting if n not in order}
             self._cycle_reach_ids = reach
             self._acyclic_order = order
         return reach
