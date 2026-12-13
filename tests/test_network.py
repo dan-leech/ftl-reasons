@@ -851,6 +851,34 @@ def _values(net):
     return {n: x.truth_value for n, x in net.nodes.items()}
 
 
+class TestChallengeReachesEarlierReferences:
+
+    def test_node_naming_the_challenge_before_it_exists_is_evaluated(self):
+        """x: (p unless challenge-t) is IN while challenge-t does not exist;
+        challenging t creates it IN, so x goes OUT."""
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("t", "T")
+        net.add_node("x", "X", justifications=[_sl(["p"], ["challenge-t"])])
+        assert net.nodes["x"].truth_value == "IN"
+        result = net.challenge("t", "why")
+        assert result["challenge_id"] == "challenge-t"
+        assert sorted(result["changed"]) == ["t", "x"]
+        assert net.nodes["x"].truth_value == "OUT"
+        assert "x" in net.nodes["challenge-t"].dependents
+        assert net.verify_dependents() == []
+
+    def test_defence_reaches_a_node_naming_it_before_it_exists(self):
+        net = Network()
+        net.add_node("t", "T")
+        net.challenge("t", "why")
+        net.add_node("y", "Y", justifications=[_sl([], ["defense-challenge-t"])])
+        assert net.nodes["y"].truth_value == "IN"
+        result = net.defend("t", "challenge-t", "because")
+        assert sorted(result["changed"]) == ["challenge-t", "t", "y"]
+        assert net.nodes["y"].truth_value == "OUT"
+
+
 class TestRetractedNodeLabelledFirst:
 
     def test_retracted_node_held_in_is_labelled_before_its_dependents(self):

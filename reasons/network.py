@@ -121,7 +121,6 @@ class Network:
         if id in self.nodes:
             raise ValueError(f"Node '{id}' already exists")
         self.unsettled, self.undecided = [], []
-        pending = self._pending_references()
 
         if not created_at:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -143,7 +142,17 @@ class Network:
             verified_at=verified_at,
             retracted_at=retracted_at,
         )
+        self._insert_node(node, None, stamp)
+        return node
 
+    def _insert_node(self, node: Node, initial: dict[str, str] | None,
+                     stamp: bool = True) -> None:
+        """Put a new node into the network, take the value its
+        justifications give, and propagate to the nodes that named its id
+        before it existed, recording in initial (when given) the value each
+        node had before it changed. stamp as in add_node."""
+        id = node.id
+        pending = self._pending_references()
         self.nodes[id] = node
 
         # Register as dependent of antecedents (inlist) and outlist nodes.
@@ -184,13 +193,13 @@ class Network:
         if node.dependents:
             # Nodes that named this id rest on it now; one of them may lie on
             # a component left without a labelling, which may now have one.
-            self._propagate(id, relabel=bool(self._unsettled_marks()))
-        return node
+            self._propagate(id, initial, relabel=bool(self._unsettled_marks()))
 
     def _arrive(self, node: Node, pending: dict[str, set[str]]) -> list[str]:
         """Register the nodes that named node.id before it existed.
 
-        The single arrival path of a node (add_node, challenge): each node
+        The single arrival path of a node (_insert_node, which add_node and
+        challenge take): each node
         waiting in the pending index (built before the node was inserted)
         for this id becomes its dependent, and its links to this id take
         the fingerprint of the arriving text. _stamp_links fills only a
@@ -696,13 +705,18 @@ class Network:
     def challenge(self, target_id: str, reason: str, challenge_id: str | None = None) -> dict:
         """Challenge a node — create a challenge node and add it to the target's outlist.
 
-        The challenge node is a premise (IN by default), so the target
-        immediately goes OUT (unless it has another justification that
-        doesn't include this challenge in its outlist).
+        The challenge node is a premise (IN by default) and is added to the
+        outlist of every justification the target has, so the target goes
+        OUT whatever justification held it IN. It can come IN again when the
+        challenge goes OUT (a defence, or a retraction of the challenge) or
+        through a justification added later.
 
         If the target is a premise (no justifications), it is converted
         to a justified node with an SL justification that has the
         challenge in its outlist.
+
+        The challenge node is added as add_node adds a node, so nodes that
+        named its id before it existed are evaluated again.
 
         Returns: {"challenge_id": str, "target_id": str, "changed": list[str]}
         """
@@ -723,18 +737,19 @@ class Network:
         if challenge_id in self.nodes:
             raise ValueError(f"Challenge node '{challenge_id}' already exists")
         self.unsettled, self.undecided = [], []
-        pending = self._pending_references()
 
         # Create the challenge node (premise — IN by default); nodes that
         # named its id before it existed rest on it from now on.
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         challenge_node = Node(
             id=challenge_id,
             text=reason,
             metadata={"challenge_target": target_id},
+            created_at=now,
+            updated_at=now,
         )
-        self.nodes[challenge_id] = challenge_node
-        referrers = self._arrive(challenge_node, pending)
-        self._log("add", challenge_id, "IN")
+        initial: dict[str, str] = {}
+        self._insert_node(challenge_node, initial)
 
         # Add challenge to target's outlist
         if target.justifications:
@@ -760,7 +775,6 @@ class Network:
         target.metadata["challenges"] = challenges
 
         # Recompute target truth value and propagate
-        initial: dict[str, str] = {}
         old_value = target.truth_value
         new_value = self._evaluate(target)
         if old_value != new_value:
@@ -768,14 +782,7 @@ class Network:
             self._log("challenge", target_id, new_value)
         else:
             self._log("challenge", target_id, f"unchanged ({old_value})")
-        self._settle(target_id, old_value, initial)
-        if any(r != target_id for r in referrers):
-            # The other nodes that named the challenge, and what rests on them.
-            self._propagate(challenge_id, initial, relabel=bool(self._unsettled_marks()))
-            # Both passes may label the same component; list it once.
-            self.unsettled = [list(c) for c in dict.fromkeys(map(tuple, self.unsettled))]
-            self.undecided = [list(c) for c in dict.fromkeys(map(tuple, self.undecided))]
-        changed = self._changed_since(initial)
+        changed = self._settle(target_id, old_value, initial)
 
         return self._with_unsettled(
             {"challenge_id": challenge_id, "target_id": target_id, "changed": changed})
