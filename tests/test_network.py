@@ -841,3 +841,27 @@ class TestSearchFindsALabellingNearItsBound:
         assert (net.nodes["z"].truth_value, net.nodes["w"].truth_value, net.nodes["a"].truth_value) == ("OUT", "OUT", "IN")
         assert all(net.nodes[y].truth_value == "IN" for y in ys)
         assert net.recompute_all() == [] and net.unsettled == []
+
+
+def _sl(ants, outs=()):
+    return Justification(type="SL", antecedents=list(ants), outlist=list(outs))
+
+
+def _values(net):
+    return {n: x.truth_value for n, x in net.nodes.items()}
+
+
+class TestRetractedNodeLabelledFirst:
+
+    def test_retracted_node_held_in_is_labelled_before_its_dependents(self):
+        """p, d: (p), e: (d), with p retracted but IN (as a store may hold
+        it): recompute_all labels p OUT before d reads it."""
+        net = Network()
+        net.add_node("p", "P")
+        net.add_node("d", "D", justifications=[_sl(["p"])])
+        net.add_node("e", "E", justifications=[_sl(["d"])])
+        net.nodes["p"].metadata["_retracted"] = True
+        net.nodes["p"].retracted_at = "2026-01-01T00:00:00+00:00"
+        assert _values(net) == {"p": "IN", "d": "IN", "e": "IN"}
+        assert sorted(net.recompute_all()) == ["d", "e", "p"]
+        assert _values(net) == {"p": "OUT", "d": "OUT", "e": "OUT"}

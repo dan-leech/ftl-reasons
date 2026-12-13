@@ -1528,12 +1528,13 @@ class Network:
 
         The region is split into strongly connected components (of the
         graph from each node to its dependents; a retracted node is a
-        constant and leads nowhere), and the components are labelled in
-        dependency order, so each sees final values for everything it rests
-        on outside itself. Each node is in one component and each component
-        is labelled once, so the pass ends; its cost is linear in the
-        region, apart from the search inside a component with an outlist
-        edge (_solve_component), which SEARCH_BOUND limits.
+        constant: it leads nowhere unless it is a seed, and no edge enters
+        it), and the components are labelled in dependency order, so each
+        sees final values for everything it rests on outside itself. Each
+        node is in one component and each component is labelled once, so
+        the pass ends; its cost is linear in the region, apart from the
+        search inside a component with an outlist edge (_solve_component),
+        which SEARCH_BOUND limits.
         """
         region: list[str] = []
         members: set[str] = set()
@@ -1553,10 +1554,12 @@ class Network:
             self._label_component(component, initial)
 
     def _successors(self, node_id: str, members: set[str]) -> list[str]:
-        node = self.nodes[node_id]
-        if node.metadata.get("_retracted"):
-            return []
-        return sorted(d for d in node.dependents if d in members)
+        """The dependents of node_id in the region. A retracted node rests
+        on nothing, so no edge enters it; it keeps its edges to its
+        dependents, so that it is labelled before them."""
+        nodes = self.nodes
+        return sorted(d for d in nodes[node_id].dependents
+                      if d in members and not nodes[d].metadata.get("_retracted"))
 
     def _components(self, region: list[str], members: set[str]) -> list[list[str]]:
         """Strongly connected components of the region (Tarjan, without
