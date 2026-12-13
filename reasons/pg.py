@@ -2666,8 +2666,8 @@ class PgApi:
 
         Uses topological sort to add nodes in dependency order,
         then propagates truth values and applies overrides. A node the
-        domain already holds is skipped and left as it is: its value and
-        times are not taken from the export.
+        domain already holds is skipped and left as it is: its value,
+        retraction and times are not taken from the export.
         """
         # The metadata a node is added with, as the SQLite import: the
         # retraction mark inside it only where the export records a
@@ -2716,8 +2716,9 @@ class PgApi:
                 "SELECT id FROM rms_nodes WHERE domain_id = %s", (pid,),
             )
             added = {r[0] for r in cur.fetchall()}
-            # The nodes this import adds; one the domain holds already is
-            # skipped and left as it is, as the SQLite import leaves it.
+            # The nodes this import adds; a node the domain already holds is
+            # skipped, and the export's value, retraction and times are not
+            # restored on it, as the SQLite import leaves it.
             imported = set()
 
             all_node_ids = set(remaining.keys())
@@ -2783,7 +2784,8 @@ class PgApi:
             from .api import _restore_exported_labelling
             net = self._network(cur)
             net.nodes.values()  # one read of the domain instead of one per node
-            _restore_exported_labelling(net, data.get("nodes", {}))
+            _restore_exported_labelling(
+                net, {nid: d for nid, d in data.get("nodes", {}).items() if nid in imported})
             net.write()
 
         self.conn.commit()

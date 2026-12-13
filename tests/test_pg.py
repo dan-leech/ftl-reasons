@@ -2331,3 +2331,90 @@ class TestImportJsonLeavesNodesItSkips:
         assert after == before
         c = pg_api.show_node("c")
         assert c["reviewed_at"] != "" and c["verified_at"] != ""
+
+
+class TestImportLeavesTheLabelsOfNodesItSkips:
+    """As the SQLite import (tests/test_import_json.py): a node the domain
+    already holds is skipped and keeps its value and its retraction,
+    whatever the export records for it; both stores end alike."""
+
+    @staticmethod
+    def _even_cycle(db, first, second):
+        """x; a: (x unless b); b: (x unless a). The node added first is IN."""
+        from reasons import api
+        api.add_node("x", "X", db_path=db)
+        api.add_node(first, first, sl="x", unless=second, db_path=db)
+        api.add_node(second, second, sl="x", unless=first, db_path=db)
+
+    @staticmethod
+    def _sqlite(db):
+        from reasons import api
+        with api._with_network(db) as net:
+            return {nid: (n.truth_value, bool(n.metadata.get("_retracted")), n.retracted_at)
+                    for nid, n in net.nodes.items()}
+
+    @staticmethod
+    def _pg(pg_api):
+        with pg_api.conn.cursor() as cur:
+            cur.execute("SELECT id, truth_value, metadata, retracted_at FROM rms_nodes "
+                        "WHERE domain_id = %s", (pg_api.domain_id,))
+            rows = cur.fetchall()
+        pg_api.conn.commit()
+        return {nid: (tv, bool(meta.get("_retracted")),
+                      ra.isoformat(timespec="seconds") if ra else "")
+                for nid, tv, meta, ra in rows}
+
+    def _import_into_both(self, pg_api, tmp_path, src, dst):
+        """Import the export of the SQLite store src into the SQLite store
+        dst and into a domain that holds what dst holds (the PostgreSQL
+        store refuses an outlist naming a node not yet added, so the domain
+        takes dst by an import into it while empty); return both stores
+        before and after."""
+        from reasons import api
+        pg_api.import_json(api.export_network(db_path=dst))
+        before = (self._sqlite(dst), self._pg(pg_api))
+        assert before[1] == before[0]
+        data = api.export_network(db_path=src)
+        json_file = tmp_path / "export.json"
+        json_file.write_text(json.dumps(data))
+        results = (api.import_json(str(json_file), db_path=dst), pg_api.import_json(data))
+        after = (self._sqlite(dst), self._pg(pg_api))
+        assert results[0]["nodes_imported"] == results[1]["nodes_imported"]
+        return before, after, results[1]["nodes_imported"]
+
+    def test_even_cycle_the_store_holds_keeps_its_choice(self, pg_api, tmp_path):
+        """The store holds a IN and b OUT; the export holds the other
+        choice, b IN and a OUT, and a node c the store lacks."""
+        from reasons import api
+        src = str(tmp_path / "src.db")
+        dst = str(tmp_path / "dst.db")
+        self._even_cycle(src, "b", "a")
+        api.add_node("c", "C", sl="x", db_path=src)
+        self._even_cycle(dst, "a", "b")
+
+        before, after, imported = self._import_into_both(pg_api, tmp_path, src, dst)
+
+        assert imported == 1
+        for b, a in zip(before, after):
+            assert (b["a"][0], b["b"][0]) == ("IN", "OUT")
+            assert {n: a[n] for n in b} == b
+            assert a["c"][0] == "IN"
+
+    def test_retraction_is_neither_taken_nor_dropped_on_a_skipped_node(self, pg_api, tmp_path):
+        """The export records a retracted (so b IN) and p IN; the store holds
+        a IN and not retracted (so b OUT), and p retracted."""
+        from reasons import api
+        src = str(tmp_path / "src.db")
+        dst = str(tmp_path / "dst.db")
+        for db in (src, dst):
+            self._even_cycle(db, "a", "b")
+            api.add_node("p", "P", db_path=db)
+        api.retract_node("a", db_path=src)
+        api.retract_node("p", db_path=dst)
+
+        before, after, imported = self._import_into_both(pg_api, tmp_path, src, dst)
+
+        assert imported == 0
+        for b, a in zip(before, after):
+            assert b["a"][:2] == ("IN", False) and b["p"][:2] == ("OUT", True)
+            assert a == b
