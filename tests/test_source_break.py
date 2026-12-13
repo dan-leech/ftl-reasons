@@ -19,6 +19,7 @@ import pytest
 
 from reasons import api, check_stale
 from reasons.check_stale import hash_lines
+from reasons.command_scope import command_scope
 from tests.test_cli import run_cli
 
 
@@ -123,12 +124,13 @@ def _keep_root_trusted(repo, db):
 
 
 class TestCommitsFoundAreKept:
-    """pin-lines asks git once per directory for a commit named in full that
-    it found; a commit not found, or named in part, is asked again."""
+    """Within one command or batch (a command scope) pin-lines asks git once
+    per repository for a commit named in full that it found; a commit not
+    found, or named in part, is asked again, and nothing is kept outside a
+    scope."""
 
     @pytest.fixture
     def asked(self, monkeypatch):
-        monkeypatch.setattr(check_stale, "_FOUND_COMMITS", set(), raising=False)
         calls = []
         run = subprocess.run
 
@@ -139,12 +141,34 @@ class TestCommitsFoundAreKept:
         monkeypatch.setattr(check_stale.subprocess, "run", counting)
         return calls
 
-    def test_a_found_commit_is_asked_once(self, repo, db, asked):
+    def test_a_found_commit_is_asked_once_in_a_scope(self, repo, db, asked):
         sha = _git(repo, "rev-parse", "HEAD")
-        for nid in ("a", "b", "c"):
-            api.add_node(nid, "The parser is strict", source="guide.md", db_path=db)
-            assert api.pin_lines(nid, 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        with command_scope():
+            for nid in ("a", "b", "c"):
+                api.add_node(nid, "The parser is strict", source="guide.md", db_path=db)
+                assert api.pin_lines(nid, 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
         assert asked == [f"{sha}^{{commit}}"]
+
+    def test_nothing_is_kept_outside_a_scope(self, repo, db, asked):
+        sha = _git(repo, "rev-parse", "HEAD")
+        api.add_node("a", "The parser is strict", source="guide.md", db_path=db)
+        for _ in range(2):
+            assert api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        assert len(asked) == 2
+
+    def test_a_repository_made_below_is_asked_again(self, repo):
+        """The commit is in the repository above; once a repository is made
+        in the file's own directory git finds that one, which lacks it."""
+        sub = repo / "sub"
+        sub.mkdir()
+        _write(sub / "f.md", ["in sub"])
+        sha = _commit(repo, "sub")
+        with command_scope():
+            assert check_stale.commit_exists(sub / "f.md", sha)
+            _git(sub, "init", "-q")
+            _git(sub, "-c", "user.name=r", "-c", "user.email=r@x", "commit", "-q",
+                 "--allow-empty", "-m", "b")
+            assert not check_stale.commit_exists(sub / "f.md", sha)
 
     def test_a_commit_not_found_is_asked_again_and_found_after_a_fetch(self, repo, db, asked,
                                                                         tmp_path_factory):
@@ -155,17 +179,19 @@ class TestCommitsFoundAreKept:
         _write(other / "notes.md", ["elsewhere"])
         sha = _commit(other, "elsewhere")
         api.add_node("a", "The parser is strict", source="guide.md", db_path=db)
-        assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
-        assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
-        _git(repo, "fetch", "-q", str(other), "HEAD")
-        assert api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+        with command_scope():
+            assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+            assert not api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
+            _git(repo, "fetch", "-q", str(other), "HEAD")
+            assert api.pin_lines("a", 3, 4, lines_hash=H, sha=sha, db_path=db)["sha_verified"]
         assert len(asked) == 3
 
     def test_a_commit_named_in_part_is_asked_each_time(self, repo, db, asked):
         short = _git(repo, "rev-parse", "--short", "HEAD")
         api.add_node("a", "The parser is strict", source="guide.md", db_path=db)
-        for _ in range(2):
-            assert api.pin_lines("a", 3, 4, lines_hash=H, sha=short, db_path=db)["sha_verified"]
+        with command_scope():
+            for _ in range(2):
+                assert api.pin_lines("a", 3, 4, lines_hash=H, sha=short, db_path=db)["sha_verified"]
         assert len(asked) == 2
 
 

@@ -14,6 +14,7 @@ from importlib.metadata import version as _pkg_version
 
 from . import api
 from . import model_calls
+from .command_scope import command_scope
 
 
 # Exit code of a command refused because model calls are refused. A command
@@ -5520,7 +5521,7 @@ def _dispatch(args):
     store = _model_store(args)
     _refuse_model_calls_early(args, store)
     try:
-        with model_calls.using_store(store):
+        with command_scope(), model_calls.using_store(store):
             commands[args.command](args)
     except model_calls.ModelCallsRefused as e:
         # Raised during the run (the key set meanwhile in this process):

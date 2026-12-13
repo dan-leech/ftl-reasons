@@ -17,6 +17,7 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
+from .command_scope import cache
 from .network import Network
 
 
@@ -786,22 +787,44 @@ def pin_lines(
 _LINES_HASH = re.compile(r"[0-9a-f]{64}")
 
 
-# Commits commit_exists found in this process, as (directory git ran in,
-# sha). Only a found commit named in full is kept: a commit a repository
-# holds stays there (git removes one only by a gc after a rewrite of
-# history, which no command here runs), while a commit not found may come
-# with a fetch, and an abbreviated name may become ambiguous, and so not
-# found, as objects arrive. Rebuilding the map store asked git 1755 times
-# about 55 such pairs, one process of about 10 ms each.
-_FOUND_COMMITS: set[tuple[str, str]] = set()
 _FULL_COMMIT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
+def _repository_of(directory: Path) -> tuple[str, int, int] | None:
+    """The repository git finds for directory, as the path of the nearest
+    .git at or above it and that entry's device and inode (a repository
+    removed and made again at one path is another); None where there is
+    none. Read with file stats only, as git looks for it."""
+    for d in (directory, *directory.parents):
+        try:
+            st = (d / ".git").stat()
+        except OSError:
+            continue
+        return str(d / ".git"), st.st_dev, st.st_ino
+    return None
+
+
 def commit_exists(path: Path, sha: str) -> bool:
-    """Whether the git repository holding path has commit sha (False on any error)."""
-    key = (str(path.parent), sha)
-    if key in _FOUND_COMMITS:
-        return True
+    """Whether the git repository holding path has commit sha (False on any error).
+
+    Inside a command scope (command_scope.py: one command, or one batch)
+    a commit found and named in full is kept for the repository the
+    directory resolves to, found again on every call: a repository made
+    at or below a directory since is another key. Rebuilding the map
+    store asked git 1755 times about 55 pairs, about 10 ms each. A commit
+    not found may arrive with a fetch, and a name in part may become
+    ambiguous as objects arrive; neither is kept. What remains is the
+    race of any check followed by a use: a gc after a rewrite of history
+    during the scope.
+    """
+    kept = cache("commits_found")
+    key = None
+    if kept is not None and _FULL_COMMIT_NAME.fullmatch(sha):
+        repository = _repository_of(path.parent.resolve())
+        if repository is not None:
+            key = (repository, sha)
+            if key in kept:
+                return True
     try:
         result = subprocess.run(
             ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
@@ -810,8 +833,8 @@ def commit_exists(path: Path, sha: str) -> bool:
         return False
     if result.returncode != 0:
         return False
-    if _FULL_COMMIT_NAME.fullmatch(sha):
-        _FOUND_COMMITS.add(key)
+    if key is not None:
+        kept[key] = True
     return True
 
 

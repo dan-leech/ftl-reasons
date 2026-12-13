@@ -11,6 +11,7 @@ import os
 import pytest
 
 from reasons import api, check_quotes
+from reasons.command_scope import cache as command_scope_cache, command_scope
 from tests.test_cli import run_cli
 from reasons.check_stale import hash_lines
 from tests.test_source_break import (
@@ -399,12 +400,12 @@ class TestTrustByQuotation:
 
 
 class TestIndexesKeptAcrossCalls:
-    """check_quotes keeps a file's index across calls in a process and
-    serves it only for the text it was built from."""
+    """Within one command or batch (a command scope) check_quotes keeps a
+    file's index and serves it only for the text it was built from;
+    nothing is kept outside a scope."""
 
     @pytest.fixture
     def built(self, monkeypatch):
-        monkeypatch.setattr(check_quotes, "_INDEXES", {}, raising=False)
         counts = []
         index = check_quotes._FileIndex
 
@@ -415,26 +416,45 @@ class TestIndexesKeptAcrossCalls:
         monkeypatch.setattr(check_quotes, "_FileIndex", Counting)
         return counts
 
-    def test_an_unchanged_file_is_indexed_once(self, repo, db, built):
+    def test_an_unchanged_file_is_indexed_once_in_a_scope(self, repo, db, built):
         _premise(db, "cache", QUOTED)
         _premise(db, "reads", "The guide says «Reads never flush the cache.»")
-        assert api.record_quotes("cache", db_path=db)["quotations_seen"] == [QUOTE]
-        assert api.record_quotes("reads", db_path=db)["quotations_seen"] == \
-            ["Reads never flush the cache."]
+        with command_scope():
+            assert api.record_quotes("cache", db_path=db)["quotations_seen"] == [QUOTE]
+            assert api.record_quotes("reads", db_path=db)["quotations_seen"] == \
+                ["Reads never flush the cache."]
         assert len(built) == 1
+
+    def test_a_batch_keeps_the_index_and_drops_it_at_its_end(self, repo, db, built, tmp_path):
+        _premise(db, "cache", QUOTED)
+        _premise(db, "reads", "The guide says «Reads never flush the cache.»")
+        steps = tmp_path / "steps.jsonl"
+        steps.write_text('["record-quotes", "cache"]\n["record-quotes", "reads"]\n')
+        _, _, code = run_cli("batch", str(steps), db_path=db)
+        assert code == 0 and len(built) == 1
+        _, _, code = run_cli("batch", str(steps), db_path=db)
+        assert code == 0 and len(built) == 2
+        assert command_scope_cache("quotation_indexes") is None
+
+    def test_nothing_is_kept_outside_a_scope(self, repo, db, built):
+        _premise(db, "cache", QUOTED)
+        api.record_quotes("cache", db_path=db)
+        api.record_quotes("cache", db_path=db)
+        assert len(built) == 2
 
     def test_a_file_rewritten_with_its_size_and_time_kept_is_read_again(self, repo, db, built):
         _premise(db, "cache", QUOTED)
-        found = api.check_quotes(node_id="cache", db_path=db)
-        assert found["nodes"][0]["quotations"][0]["status"] == "FOUND"
-        path = repo / "guide.md"
-        before = os.stat(path)
-        path.write_text(path.read_text().replace("on every write.", "on every wrote."))
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        after = os.stat(path)
-        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
-        gone = api.check_quotes(node_id="cache", db_path=db)
-        assert gone["nodes"][0]["quotations"][0]["status"] == "MISSING"
+        with command_scope():
+            found = api.check_quotes(node_id="cache", db_path=db)
+            assert found["nodes"][0]["quotations"][0]["status"] == "FOUND"
+            path = repo / "guide.md"
+            before = os.stat(path)
+            path.write_text(path.read_text().replace("on every write.", "on every wrote."))
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = os.stat(path)
+            assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+            gone = api.check_quotes(node_id="cache", db_path=db)
+            assert gone["nodes"][0]["quotations"][0]["status"] == "MISSING"
         assert len(built) == 2
 
 

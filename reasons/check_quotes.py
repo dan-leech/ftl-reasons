@@ -39,6 +39,7 @@ import re
 from pathlib import Path
 
 from .check_stale import resolve_source_path
+from .command_scope import cache
 from .network import Network
 
 FOUND = "FOUND"
@@ -262,26 +263,27 @@ class _FileIndex:
         return self._ranges[key]
 
 
-# The index of each file check_quotes has read in this process, with the
-# text it was built from. The file is read on every use and its index is
-# served only when the text read equals that text: the index is a function
-# of the text alone, so a changed file is never served stale, whatever its
-# modification time and size say (a write within the clock's resolution,
-# or a copy that keeps them, leaves both). Reading is 2 ms on a 2.2 MB file
-# against 30 ms for building its index, which record-quotes did once per
-# node in a batch. It holds at most the files one check of every node
-# holds at once.
-_INDEXES: dict[Path, tuple[str, _FileIndex]] = {}
-
-
 def _file_index(path: Path) -> _FileIndex:
-    """The index of path's current text (OSError where it cannot be read)."""
+    """The index of path's current text (OSError where it cannot be read).
+
+    Inside a command scope (command_scope.py: one command, or one batch)
+    the index is kept with the text it was built from, and served again
+    only when the text read now equals that text. The index is a function
+    of the text alone, so a changed file is never served stale, whatever
+    its modification time and size say (a write within the clock's
+    resolution, or a copy that keeps them, leaves both). Reading is 2 ms
+    on a 2.2 MB file against 30 ms for building its index, which
+    record-quotes did once per node in a batch. Outside a scope nothing
+    is kept.
+    """
     raw = path.read_text(encoding="utf-8", errors="replace")
-    held = _INDEXES.get(path)
+    kept = cache("quotation_indexes")
+    held = kept.get(path) if kept is not None else None
     if held is not None and held[0] == raw:
         return held[1]
     index = _FileIndex(raw)
-    _INDEXES[path] = (raw, index)
+    if kept is not None:
+        kept[path] = (raw, index)
     return index
 
 
