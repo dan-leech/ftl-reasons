@@ -5290,7 +5290,12 @@ def _without_link_hashes(justifications):
 
 
 def _merge_add_node(net, nid, ndata):
-    """Add a node from theirs data during merge."""
+    """Add a node from theirs data during merge.
+
+    Link fingerprints theirs did not record are left missing here and
+    taken by merge_networks once every added node exists and every text
+    change of the merge is applied, as import_json does after its nodes.
+    """
     justifications = None
     jlist = ndata.get("justifications", [])
     if jlist:

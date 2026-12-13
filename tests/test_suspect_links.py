@@ -506,6 +506,43 @@ class TestMergeCarry:
         api.merge_networks(str(f), strategy="theirs", db_path=db)
         assert suspects(db) == [("d", 0, "p")]
 
+    @pytest.mark.parametrize("strategy,a_text", [("theirs", "premise v2"),
+                                                 ("ours", "premise v1")])
+    def test_old_export_added_nodes_are_stamped(self, db, tmp_path, strategy, a_text):
+        """Nodes merge adds from an export without fingerprints are stamped
+        after every node and text change of the merge, as import_json does:
+        forward references resolve and a premise text the merge changes
+        raises no flag on a link theirs wrote against that text."""
+        api.add_node("a", "premise v1", db_path=db)
+        theirs = {"nodes": {
+            "a": {"text": "premise v2", "truth_value": "IN", "justifications": []},
+            "x": {"text": "x rests on a", "truth_value": "IN",
+                  "justifications": [{"type": "SL", "antecedents": ["a"], "outlist": []}]},
+            "c1": {"text": "c1 rests on c2", "truth_value": "IN",
+                   "justifications": [{"type": "SL", "antecedents": ["c2"], "outlist": []}]},
+            "c2": {"text": "c2 rests on c1", "truth_value": "IN",
+                   "justifications": [{"type": "SL", "antecedents": ["c1"], "outlist": []}]},
+        }}
+        f = tmp_path / "theirs.json"
+        f.write_text(json.dumps(theirs))
+        result = api.merge_networks(str(f), strategy=strategy, db_path=db)
+        assert result["added"] == 3
+
+        checked = api.check_links(db_path=db)
+        assert checked["suspect"] == []
+        assert checked["unstamped"] == 0
+        out, _, code = run_cli("check-links", db_path=db)
+        assert code == 0
+        assert "Unstamped" not in out
+        exported = api.export_network(db_path=db)["nodes"]
+        assert exported["x"]["justifications"][0]["link_hashes"] == {
+            "a": compute_text_hash(a_text)}
+        assert exported["c1"]["justifications"][0]["link_hashes"] == {
+            "c2": compute_text_hash("c2 rests on c1")}
+
+        rewrite_text(db, "a", "premise v3")
+        assert suspects(db) == [("x", 0, "a")]
+
 
 class TestMergeFirstStamp:
     """A link that has a fingerprint in neither store is stamped against
